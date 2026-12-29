@@ -1,9 +1,11 @@
 use rusty_style::{
-    AlignItems, AlignSelf, BoxShadow, Color, Cursor, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, FontWeight, JustifyContent, NativeStyle, Overflow, Position, TextAlign,
-    apply_css_property, default_tag_style, parse_color, parse_css, parse_dimension,
-    parse_inline_style, parse_tailwind_class, parse_tailwind_classes, resolve_element_style,
-    tailwind_color,
+    AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint, Color,
+    Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap, FontFamily, FontWeight,
+    GradientStop, GridTrack, JustifyContent, LinearGradient, NativeStyle, Overflow, PointerEvents,
+    Position, TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace, apply_css_property,
+    default_tag_style, parse_color, parse_css, parse_dimension, parse_inline_style,
+    parse_tailwind_class, parse_tailwind_classes, resolve_element_style,
+    resolve_element_style_with_id, tailwind_color,
 };
 
 fn entries(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -188,8 +190,8 @@ fn applies_css_properties_and_shorthands() {
             left: Some(Dimension::Px(4.0)),
         }
     );
-    assert_eq!(s.overflow_x, Some(Overflow::Scroll));
-    assert_eq!(s.overflow_y, Some(Overflow::Scroll));
+    assert_eq!(s.overflow_x, Some(Overflow::Auto));
+    assert_eq!(s.overflow_y, Some(Overflow::Auto));
     assert_eq!(s.background_color, Some(Color::rgb(15, 23, 42)));
     assert_eq!(s.border_width, Some(2.0));
     assert_eq!(s.border_color, Some(Color::rgb(200, 200, 200)));
@@ -285,8 +287,15 @@ fn parses_css_stylesheet_with_comments_hover_ids_and_warnings() {
 
     assert!(sheet.classes.contains_key("action"));
     assert_eq!(
-        sheet.classes.get("#app").and_then(|s| s.max_width),
+        sheet.ids.get("app").and_then(|s| s.max_width),
         Some(Dimension::Px(960.0))
+    );
+    assert!(
+        sheet
+            .classes
+            .get("ignored-media")
+            .and_then(|s| s.responsive.get(&Breakpoint::Md))
+            .is_some()
     );
 
     let button = sheet.tags.get("button").expect("button tag");
@@ -312,8 +321,15 @@ fn parses_tailwind_utilities_prefixes_and_arbitrary_values() {
     );
 
     assert_eq!(unknown, vec!["not-a-real-class".to_string()]);
-    assert_eq!(style.display, Some(Display::Grid));
-    assert_eq!(style.grid_columns, Some(3));
+    assert_eq!(style.display, Some(Display::Flex));
+    assert_eq!(style.grid_columns, None);
+    let md = style
+        .responsive
+        .get(&Breakpoint::Md)
+        .expect("md breakpoint");
+    assert_eq!(md.display, Some(Display::Grid));
+    assert_eq!(md.grid_columns, Some(3));
+    assert_eq!(md.hover.as_ref().and_then(|h| h.opacity), Some(1.0));
     assert_eq!(style.flex_direction, Some(FlexDirection::Column));
     assert_eq!(style.align_items, Some(AlignItems::Center));
     assert_eq!(style.justify_content, Some(JustifyContent::SpaceBetween));
@@ -335,13 +351,16 @@ fn parses_tailwind_utilities_prefixes_and_arbitrary_values() {
     assert_eq!(style.border_color, Some(Color::rgb(51, 65, 85)));
     assert!(style.box_shadow.is_some());
     assert_eq!(style.opacity, Some(0.8));
-    assert_eq!(style.overflow_y, Some(Overflow::Scroll));
+    assert_eq!(style.overflow_y, Some(Overflow::Auto));
     assert_eq!(style.cursor, Some(Cursor::Pointer));
     assert_eq!(style.text_decoration_line_through, Some(true));
 
     let hover = style.hover.as_ref().expect("hover style");
     assert_eq!(hover.background_color, Some(Color::rgb(37, 99, 235)));
-    assert_eq!(hover.opacity, Some(1.0));
+    assert_eq!(hover.opacity, None);
+
+    let focus = style.focus.as_ref().expect("focus style");
+    assert_eq!(focus.outline_width, Some(0.0));
 
     assert_eq!(
         parse_tailwind_class("w-[320px]").and_then(|s| s.width),
@@ -352,9 +371,12 @@ fn parses_tailwind_utilities_prefixes_and_arbitrary_values() {
         Some(Color::rgb(30, 41, 59))
     );
     assert_eq!(
-        parse_tailwind_class("focus:ring-2"),
-        Some(NativeStyle::new())
+        parse_tailwind_class("focus:ring-2")
+            .and_then(|s| s.focus)
+            .and_then(|f| f.ring_width),
+        Some(2.0)
     );
+    assert_eq!(parse_tailwind_class("focus:not-a-class"), None);
     assert_eq!(parse_tailwind_class("grid-cols-13"), None);
     assert_eq!(parse_tailwind_class(""), None);
 }
@@ -385,11 +407,401 @@ fn parses_inline_camelcase_styles() {
     assert_eq!(style.flex_basis, Some(Dimension::Px(0.0)));
     assert_eq!(style.font_weight, Some(FontWeight::Bold));
     assert_eq!(style.line_height, Some(1.4));
+    assert_eq!(style.z_index, Some(10));
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
 
-    // Only zIndex should warn, and it must not have been turned into "10px".
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("zIndex"));
-    assert!(warnings[0].ends_with(": 10"));
+    let (vendor_style, vendor_warnings) = parse_inline_style(&entries(&[
+        ("WebkitLineClamp", "3"),
+        ("--custom", "12"),
+        ("order", "2"),
+    ]));
+    assert_eq!(vendor_style.line_clamp, Some(3));
+    assert_eq!(vendor_style.order, Some(2));
+    assert_eq!(vendor_warnings.len(), 1);
+    assert!(vendor_warnings[0].contains("--custom"));
+}
+
+#[test]
+fn parses_hsl_extended_named_colors_lime_stone_and_underscores() {
+    assert_eq!(
+        parse_color("hsl(0, 100%, 50%)"),
+        Some(Color::rgb(255, 0, 0))
+    );
+    assert_eq!(
+        parse_color("hsl(120deg, 100%, 50%)"),
+        Some(Color::rgb(0, 255, 0))
+    );
+    assert_eq!(
+        parse_color("hsla(240, 100%, 50%, 0.5)"),
+        Some(Color::rgba(0, 0, 255, 128))
+    );
+    assert_eq!(
+        parse_color("hsl(0.5turn 100% 50% / 25%)"),
+        Some(Color::rgba(0, 255, 255, 64))
+    );
+    assert_eq!(
+        parse_color("hsl(3.1415927rad 100% 50%)"),
+        Some(Color::rgb(0, 255, 255))
+    );
+    assert_eq!(parse_color("rgb(255_0_0)"), Some(Color::rgb(255, 0, 0)));
+    assert_eq!(
+        parse_color("hsl(0_100%_50%_/_50%)"),
+        Some(Color::rgba(255, 0, 0, 128))
+    );
+
+    assert_eq!(parse_color("rebeccapurple"), Some(Color::rgb(102, 51, 153)));
+    assert_eq!(parse_color("tomato"), Some(Color::rgb(255, 99, 71)));
+    assert_eq!(
+        parse_color("cornflowerblue"),
+        Some(Color::rgb(100, 149, 237))
+    );
+    assert_eq!(parse_color("yellowgreen"), Some(Color::rgb(154, 205, 50)));
+    assert_eq!(parse_color("aliceblue"), Some(Color::rgb(240, 248, 255)));
+
+    for family in ["lime", "stone"] {
+        for shade in [
+            "50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950",
+        ] {
+            let token = format!("{family}-{shade}");
+            assert!(tailwind_color(&token).is_some(), "missing {token}");
+        }
+    }
+    assert_eq!(
+        parse_tailwind_class("bg-lime-500/[0.5]").and_then(|s| s.background_color),
+        Some(Color::rgba(132, 204, 22, 128))
+    );
+}
+
+#[test]
+fn parses_css_variables_ids_states_media_nesting_and_units() {
+    let css = r#"
+        :root {
+            --brand: #0ea5e9;
+            --accent: var(--brand);
+            --note: "/* keep comment-like text */";
+        }
+
+        .card {
+            color: var(--accent);
+            background-color: var(--missing, #1e293b);
+            height: 100dvh;
+            width: calc(16px + 2rem);
+            min-width: 12pt;
+            padding: 1ch;
+            max-width: calc(100% - 20px);
+            position: sticky;
+            overflow-y: clip;
+            cursor: grab;
+            transition: all 0.2s;
+            box-sizing: border-box;
+            &:hover {
+                opacity: 0.9;
+            }
+            &:focus-visible {
+                outline: 2px solid #38bdf8;
+            }
+            &:active {
+                transform: scale(0.98);
+            }
+            &:disabled {
+                opacity: 0.5;
+            }
+        }
+
+        #hero {
+            z-index: 40;
+            aspect-ratio: 16 / 9;
+            font-family: "JetBrains Mono", monospace;
+            font-style: italic;
+            text-transform: uppercase;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+            -webkit-line-clamp: 2;
+            visibility: hidden;
+            pointer-events: none;
+        }
+
+        @media (min-width: 1024px) {
+            .card {
+                gap: 24px;
+            }
+        }
+    "#;
+
+    let sheet = parse_css(css);
+    assert!(sheet.warnings.is_empty(), "warnings: {:?}", sheet.warnings);
+    assert_eq!(
+        sheet.variables.get("--brand").map(String::as_str),
+        Some("#0ea5e9")
+    );
+    assert!(sheet.variables.get("--note").unwrap().contains("/*"));
+
+    let card = sheet.classes.get("card").expect("card class");
+    assert_eq!(card.color, Some(Color::rgb(14, 165, 233)));
+    assert_eq!(card.background_color, Some(Color::rgb(30, 41, 59)));
+    assert_eq!(card.height, Some(Dimension::Vh(100.0)));
+    assert_eq!(card.width, Some(Dimension::Px(48.0)));
+    assert_eq!(card.min_width, Some(Dimension::Px(16.0)));
+    assert_eq!(card.padding, Edges::all(Dimension::Px(8.0)));
+    assert_eq!(card.max_width, Some(Dimension::Percent(100.0)));
+    assert_eq!(card.position, Some(Position::Sticky));
+    assert_eq!(card.overflow_y, Some(Overflow::Clip));
+    assert_eq!(card.cursor, Some(Cursor::Grab));
+    assert_eq!(card.hover.as_ref().and_then(|s| s.opacity), Some(0.9));
+    assert_eq!(card.focus.as_ref().and_then(|s| s.outline_width), Some(2.0));
+    assert_eq!(
+        card.active.as_ref().and_then(|s| s.transform.scale_x),
+        Some(0.98)
+    );
+    assert_eq!(card.disabled.as_ref().and_then(|s| s.opacity), Some(0.5));
+    assert_eq!(
+        card.responsive.get(&Breakpoint::Lg).and_then(|s| s.gap),
+        Some(24.0)
+    );
+
+    let (hero, warnings) =
+        resolve_element_style_with_id("div", Some("hero"), Some("card"), &[], Some(&sheet));
+    assert!(warnings.is_empty());
+    assert_eq!(hero.z_index, Some(40));
+    assert!((hero.aspect_ratio.unwrap() - (16.0 / 9.0)).abs() < 0.001);
+    assert_eq!(hero.font_family, Some(FontFamily::Mono));
+    assert_eq!(hero.font_italic, Some(true));
+    assert_eq!(hero.text_transform, Some(TextTransform::Uppercase));
+    assert_eq!(hero.white_space, Some(WhiteSpace::Nowrap));
+    assert_eq!(hero.text_overflow_ellipsis, Some(true));
+    assert_eq!(hero.line_clamp, Some(2));
+    assert_eq!(hero.visibility, Some(Visibility::Hidden));
+    assert_eq!(hero.pointer_events, Some(PointerEvents::None));
+    assert_eq!(hero.color, Some(Color::rgb(14, 165, 233)));
+}
+
+#[test]
+fn parses_per_side_borders_radii_gradients_transforms_and_grid_tracks() {
+    let (tw, unknown) = parse_tailwind_classes(
+        "border border-b border-t-2 border-x-4 border-dashed \
+         rounded-md rounded-t-lg rounded-tl-xl \
+         bg-gradient-to-r from-sky-500 via-indigo-500 to-purple-600 \
+         translate-x-4 -rotate-6 scale-105 \
+         grid-cols-[200px_1fr_2fr] grid-rows-3 col-span-2 \
+         z-50 aspect-video size-10 truncate uppercase font-mono italic \
+         ring-2 ring-blue-500 outline-none active:scale-95 disabled:opacity-50 \
+         !p-4 dark:bg-slate-900 group-hover:text-white cursor-zoom-in",
+    );
+    assert!(unknown.is_empty(), "unexpected unknown: {unknown:?}");
+    assert_eq!(
+        tw.border_widths,
+        BorderWidths {
+            top: Some(2.0),
+            right: Some(4.0),
+            bottom: Some(1.0),
+            left: Some(4.0),
+        }
+    );
+    assert_eq!(tw.effective_border_widths(), (2.0, 4.0, 1.0, 4.0));
+    assert_eq!(tw.border_style, Some(BorderStyle::Dashed));
+    assert_eq!(
+        tw.border_radii,
+        BorderRadii {
+            top_left: Some(12.0),
+            top_right: Some(8.0),
+            bottom_right: None,
+            bottom_left: None,
+        }
+    );
+    assert_eq!(tw.effective_border_radii(), (12.0, 8.0, 6.0, 6.0));
+    assert_eq!(
+        tw.background_gradient,
+        Some(LinearGradient {
+            angle_deg: 90.0,
+            stops: vec![
+                GradientStop {
+                    color: tailwind_color("sky-500").unwrap(),
+                    position: None,
+                },
+                GradientStop {
+                    color: tailwind_color("indigo-500").unwrap(),
+                    position: None,
+                },
+                GradientStop {
+                    color: tailwind_color("purple-600").unwrap(),
+                    position: None,
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        tw.transform,
+        Transform2D {
+            translate_x: Some(Dimension::Px(16.0)),
+            translate_y: None,
+            scale_x: Some(1.05),
+            scale_y: Some(1.05),
+            rotate_deg: Some(-6.0),
+        }
+    );
+    assert_eq!(tw.grid_columns, Some(3));
+    assert_eq!(
+        tw.grid_template_columns,
+        Some(vec![
+            GridTrack::Px(200.0),
+            GridTrack::Fr(1.0),
+            GridTrack::Fr(2.0),
+        ])
+    );
+    assert_eq!(tw.grid_rows, Some(3));
+    assert_eq!(tw.grid_column_span, Some(2));
+    assert_eq!(tw.z_index, Some(50));
+    assert!((tw.aspect_ratio.unwrap() - (16.0 / 9.0)).abs() < 0.001);
+    assert_eq!(tw.width, Some(Dimension::Px(40.0)));
+    assert_eq!(tw.height, Some(Dimension::Px(40.0)));
+    assert_eq!(tw.overflow_x, Some(Overflow::Hidden));
+    assert_eq!(tw.white_space, Some(WhiteSpace::Nowrap));
+    assert_eq!(tw.text_overflow_ellipsis, Some(true));
+    assert_eq!(tw.text_transform, Some(TextTransform::Uppercase));
+    assert_eq!(tw.font_family, Some(FontFamily::Mono));
+    assert_eq!(tw.font_italic, Some(true));
+    assert_eq!(tw.ring_width, Some(2.0));
+    assert_eq!(tw.ring_color, tailwind_color("blue-500"));
+    assert_eq!(tw.outline_width, Some(0.0));
+    assert_eq!(
+        tw.active.as_ref().and_then(|s| s.transform.scale_x),
+        Some(0.95)
+    );
+    assert_eq!(tw.disabled.as_ref().and_then(|s| s.opacity), Some(0.5));
+    assert_eq!(tw.padding, Edges::all(Dimension::Px(16.0)));
+    assert_eq!(tw.background_color, tailwind_color("slate-900"));
+    assert_eq!(tw.hover.as_ref().and_then(|s| s.color), Some(Color::WHITE));
+    assert_eq!(tw.cursor, Some(Cursor::ZoomIn));
+
+    let mut css = NativeStyle::new();
+    assert!(apply_css_property(
+        &mut css,
+        "border-bottom",
+        "1px dashed #fff"
+    ));
+    assert!(apply_css_property(
+        &mut css,
+        "border-radius",
+        "2px 4px 6px 8px"
+    ));
+    assert!(apply_css_property(
+        &mut css,
+        "background",
+        "linear-gradient(135deg, #0ea5e9, #6366f1)"
+    ));
+    assert!(apply_css_property(
+        &mut css,
+        "transform",
+        "translate(10px, 20px) scale(1.1) rotate(45deg)"
+    ));
+    assert!(apply_css_property(
+        &mut css,
+        "grid-template-columns",
+        "200px 1fr 2fr"
+    ));
+
+    assert_eq!(css.border_widths.bottom, Some(1.0));
+    assert_eq!(css.border_style, Some(BorderStyle::Dashed));
+    assert_eq!(css.border_color, Some(Color::WHITE));
+    assert_eq!(
+        css.border_radii,
+        BorderRadii {
+            top_left: Some(2.0),
+            top_right: Some(4.0),
+            bottom_right: Some(6.0),
+            bottom_left: Some(8.0),
+        }
+    );
+    assert_eq!(
+        css.background_gradient,
+        Some(LinearGradient {
+            angle_deg: 135.0,
+            stops: vec![
+                GradientStop {
+                    color: Color::rgb(14, 165, 233),
+                    position: None,
+                },
+                GradientStop {
+                    color: Color::rgb(99, 102, 241),
+                    position: None,
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        css.transform,
+        Transform2D {
+            translate_x: Some(Dimension::Px(10.0)),
+            translate_y: Some(Dimension::Px(20.0)),
+            scale_x: Some(1.1),
+            scale_y: Some(1.1),
+            rotate_deg: Some(45.0),
+        }
+    );
+    assert_eq!(
+        css.grid_template_columns,
+        Some(vec![
+            GridTrack::Px(200.0),
+            GridTrack::Fr(1.0),
+            GridTrack::Fr(2.0),
+        ])
+    );
+    assert_eq!(css.grid_columns, Some(3));
+
+    // CSS `to right` gradient with percentage stops
+    let mut grad2 = NativeStyle::new();
+    assert!(apply_css_property(
+        &mut grad2,
+        "background-image",
+        "linear-gradient(to right, red 0%, blue 100%)"
+    ));
+    assert_eq!(
+        grad2.background_gradient,
+        Some(LinearGradient {
+            angle_deg: 90.0,
+            stops: vec![
+                GradientStop {
+                    color: Color::rgb(255, 0, 0),
+                    position: Some(0.0),
+                },
+                GradientStop {
+                    color: Color::rgb(0, 0, 255),
+                    position: Some(1.0),
+                },
+            ],
+        })
+    );
+
+    // Gradient assembly works through resolve_element_style_with_id too
+    let (elem, elem_warnings) = resolve_element_style_with_id(
+        "div",
+        None,
+        Some("bg-gradient-to-br from-sky-500 to-indigo-500"),
+        &[],
+        None,
+    );
+    assert!(elem_warnings.is_empty());
+    assert_eq!(
+        elem.background_gradient.as_ref().map(|g| g.angle_deg),
+        Some(135.0)
+    );
+}
+
+#[test]
+fn resolves_responsive_breakpoints_for_viewport() {
+    let (style, unknown) =
+        parse_tailwind_classes("grid-cols-1 md:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-6");
+    assert!(unknown.is_empty());
+    assert_eq!(style.resolve_for_viewport(500.0).grid_columns, Some(1));
+    assert_eq!(style.resolve_for_viewport(768.0).grid_columns, Some(2));
+    assert_eq!(style.resolve_for_viewport(1200.0).grid_columns, Some(4));
+    assert_eq!(style.resolve_for_viewport(1600.0).grid_columns, Some(6));
+    assert!(style.resolve_for_viewport(1600.0).responsive.is_empty());
+
+    assert_eq!(parse_tailwind_class("focus:not-a-class"), None);
+    assert_eq!(parse_tailwind_class("active:not-a-class"), None);
+    assert_eq!(parse_tailwind_class("disabled:not-a-class"), None);
+    assert_eq!(parse_tailwind_class("first:not-a-class"), None);
 }
 
 #[test]

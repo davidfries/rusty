@@ -1,13 +1,15 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusty_style::{CssStylesheet, NativeStyle};
 
-use crate::router::{Location, NavigateFn, Params, RouterState};
-use crate::style_helpers::style_from_classes;
+use crate::router::{Location, NavigateFn, Params, RouterState, SearchParams};
+use crate::style_helpers::style_from_classes_with_id;
 use crate::vdom::VNode;
+
+const MAX_STYLE_CACHE_ENTRIES: usize = 2048;
 
 pub type WakeupFn = Box<dyn Fn() + Send + Sync + 'static>;
 pub type EffectCleanup = Box<dyn FnOnce() + Send + 'static>;
@@ -147,6 +149,8 @@ struct HookStoreInner {
     scopes: HashMap<String, Vec<HookSlot>>,
     elapsed_time: f32,
     frame_callbacks: Vec<FrameCallback>,
+    next_id: usize,
+    style_cache: HashMap<(String, Option<String>, String), NativeStyle>,
 }
 
 /// Persistent hook storage keyed by component scope path (e.g. `root/App/TodoItem:1`).
@@ -260,6 +264,8 @@ impl HookStore {
             visited_paths: visited,
             pending_effects: Vec::new(),
             params: Params::new(),
+            contexts: Vec::new(),
+            outlets: Vec::new(),
         }
     }
 
@@ -295,6 +301,8 @@ pub struct Cx {
     visited_paths: HashSet<String>,
     pending_effects: Vec<PendingEffect>,
     params: Params,
+    contexts: Vec<(String, TypeId, Arc<dyn Any + Send + Sync>)>,
+    outlets: Vec<Option<VNode>>,
 }
 
 impl Cx {
@@ -477,6 +485,137 @@ impl Cx {
         Callback::new(f)
     }
 
+    /// Memoize a [`Callback`] across renders, recreating it only when `deps` change.
+    pub fn use_callback_deps<D, Arg, F>(&mut self, deps: D, f: F) -> Callback<Arg>
+    where
+        D: PartialEq + Send + Sync + 'static,
+        Arg: 'static,
+        F: Fn(Arg) + Send + Sync + 'static,
+    {
+        self.use_memo(deps, || Callback::new(f))
+    }
+
+    /// Manage component state via a pure reducer function, returning `(state, dispatch)`.
+    pub fn use_reducer<S, A, R>(&mut self, reducer: R, initial: S) -> (S, Callback<A>)
+    where
+        S: Clone + Send + Sync + 'static,
+        A: 'static,
+        R: Fn(&S, A) -> S + Send + Sync + 'static,
+    {
+        let (path, idx) = self.next_slot();
+        let slot_arc = {
+            let mut guard = self.store.inner.lock().expect("hook store mutex poisoned");
+            let slots = guard.scopes.entry(path).or_default();
+            ensure_slot(slots, idx);
+            if let HookSlot::State(boxed) = &slots[idx]
+                && let Some(existing) = boxed.downcast_ref::<Arc<Mutex<S>>>()
+            {
+                Arc::clone(existing)
+            } else {
+                let arc = Arc::new(Mutex::new(initial));
+                slots[idx] = HookSlot::State(Box::new(Arc::clone(&arc)));
+                arc
+            }
+        };
+
+        let value = slot_arc
+            .lock()
+            .expect("reducer state mutex poisoned")
+            .clone();
+        let dirty = Arc::clone(&self.store.dirty);
+        let wakeup = Arc::clone(&self.store.wakeup);
+        let dispatch = Callback::new(move |action: A| {
+            {
+                let mut guard = slot_arc.lock().expect("reducer state mutex poisoned");
+                let next = reducer(&guard, action);
+                *guard = next;
+            }
+            dirty.store(true, Ordering::Release);
+            if let Some(cb) = wakeup.lock().expect("wakeup mutex poisoned").as_ref() {
+                cb();
+            }
+        });
+        (value, dispatch)
+    }
+
+    /// Return a deterministic ID string stable across re-renders for this hook slot.
+    pub fn use_id(&mut self) -> String {
+        let (path, idx) = self.next_slot();
+        let mut guard = self.store.inner.lock().expect("hook store mutex poisoned");
+        if let Some(slots) = guard.scopes.get(&path)
+            && let Some(HookSlot::Memo(memo)) = slots.get(idx)
+            && let Some(cached) = memo.value.downcast_ref::<String>()
+        {
+            return cached.clone();
+        }
+        let id = format!(":r{}:", guard.next_id);
+        guard.next_id += 1;
+        let slots = guard.scopes.entry(path).or_default();
+        ensure_slot(slots, idx);
+        slots[idx] = HookSlot::Memo(MemoSlot {
+            deps: Box::new(()),
+            value: Box::new(id.clone()),
+        });
+        id
+    }
+
+    /// Schedule a layout effect; currently shares the same flush semantics as [`Cx::use_effect`].
+    pub fn use_layout_effect<D, F>(&mut self, deps: D, effect: F)
+    where
+        D: PartialEq + Send + Sync + 'static,
+        F: FnOnce() -> Option<EffectCleanup> + 'static,
+    {
+        self.use_effect(deps, effect);
+    }
+
+    /// Provide a scoped context value for `key` while executing `f`.
+    pub fn provide_context<T, R>(&mut self, key: &str, value: T, f: impl FnOnce(&mut Cx) -> R) -> R
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.contexts
+            .push((key.to_string(), TypeId::of::<T>(), Arc::new(value)));
+        let result = f(self);
+        self.contexts.pop();
+        result
+    }
+
+    /// Look up the nearest enclosing context value matching `key` and type `T`.
+    pub fn use_context<T>(&self, key: &str, default: T) -> T
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        let tid = TypeId::of::<T>();
+        for (entry_key, entry_tid, val) in self.contexts.iter().rev() {
+            if entry_key == key
+                && *entry_tid == tid
+                && let Some(found) = val.downcast_ref::<T>()
+            {
+                return found.clone();
+            }
+        }
+        default
+    }
+
+    /// Read current URL query parameters and return a setter that pushes updated `?k=v` onto the
+    /// current pathname.
+    pub fn use_search_params(&mut self) -> (SearchParams, Callback<HashMap<String, String>>) {
+        let loc = self.use_location();
+        let params = SearchParams::parse(&loc.search);
+        let nav = self.use_navigate();
+        let pathname = loc.pathname;
+        let setter = Callback::new(move |next: HashMap<String, String>| {
+            let qs = SearchParams::from_map(next).to_query_string();
+            nav.push(format!("{pathname}{qs}"));
+        });
+        (params, setter)
+    }
+
+    /// Take and return the rendered child route node for the current nested route context.
+    pub fn outlet(&mut self) -> VNode {
+        self.take_outlet()
+    }
+
     /// Register a per-frame animation callback receiving `(dt_secs, elapsed_time)`.
     pub fn use_frame<F>(&mut self, f: F)
     where
@@ -512,7 +651,29 @@ impl Cx {
     }
 
     pub fn style_classes(&self, tag: &str, classes: &str) -> NativeStyle {
-        style_from_classes(tag, classes, &self.store.stylesheet)
+        self.style_classes_with_id(tag, None, classes)
+    }
+
+    /// Resolve and cache element styles for `(tag, id, classes)` against the app stylesheet.
+    pub fn style_classes_with_id(&self, tag: &str, id: Option<&str>, classes: &str) -> NativeStyle {
+        let key = (tag.to_string(), id.map(str::to_string), classes.to_string());
+        if let Some(cached) = self
+            .store
+            .inner
+            .lock()
+            .expect("hook store mutex poisoned")
+            .style_cache
+            .get(&key)
+            .cloned()
+        {
+            return cached;
+        }
+        let resolved = style_from_classes_with_id(tag, id, classes, &self.store.stylesheet);
+        let mut guard = self.store.inner.lock().expect("hook store mutex poisoned");
+        if guard.style_cache.len() < MAX_STYLE_CACHE_ENTRIES {
+            guard.style_cache.insert(key, resolved.clone());
+        }
+        resolved
     }
 
     /// Temporarily set route parameters for the duration of `f`, then restore prior parameters.
@@ -521,6 +682,22 @@ impl Cx {
         let result = f(self);
         self.params = prev;
         result
+    }
+
+    /// Push a nested child route node onto the outlet stack for the duration of `f`.
+    pub(crate) fn with_outlet<R>(&mut self, node: VNode, f: impl FnOnce(&mut Cx) -> R) -> R {
+        self.outlets.push(Some(node));
+        let result = f(self);
+        self.outlets.pop();
+        result
+    }
+
+    /// Take the topmost outlet node, returning [`VNode::Empty`] if none is active or already taken.
+    pub(crate) fn take_outlet(&mut self) -> VNode {
+        self.outlets
+            .last_mut()
+            .and_then(Option::take)
+            .unwrap_or(VNode::Empty)
     }
 
     #[cfg(test)]

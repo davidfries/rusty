@@ -24,6 +24,10 @@ pub struct AppIR {
     pub types: Vec<TypeDef>,
     pub constants: Vec<LocalBindingIR>,
     #[serde(default)]
+    pub helpers: Vec<HelperFnIR>,
+    #[serde(default)]
+    pub contexts: Vec<ContextDefIR>,
+    #[serde(default)]
     pub shaders: Vec<ShaderAssetIR>,
     pub components: Vec<ComponentIR>,
     pub routes: Vec<RouteIR>,
@@ -126,6 +130,7 @@ mod tests {
                 optional: true,
                 default_value: Some(ExprIR::StringLit("Tasks".to_string())),
             }],
+            has_children: false,
             hooks: vec![
                 HookIR::UseState {
                     state_var: "items".to_string(),
@@ -144,6 +149,7 @@ mod tests {
                                     TemplatePart::Expr(ExprIR::Ident("query".to_string())),
                                 ])),
                                 method: Some("GET".to_string()),
+                                headers: None,
                                 body: None,
                             })),
                             mutable: false,
@@ -203,6 +209,7 @@ mod tests {
                         to: ExprIR::StringLit("/home".to_string()),
                         style: NativeStyle::default(),
                         dynamic_class: None,
+                        dynamic_style: vec![],
                         children: vec![ViewNodeIR::Text("Home".to_string())],
                     },
                     ViewNodeIR::Routes {
@@ -220,6 +227,7 @@ mod tests {
                                     "opacity".to_string(),
                                     ExprIR::NumberLit(1.0),
                                 )],
+                                id_attr: Some("main".to_string()),
                                 key: Some(ExprIR::StringLit("root".to_string())),
                                 attrs: vec![
                                     ("id".to_string(), AttrValue::Static("main".to_string())),
@@ -302,6 +310,8 @@ mod tests {
                                     }]),
                                 ],
                             })),
+                            children: vec![],
+                            index: false,
                         }],
                     },
                 ],
@@ -314,6 +324,7 @@ mod tests {
             exported: true,
             is_default_export: false,
             props: vec![],
+            has_children: false,
             hooks: vec![HookIR::UseNavigate {
                 var_name: "navigate".to_string(),
             }],
@@ -339,6 +350,8 @@ mod tests {
             ],
             types: vec![todo_type, status_enum, alias],
             constants: vec![],
+            helpers: vec![],
+            contexts: vec![],
             shaders: vec![],
             components: vec![app_component, header_component],
             routes: vec![RouteIR {
@@ -366,6 +379,141 @@ mod tests {
         let app = sample_app();
         let json = serde_json::to_string_pretty(&app).expect("serialize AppIR");
         let decoded: AppIR = serde_json::from_str(&json).expect("deserialize AppIR");
+        assert_eq!(app, decoded);
+    }
+
+    #[test]
+    fn wave2_ir_variants_serde_roundtrip() {
+        let mut app = sample_app();
+        app.helpers.push(HelperFnIR {
+            name: "formatPrice".to_string(),
+            params: vec![ParamIR {
+                name: "n".to_string(),
+                ty: Some(TypeIR::Number),
+            }],
+            return_type: Some(TypeIR::String),
+            body: vec![
+                StmtIR::While {
+                    test: ExprIR::BoolLit(false),
+                    body: vec![StmtIR::Break, StmtIR::Continue],
+                },
+                StmtIR::For {
+                    init: Some(Box::new(StmtIR::Let {
+                        name: "i".to_string(),
+                        ty: Some(TypeIR::Number),
+                        init: ExprIR::NumberLit(0.0),
+                        mutable: true,
+                    })),
+                    test: Some(ExprIR::Binary {
+                        op: BinaryOp::Lt,
+                        left: Box::new(ExprIR::Ident("i".to_string())),
+                        right: Box::new(ExprIR::NumberLit(3.0)),
+                    }),
+                    update: Some(Box::new(StmtIR::Assign {
+                        target: ExprIR::Ident("i".to_string()),
+                        op: AssignOp::NullishAssign,
+                        value: ExprIR::NumberLit(1.0),
+                    })),
+                    body: vec![StmtIR::ForOf {
+                        binding: "x".to_string(),
+                        iterable: ExprIR::ArrayLit(vec![]),
+                        body: vec![StmtIR::Switch {
+                            discriminant: ExprIR::Ident("x".to_string()),
+                            cases: vec![SwitchCaseIR {
+                                test: Some(ExprIR::NumberLit(1.0)),
+                                body: vec![StmtIR::Expr(ExprIR::Binary {
+                                    op: BinaryOp::Pow,
+                                    left: Box::new(ExprIR::Ident("i".to_string())),
+                                    right: Box::new(ExprIR::NumberLit(2.0)),
+                                })],
+                            }],
+                        }],
+                    }],
+                },
+                StmtIR::Return(Some(ExprIR::Unary {
+                    op: UnaryOp::BitNot,
+                    operand: Box::new(ExprIR::EventKey),
+                })),
+            ],
+            is_async: false,
+        });
+        app.contexts.push(ContextDefIR {
+            name: "ThemeContext".to_string(),
+            value_type: TypeIR::String,
+            default_value: ExprIR::StringLit("dark".to_string()),
+        });
+        app.components[0].has_children = true;
+        app.components[0].hooks.extend([
+            HookIR::UseReducer {
+                state_var: "state".to_string(),
+                dispatch_var: "dispatch".to_string(),
+                reducer: ExprIR::Ident("reducer".to_string()),
+                initial: ExprIR::NumberLit(0.0),
+                state_type: TypeIR::Number,
+                action_type: TypeIR::String,
+            },
+            HookIR::UseContext {
+                var_name: "theme".to_string(),
+                context_name: "ThemeContext".to_string(),
+                value_type: TypeIR::String,
+            },
+            HookIR::UseLayoutEffect {
+                body: vec![StmtIR::Expr(ExprIR::StopPropagation)],
+                deps: Some(vec![]),
+                is_async: false,
+            },
+            HookIR::UseId {
+                var_name: "id".to_string(),
+            },
+            HookIR::UseSearchParams {
+                params_var: "searchParams".to_string(),
+                setter_var: Some("setSearchParams".to_string()),
+            },
+        ]);
+        app.components[0].body = ViewNodeIR::ContextProvider {
+            context_name: "ThemeContext".to_string(),
+            value: ExprIR::StringLit("light".to_string()),
+            children: vec![
+                ViewNodeIR::Outlet,
+                ViewNodeIR::Navigate {
+                    to: ExprIR::StringLit("/login".to_string()),
+                    replace: true,
+                },
+                ViewNodeIR::NavLink {
+                    to: ExprIR::StringLit("/home".to_string()),
+                    style: NativeStyle::default(),
+                    active_style: None,
+                    dynamic_class: None,
+                    dynamic_style: vec![("opacity".to_string(), ExprIR::NumberLit(1.0))],
+                    children: vec![ViewNodeIR::EscapeHatch {
+                        label: "Inner".to_string(),
+                        rust_code: None,
+                        fallback_note: "nested".to_string(),
+                    }],
+                },
+                ViewNodeIR::Routes {
+                    routes: vec![RouteNode {
+                        path: "/".to_string(),
+                        element: Box::new(ViewNodeIR::Outlet),
+                        children: vec![RouteNode {
+                            path: "sub".to_string(),
+                            element: Box::new(ViewNodeIR::EscapeHatch {
+                                label: "Nested".to_string(),
+                                rust_code: None,
+                                fallback_note: "nested route".to_string(),
+                            }),
+                            children: vec![],
+                            index: true,
+                        }],
+                        index: false,
+                    }],
+                },
+            ],
+        };
+        assert_eq!(app.components[0].body.count_escape_hatches(), 2);
+
+        let json = serde_json::to_string_pretty(&app).expect("serialize wave2 AppIR");
+        let decoded: AppIR = serde_json::from_str(&json).expect("deserialize wave2 AppIR");
         assert_eq!(app, decoded);
     }
 

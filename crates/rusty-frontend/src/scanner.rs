@@ -133,6 +133,16 @@ fn merge_stylesheet(
             .and_modify(|existing| *existing = existing.merge(&style))
             .or_insert(style);
     }
+    for (id, style) in parsed.ids {
+        target
+            .ids
+            .entry(id)
+            .and_modify(|existing| *existing = existing.merge(&style))
+            .or_insert(style);
+    }
+    for (var, val) in parsed.variables {
+        target.variables.insert(var, val);
+    }
     for warning in parsed.warnings {
         diagnostics.push(
             Diagnostic::warning("RUSTY_CSS", warning.clone()).with_span(SourceSpan {

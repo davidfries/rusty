@@ -59,6 +59,31 @@ pub enum HookIR {
         elapsed_var: Option<String>,
         body: Vec<StmtIR>,
     },
+    UseReducer {
+        state_var: String,
+        dispatch_var: String,
+        reducer: ExprIR,
+        initial: ExprIR,
+        state_type: TypeIR,
+        action_type: TypeIR,
+    },
+    UseContext {
+        var_name: String,
+        context_name: String,
+        value_type: TypeIR,
+    },
+    UseLayoutEffect {
+        body: Vec<StmtIR>,
+        deps: Option<Vec<ExprIR>>,
+        is_async: bool,
+    },
+    UseId {
+        var_name: String,
+    },
+    UseSearchParams {
+        params_var: String,
+        setter_var: Option<String>,
+    },
 }
 
 /// Derived local variable binding declared inside a component body.
@@ -86,6 +111,12 @@ pub enum EventKind {
     Input,
     Submit,
     KeyDown,
+    KeyUp,
+    Focus,
+    Blur,
+    MouseEnter,
+    MouseLeave,
+    Scroll,
 }
 
 /// Binding between an element event and its handler expression.
@@ -110,6 +141,8 @@ pub struct ElementNode {
     pub style: NativeStyle,
     pub dynamic_class: Option<ExprIR>,
     pub dynamic_style: Vec<(String, ExprIR)>,
+    #[serde(default)]
+    pub id_attr: Option<String>,
     pub key: Option<ExprIR>,
     pub attrs: Vec<(String, AttrValue)>,
     pub events: Vec<EventBinding>,
@@ -121,6 +154,10 @@ pub struct ElementNode {
 pub struct RouteNode {
     pub path: String,
     pub element: Box<ViewNodeIR>,
+    #[serde(default)]
+    pub children: Vec<RouteNode>,
+    #[serde(default)]
+    pub index: bool,
 }
 
 /// Lowered JSX view tree node.
@@ -159,7 +196,28 @@ pub enum ViewNodeIR {
         to: ExprIR,
         style: NativeStyle,
         dynamic_class: Option<ExprIR>,
+        #[serde(default)]
+        dynamic_style: Vec<(String, ExprIR)>,
         children: Vec<ViewNodeIR>,
+    },
+    NavLink {
+        to: ExprIR,
+        style: NativeStyle,
+        active_style: Option<NativeStyle>,
+        dynamic_class: Option<ExprIR>,
+        #[serde(default)]
+        dynamic_style: Vec<(String, ExprIR)>,
+        children: Vec<ViewNodeIR>,
+    },
+    ContextProvider {
+        context_name: String,
+        value: ExprIR,
+        children: Vec<ViewNodeIR>,
+    },
+    Outlet,
+    Navigate {
+        to: ExprIR,
+        replace: bool,
     },
     EscapeHatch {
         label: String,
@@ -179,7 +237,11 @@ impl ViewNodeIR {
             Self::ComponentCall { children, .. }
             | Self::Fragment(children)
             | Self::Router { children }
-            | Self::Link { children, .. } => children.iter().map(Self::count_escape_hatches).sum(),
+            | Self::Link { children, .. }
+            | Self::NavLink { children, .. }
+            | Self::ContextProvider { children, .. } => {
+                children.iter().map(Self::count_escape_hatches).sum()
+            }
             Self::Conditional {
                 consequent,
                 alternate,
@@ -189,18 +251,26 @@ impl ViewNodeIR {
                     + alternate.as_deref().map_or(0, Self::count_escape_hatches)
             }
             Self::List { item_view, .. } => item_view.count_escape_hatches(),
-            Self::Routes { routes } => routes
-                .iter()
-                .map(|route| route.element.count_escape_hatches())
-                .sum(),
+            Self::Routes { routes } => routes.iter().map(count_route_escape_hatches).sum(),
             Self::EscapeHatch { .. } => 1,
             Self::Text(_)
             | Self::ExprText(_)
+            | Self::Outlet
+            | Self::Navigate { .. }
             | Self::Canvas3D(_)
             | Self::WgslCanvas(_)
             | Self::Empty => 0,
         }
     }
+}
+
+fn count_route_escape_hatches(route: &RouteNode) -> usize {
+    route.element.count_escape_hatches()
+        + route
+            .children
+            .iter()
+            .map(count_route_escape_hatches)
+            .sum::<usize>()
 }
 
 /// Lowered React function component.
@@ -211,11 +281,31 @@ pub struct ComponentIR {
     pub exported: bool,
     pub is_default_export: bool,
     pub props: Vec<PropDef>,
+    #[serde(default)]
+    pub has_children: bool,
     pub hooks: Vec<HookIR>,
     pub locals: Vec<LocalBindingIR>,
     pub handlers: Vec<HandlerIR>,
     pub native_directives: Vec<String>,
     pub body: ViewNodeIR,
+}
+
+/// Module-level helper function lowered from TypeScript/JavaScript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HelperFnIR {
+    pub name: String,
+    pub params: Vec<ParamIR>,
+    pub return_type: Option<TypeIR>,
+    pub body: Vec<StmtIR>,
+    pub is_async: bool,
+}
+
+/// Module-level React context created via `createContext(defaultValue)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextDefIR {
+    pub name: String,
+    pub value_type: TypeIR,
+    pub default_value: ExprIR,
 }
 
 /// Top-level route mapping extracted from the application router.

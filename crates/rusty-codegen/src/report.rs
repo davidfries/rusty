@@ -155,7 +155,9 @@ fn collect_escape_hatches(component: &str, node: &ViewNodeIR, out: &mut Vec<Stri
         ViewNodeIR::ComponentCall { children, .. }
         | ViewNodeIR::Fragment(children)
         | ViewNodeIR::Router { children }
-        | ViewNodeIR::Link { children, .. } => {
+        | ViewNodeIR::Link { children, .. }
+        | ViewNodeIR::NavLink { children, .. }
+        | ViewNodeIR::ContextProvider { children, .. } => {
             for child in children {
                 collect_escape_hatches(component, child, out);
             }
@@ -175,13 +177,26 @@ fn collect_escape_hatches(component: &str, node: &ViewNodeIR, out: &mut Vec<Stri
         }
         ViewNodeIR::Routes { routes } => {
             for route in routes {
-                collect_escape_hatches(component, &route.element, out);
+                collect_route_escape_hatches(component, route, out);
             }
         }
         ViewNodeIR::Text(_)
         | ViewNodeIR::ExprText(_)
+        | ViewNodeIR::Outlet
+        | ViewNodeIR::Navigate { .. }
         | ViewNodeIR::Canvas3D(_)
         | ViewNodeIR::WgslCanvas(_)
         | ViewNodeIR::Empty => {}
+    }
+}
+
+fn collect_route_escape_hatches(
+    component: &str,
+    route: &rusty_ir::RouteNode,
+    out: &mut Vec<String>,
+) {
+    collect_escape_hatches(component, &route.element, out);
+    for child in &route.children {
+        collect_route_escape_hatches(component, child, out);
     }
 }

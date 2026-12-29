@@ -7,7 +7,9 @@ pub mod layout;
 pub mod platform;
 pub mod renderer;
 pub mod router;
+pub mod storage;
 pub mod style_helpers;
+pub mod timers;
 pub mod vdom;
 
 use anyhow::Result;
@@ -54,17 +56,27 @@ pub mod prelude {
     pub use crate::headless::HeadlessApp;
     pub use crate::hooks::{Callback, Cx, EffectCleanup, RefHandle, StateSetter};
     pub use crate::http::{FetchOptions, FetchResponse, fetch, fetch_with, spawn_async};
-    pub use crate::router::{Location, NavigateFn, Params};
-    pub use crate::style_helpers::{style_from_classes, unsupported_browser_api};
+    pub use crate::router::{
+        Location, NavigateFn, Params, SearchParams, match_route, match_route_prefix,
+    };
+    pub use crate::style_helpers::{
+        JsError, apply_dynamic_style, clsx, join_classes, js_typeof, merge_dynamic_style,
+        style_from_classes, style_from_classes_with_id, unsupported_browser_api,
+    };
+    pub use crate::timers::{clear_timer, math_random, now_ms, set_interval, set_timeout};
     pub use crate::vdom::{
-        ElementBuilder, RouteEntry, VNode, canvas_3d, el, empty, escape_hatch, fragment, link,
-        route, router, routes, text, wgsl_canvas,
+        ElementBuilder, RouteEntry, VNode, canvas_3d, el, empty, escape_hatch, fragment,
+        index_route, link, nav_link, navigate, outlet, route, route_with_children, router, routes,
+        text, wgsl_canvas,
     };
     pub use crate::{AppConfig, launch_app};
     pub use rusty_style::{
-        AlignItems, AlignSelf, BoxShadow, Color, CssStylesheet, Cursor, Dimension, Display, Edges,
-        FlexDirection, FlexWrap, FontWeight, JustifyContent, NativeStyle, Overflow, Position,
-        TextAlign, parse_color, parse_css, parse_tailwind_classes, resolve_element_style,
+        AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint,
+        Color, CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap,
+        FontFamily, FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient,
+        NativeStyle, Overflow, PointerEvents, Position, TextAlign, TextTransform, Transform2D,
+        Visibility, WhiteSpace, parse_color, parse_css, parse_tailwind_classes,
+        resolve_element_style, resolve_element_style_with_id,
     };
     pub use std::collections::HashMap;
     pub use std::sync::Arc;

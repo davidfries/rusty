@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rusty_style::Cursor;
+use rusty_style::{Cursor, Overflow};
 use softbuffer::{Context as SoftContext, Surface as SoftSurface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -16,8 +16,12 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::AppConfig;
 use crate::gpu::{GpuSurface, GpuWindowPresenter, OrbitState};
 use crate::hooks::{Cx, HookStore};
-use crate::layout::{LayoutTree, compute_layout};
-use crate::renderer::{GpuViewportLayer, InteractionState, Renderer, SkiaSoftwareRenderer};
+use crate::layout::{LayoutTree, compute_layout_with_scroll};
+use crate::renderer::{
+    GpuViewportLayer, InteractionState, Renderer, SELECT_OPTION_ROW_HEIGHT, SkiaSoftwareRenderer,
+    collect_select_options, effective_checked, format_range_value, is_checkbox_node, is_radio_node,
+    is_range_node, node_screen_origin, parse_range_params, select_dropdown_rect,
+};
 use crate::vdom::VNode;
 
 /// Platform backend abstraction.
@@ -73,8 +77,11 @@ pub struct DesktopPlatform<F> {
     minimized: bool,
     dragging_orbit: bool,
     active_orbit_node: Option<usize>,
+    orbit_drag_moved: bool,
+    drag_start_pos: (f32, f32),
     last_drag_pos: (f32, f32),
     uncontrolled_values: HashMap<String, String>,
+    uncontrolled_checked: HashMap<String, bool>,
     cursor_positions: HashMap<String, usize>,
     consecutive_present_errors: u32,
     event_loop: Option<EventLoop<UserEvent>>,
@@ -120,8 +127,11 @@ where
             minimized: false,
             dragging_orbit: false,
             active_orbit_node: None,
+            orbit_drag_moved: false,
+            drag_start_pos: (0.0, 0.0),
             last_drag_pos: (0.0, 0.0),
             uncontrolled_values: HashMap::new(),
+            uncontrolled_checked: HashMap::new(),
             cursor_positions: HashMap::new(),
             consecutive_present_errors: 0,
             event_loop: Some(event_loop),
@@ -215,13 +225,32 @@ where
                 break;
             }
         }
-        let tree = compute_layout(&vnode, logical_w, logical_h, self.renderer.font_engine());
+        let tree = compute_layout_with_scroll(
+            &vnode,
+            logical_w,
+            logical_h,
+            self.renderer.font_engine(),
+            Some(self.store.stylesheet()),
+            &self.interaction.node_scrolls,
+        );
 
         self.uncontrolled_values.retain(|fk, _| {
+            tree.nodes.iter().any(|n| {
+                (n.is_input() || n.tag() == Some("select"))
+                    && n.input_value.is_none()
+                    && &n.focus_key == fk
+            })
+        });
+        self.uncontrolled_checked.retain(|fk, _| {
             tree.nodes
                 .iter()
-                .any(|n| n.is_input() && n.input_value.is_none() && &n.focus_key == fk)
+                .any(|n| n.is_input() && n.checked.is_none() && &n.focus_key == fk)
         });
+        self.interaction
+            .node_scrolls
+            .retain(|fk, _| tree.nodes.iter().any(|n| &n.focus_key == fk));
+        self.renderer
+            .set_uncontrolled(&self.uncontrolled_values, &self.uncontrolled_checked);
         self.cursor_positions.retain(|fk, pos| {
             let Some(node) = tree
                 .nodes
@@ -245,6 +274,14 @@ where
             self.interaction.caret_pos = None;
             self.interaction.selection_all = false;
         }
+        if let Some(ref open_key) = self.interaction.open_select_key
+            && !tree
+                .nodes
+                .iter()
+                .any(|n| !n.hidden && n.tag() == Some("select") && &n.focus_key == open_key)
+        {
+            self.interaction.open_select_key = None;
+        }
 
         let prev_scroll = self.interaction.scroll_y;
         self.interaction.scroll_y = self.interaction.scroll_y.clamp(0.0, tree.max_scroll_y());
@@ -266,6 +303,8 @@ where
         };
 
         let should_animate = self.should_animate();
+        self.renderer
+            .set_uncontrolled(&self.uncontrolled_values, &self.uncontrolled_checked);
         let w = self.renderer.width();
         let h = self.renderer.height();
         match self.backend.as_mut() {
@@ -358,16 +397,149 @@ where
                 Cursor::Pointer => CursorIcon::Pointer,
                 Cursor::Text => CursorIcon::Text,
                 Cursor::NotAllowed => CursorIcon::NotAllowed,
+                Cursor::Grab => CursorIcon::Grab,
+                Cursor::Grabbing => CursorIcon::Grabbing,
+                Cursor::Move => CursorIcon::Move,
+                Cursor::Crosshair => CursorIcon::Crosshair,
+                Cursor::Wait => CursorIcon::Wait,
+                Cursor::Help => CursorIcon::Help,
+                Cursor::ColResize => CursorIcon::ColResize,
+                Cursor::RowResize => CursorIcon::RowResize,
+                Cursor::NwseResize => CursorIcon::NwseResize,
+                Cursor::NeswResize => CursorIcon::NeswResize,
+                Cursor::ZoomIn => CursorIcon::ZoomIn,
+                Cursor::ZoomOut => CursorIcon::ZoomOut,
                 Cursor::Default => CursorIcon::Default,
             };
             window.set_cursor(icon);
         }
 
         if self.interaction.hovered_node != hit {
+            let old_hit = self.interaction.hovered_node;
             self.interaction.hovered_node = hit;
+            let (leave_cbs, enter_cbs) = collect_hover_transitions(tree, old_hit, hit);
             self.ui_dirty = true;
+            for cb in leave_cbs {
+                cb();
+            }
+            for cb in enter_cbs {
+                cb();
+            }
             self.request_redraw();
         }
+    }
+
+    fn set_focus(&mut self, next_focus: Option<String>) -> bool {
+        if self.interaction.focused_key == next_focus {
+            return false;
+        }
+        let (blur_cb, focus_cb, next_is_input) = match self.tree.as_ref() {
+            Some(tree) => {
+                let blur = self.interaction.focused_key.as_deref().and_then(|fk| {
+                    tree.nodes
+                        .iter()
+                        .find(|n| !n.hidden && !n.disabled && n.focus_key == fk)
+                        .and_then(|n| n.on_blur.clone())
+                });
+                let next_node = next_focus.as_deref().and_then(|fk| {
+                    tree.nodes
+                        .iter()
+                        .find(|n| !n.hidden && !n.disabled && n.focus_key == fk)
+                });
+                let focus = next_node.and_then(|n| n.on_focus.clone());
+                let is_input = next_node.is_some_and(|n| n.is_input());
+                (blur, focus, is_input)
+            }
+            None => (None, None, false),
+        };
+
+        if self.interaction.open_select_key.as_deref() != next_focus.as_deref() {
+            self.interaction.open_select_key = None;
+        }
+        self.interaction.focused_key = next_focus.clone();
+        self.interaction.selection_all = false;
+        if let Some(ref fk) = next_focus
+            && next_is_input
+        {
+            let end = self.input_char_len(fk);
+            self.cursor_positions.insert(fk.clone(), end);
+            self.interaction.caret_pos = Some(end);
+        } else {
+            self.interaction.caret_pos = None;
+        }
+        self.ui_dirty = true;
+
+        if let Some(cb) = blur_cb {
+            cb();
+        }
+        if let Some(cb) = focus_cb {
+            cb();
+        }
+        true
+    }
+
+    fn scroll_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        let mut consumed = None;
+        if let Some(ref tree) = self.tree {
+            let mut cur = tree.hit_test(x, y, self.interaction.scroll_y);
+            while let Some(id) = cur {
+                let node = &tree.nodes[id];
+                let scrolls_y = matches!(
+                    node.style.overflow_y,
+                    Some(Overflow::Scroll | Overflow::Auto)
+                ) && node.content_scroll_height > node.height + 0.5;
+                let scrolls_x = matches!(
+                    node.style.overflow_x,
+                    Some(Overflow::Scroll | Overflow::Auto)
+                ) && node.content_scroll_width > node.width + 0.5;
+                if scrolls_x || scrolls_y {
+                    let (cur_x, cur_y) = self
+                        .interaction
+                        .node_scrolls
+                        .get(&node.focus_key)
+                        .copied()
+                        .unwrap_or((node.scroll_offset_x, node.scroll_offset_y));
+                    let max_x = (node.content_scroll_width - node.width).max(0.0);
+                    let max_y = (node.content_scroll_height - node.height).max(0.0);
+                    let next_x = if scrolls_x {
+                        (cur_x + dx).clamp(0.0, max_x)
+                    } else {
+                        cur_x
+                    };
+                    let next_y = if scrolls_y {
+                        (cur_y + dy).clamp(0.0, max_y)
+                    } else {
+                        cur_y
+                    };
+                    if (next_x - cur_x).abs() > 0.1 || (next_y - cur_y).abs() > 0.1 {
+                        consumed = Some((node.focus_key.clone(), (next_x, next_y)));
+                        break;
+                    }
+                }
+                cur = node.parent;
+            }
+        }
+
+        if let Some((key, offsets)) = consumed {
+            self.interaction.node_scrolls.insert(key, offsets);
+            self.rebuild_layout();
+            self.update_hover();
+            self.request_redraw();
+            return true;
+        }
+
+        if let Some(ref tree) = self.tree {
+            let max_scroll = tree.max_scroll_y();
+            let next = (self.interaction.scroll_y + dy).clamp(0.0, max_scroll);
+            if (next - self.interaction.scroll_y).abs() > 0.1 {
+                self.interaction.scroll_y = next;
+                self.ui_dirty = true;
+                self.update_hover();
+                self.request_redraw();
+                return true;
+            }
+        }
+        false
     }
 
     fn input_char_len(&self, focus_key: &str) -> usize {
@@ -391,18 +563,91 @@ where
 
     fn handle_click(&mut self) {
         let (x, y) = self.cursor_logical;
-        let (on_click, on_submit, next_focus) = {
+
+        // First check if an open <select> dropdown menu is clicked.
+        if let Some(open_key) = self.interaction.open_select_key.clone() {
+            let mut option_selection = None;
+            let mut inside_select = false;
+            if let Some(ref tree) = self.tree
+                && let Some(sel) = tree
+                    .nodes
+                    .iter()
+                    .find(|n| !n.hidden && n.tag() == Some("select") && n.focus_key == open_key)
+            {
+                let (sx, sy) = node_screen_origin(tree, sel.id, self.interaction.scroll_y);
+                inside_select = x >= sx && x <= sx + sel.width && y >= sy && y <= sy + sel.height;
+                let options = collect_select_options(tree, sel.id);
+                if !options.is_empty() {
+                    let drop = select_dropdown_rect(
+                        tree,
+                        sel.id,
+                        options.len(),
+                        self.interaction.scroll_y,
+                    );
+                    if x >= drop[0]
+                        && x <= drop[0] + drop[2]
+                        && y >= drop[1]
+                        && y <= drop[1] + drop[3]
+                    {
+                        let idx = ((y - drop[1]) / SELECT_OPTION_ROW_HEIGHT).floor() as usize;
+                        if let Some((val, _)) = options.get(idx) {
+                            option_selection = Some((
+                                sel.input_value.is_none(),
+                                sel.on_change.clone(),
+                                val.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some((is_uncontrolled, on_change, val)) = option_selection {
+                self.interaction.open_select_key = None;
+                if is_uncontrolled {
+                    self.uncontrolled_values.insert(open_key, val.clone());
+                }
+                if let Some(cb) = on_change {
+                    cb(val);
+                }
+                self.ui_dirty = true;
+                self.request_redraw();
+                return;
+            } else if !inside_select {
+                self.interaction.open_select_key = None;
+                self.ui_dirty = true;
+            }
+        }
+
+        let click_action = {
             let Some(ref tree) = self.tree else {
                 return;
             };
             let hit = tree.hit_test(x, y, self.interaction.scroll_y);
-            let interactive = hit.and_then(|id| tree.find_interactive_ancestor(id));
+            let interactive = hit.and_then(|id| {
+                let mut cur = Some(id);
+                while let Some(nid) = cur {
+                    let n = &tree.nodes[nid];
+                    if !n.hidden {
+                        let is_select = n.tag() == Some("select");
+                        let is_disabled_control =
+                            n.disabled && (n.tag() == Some("button") || n.is_input() || is_select);
+                        if is_disabled_control
+                            || n.on_click.is_some()
+                            || n.is_input()
+                            || is_select
+                            || tree.should_submit_form(nid)
+                            || n.tab_index.is_some_and(|t| t >= 0)
+                        {
+                            return Some(nid);
+                        }
+                    }
+                    cur = n.parent;
+                }
+                None
+            });
             let Some(id) = interactive else {
-                let changed = self.interaction.focused_key.take().is_some();
-                if changed {
-                    self.interaction.caret_pos = None;
-                    self.interaction.selection_all = false;
-                    self.ui_dirty = true;
+                let changed = self.set_focus(None);
+                if changed || self.ui_dirty {
                     self.request_redraw();
                 }
                 return;
@@ -411,7 +656,12 @@ where
             if node.disabled {
                 return;
             }
-            let focus = node.is_input().then(|| node.focus_key.clone());
+            let is_select = node.tag() == Some("select");
+            let is_focusable = node.is_input()
+                || is_select
+                || matches!(node.tag(), Some("button" | "a"))
+                || node.tab_index.is_some_and(|t| t >= 0);
+            let focus = is_focusable.then(|| node.focus_key.clone());
             let click_cb = node.on_click.clone();
             let submit_cb = if tree.should_submit_form(id) {
                 tree.find_enclosing_form(id)
@@ -419,21 +669,122 @@ where
             } else {
                 None
             };
-            (click_cb, submit_cb, focus)
+
+            let control_action = if is_checkbox_node(node) {
+                let cur = effective_checked(node, &self.uncontrolled_checked);
+                let next = !cur;
+                Some(ControlClickAction::Checkbox {
+                    fk: node.focus_key.clone(),
+                    is_uncontrolled: node.checked.is_none(),
+                    next,
+                    on_change_checked: node.on_change_checked.clone(),
+                    on_change: node.on_change.clone(),
+                })
+            } else if is_radio_node(node) {
+                let val = node
+                    .input_value
+                    .clone()
+                    .or_else(|| node.attrs.get("value").cloned())
+                    .unwrap_or_else(|| "on".to_string());
+                Some(ControlClickAction::Radio {
+                    fk: node.focus_key.clone(),
+                    is_uncontrolled: node.checked.is_none(),
+                    val,
+                    on_change_checked: node.on_change_checked.clone(),
+                    on_change: node.on_change.clone(),
+                })
+            } else if is_range_node(node) {
+                let (min, max, _, step) = parse_range_params(node);
+                let (sx, _) = node_screen_origin(tree, id, self.interaction.scroll_y);
+                let thumb_r = 8.0_f32.min(node.height * 0.48);
+                let travel = (node.width - thumb_r * 2.0).max(1.0);
+                let ratio = ((x - (sx + thumb_r)) / travel).clamp(0.0, 1.0);
+                let raw = min + ratio * (max - min);
+                let val = match step {
+                    Some(s) if s > 0.0 => (min + ((raw - min) / s).round() * s).clamp(min, max),
+                    _ => raw.clamp(min, max),
+                };
+                Some(ControlClickAction::Range {
+                    fk: node.focus_key.clone(),
+                    is_uncontrolled: node.input_value.is_none(),
+                    formatted: format_range_value(val),
+                    on_change: node.on_change.clone(),
+                })
+            } else if is_select {
+                Some(ControlClickAction::SelectToggle {
+                    fk: node.focus_key.clone(),
+                })
+            } else {
+                None
+            };
+
+            (click_cb, submit_cb, focus, control_action)
         };
 
-        let focus_changed = self.interaction.focused_key != next_focus;
-        self.interaction.focused_key = next_focus.clone();
-        if focus_changed {
-            self.interaction.selection_all = false;
-            if let Some(ref fk) = next_focus {
-                let end = self.input_char_len(fk);
-                self.cursor_positions.insert(fk.clone(), end);
-                self.interaction.caret_pos = Some(end);
-            } else {
-                self.interaction.caret_pos = None;
+        let (on_click, on_submit, next_focus, control_action) = click_action;
+        let focus_changed = self.set_focus(next_focus);
+
+        if let Some(action) = control_action {
+            match action {
+                ControlClickAction::Checkbox {
+                    fk,
+                    is_uncontrolled,
+                    next,
+                    on_change_checked,
+                    on_change,
+                } => {
+                    if is_uncontrolled {
+                        self.uncontrolled_checked.insert(fk, next);
+                    }
+                    if let Some(cb) = on_change_checked {
+                        cb(next);
+                    }
+                    if let Some(cb) = on_change {
+                        cb(next.to_string());
+                    }
+                    self.ui_dirty = true;
+                }
+                ControlClickAction::Radio {
+                    fk,
+                    is_uncontrolled,
+                    val,
+                    on_change_checked,
+                    on_change,
+                } => {
+                    if is_uncontrolled {
+                        self.uncontrolled_checked.insert(fk, true);
+                    }
+                    if let Some(cb) = on_change_checked {
+                        cb(true);
+                    }
+                    if let Some(cb) = on_change {
+                        cb(val);
+                    }
+                    self.ui_dirty = true;
+                }
+                ControlClickAction::Range {
+                    fk,
+                    is_uncontrolled,
+                    formatted,
+                    on_change,
+                } => {
+                    if is_uncontrolled {
+                        self.uncontrolled_values.insert(fk, formatted.clone());
+                    }
+                    if let Some(cb) = on_change {
+                        cb(formatted);
+                    }
+                    self.ui_dirty = true;
+                }
+                ControlClickAction::SelectToggle { fk } => {
+                    if self.interaction.open_select_key.as_deref() == Some(fk.as_str()) {
+                        self.interaction.open_select_key = None;
+                    } else {
+                        self.interaction.open_select_key = Some(fk);
+                    }
+                    self.ui_dirty = true;
+                }
             }
-            self.ui_dirty = true;
         }
 
         if let Some(cb) = on_click {
@@ -442,7 +793,7 @@ where
         if let Some(cb) = on_submit {
             cb();
         }
-        if focus_changed || self.store.is_dirty() {
+        if focus_changed || self.ui_dirty || self.store.is_dirty() {
             self.request_redraw();
         }
     }
@@ -467,33 +818,11 @@ where
             None => 0,
         };
         let next_key = focusables[next_idx].clone();
-        let is_input = self
-            .tree
-            .as_ref()
-            .and_then(|tree| {
-                tree.nodes
-                    .iter()
-                    .find(|n| !n.hidden && n.focus_key == next_key)
-            })
-            .is_some_and(|n| n.is_input());
-        self.interaction.focused_key = Some(next_key.clone());
-        self.interaction.selection_all = false;
-        if is_input {
-            let end = self.input_char_len(&next_key);
-            self.cursor_positions.insert(next_key, end);
-            self.interaction.caret_pos = Some(end);
-        } else {
-            self.interaction.caret_pos = None;
-        }
-        self.ui_dirty = true;
+        self.set_focus(Some(next_key));
         self.request_redraw();
     }
 
     fn handle_keyboard(&mut self, event: &winit::event::KeyEvent) {
-        if event.state != ElementState::Pressed {
-            return;
-        }
-
         let key_name = match &event.logical_key {
             Key::Named(NamedKey::Enter) => "Enter".to_string(),
             Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
@@ -511,6 +840,36 @@ where
             other => format!("{other:?}"),
         };
 
+        if event.state == ElementState::Released {
+            let on_key_up = self.interaction.focused_key.as_ref().and_then(|fk| {
+                let tree = self.tree.as_ref()?;
+                let node = tree
+                    .nodes
+                    .iter()
+                    .find(|n| !n.hidden && !n.disabled && &n.focus_key == fk)?;
+                node.on_key_up.clone()
+            });
+            if let Some(cb) = on_key_up {
+                cb(key_name);
+                if self.store.is_dirty() {
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+
+        if event.state != ElementState::Pressed {
+            return;
+        }
+
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && self.interaction.open_select_key.take().is_some()
+        {
+            self.ui_dirty = true;
+            self.request_redraw();
+            return;
+        }
+
         let focused_key = self.interaction.focused_key.clone();
         let focused_info = focused_key.as_ref().and_then(|fk| {
             let tree = self.tree.as_ref()?;
@@ -527,17 +886,30 @@ where
                 .clone()
                 .or_else(|| self.uncontrolled_values.get(fk).cloned())
                 .unwrap_or_default();
-            let submit = tree
-                .find_enclosing_form(node.id)
-                .and_then(|fid| tree.nodes[fid].on_submit.clone());
+            let submit = if tree.should_submit_form(node.id) {
+                tree.find_enclosing_form(node.id)
+                    .and_then(|fid| tree.nodes[fid].on_submit.clone())
+            } else if node.is_input() {
+                tree.find_enclosing_form(node.id)
+                    .and_then(|fid| tree.nodes[fid].on_submit.clone())
+            } else {
+                None
+            };
             Some((
                 node.on_key_down.clone(),
                 node.on_change.clone(),
+                node.on_change_checked.clone(),
+                node.on_click.clone(),
                 val,
                 is_uncontrolled,
+                node.checked,
                 submit,
                 node.is_input(),
-                node.tag() == Some("textarea"),
+                node.tag().map(str::to_string),
+                is_checkbox_node(node),
+                is_radio_node(node),
+                node.attrs.get("value").cloned(),
+                effective_checked(node, &self.uncontrolled_checked),
             ))
         });
 
@@ -556,15 +928,88 @@ where
         let Some((
             _,
             on_change_cb,
+            on_change_checked_cb,
+            on_click_cb,
             current_val,
             is_uncontrolled,
+            checked_prop,
             on_submit_cb,
             is_input,
-            is_textarea,
+            tag,
+            is_checkbox,
+            is_radio,
+            attr_value,
+            cur_checked,
         )) = focused_info
         else {
             return;
         };
+
+        let is_enter = matches!(event.logical_key, Key::Named(NamedKey::Enter));
+        let is_space = matches!(event.logical_key, Key::Named(NamedKey::Space));
+        let is_textarea = tag.as_deref() == Some("textarea");
+
+        if tag.as_deref() == Some("button") && (is_enter || is_space) {
+            if let Some(cb) = on_click_cb {
+                cb();
+            }
+            if let Some(cb) = on_submit_cb {
+                cb();
+            }
+            self.request_redraw();
+            return;
+        }
+        if tag.as_deref() == Some("a") && is_enter {
+            if let Some(cb) = on_click_cb {
+                cb();
+            }
+            self.request_redraw();
+            return;
+        }
+        if tag.as_deref() == Some("select") && (is_enter || is_space) {
+            if self.interaction.open_select_key.as_deref() == Some(fk.as_str()) {
+                self.interaction.open_select_key = None;
+            } else {
+                self.interaction.open_select_key = Some(fk);
+            }
+            self.ui_dirty = true;
+            self.request_redraw();
+            return;
+        }
+        if is_checkbox && is_space {
+            let next = !cur_checked;
+            if checked_prop.is_none() {
+                self.uncontrolled_checked.insert(fk, next);
+            }
+            if let Some(cb) = on_change_checked_cb {
+                cb(next);
+            }
+            if let Some(cb) = on_change_cb {
+                cb(next.to_string());
+            }
+            self.ui_dirty = true;
+            self.request_redraw();
+            return;
+        }
+        if is_radio && is_space {
+            if checked_prop.is_none() {
+                self.uncontrolled_checked.insert(fk, true);
+            }
+            if let Some(cb) = on_change_checked_cb {
+                cb(true);
+            }
+            if let Some(cb) = on_change_cb {
+                let val = if !current_val.is_empty() {
+                    current_val
+                } else {
+                    attr_value.unwrap_or_else(|| "on".to_string())
+                };
+                cb(val);
+            }
+            self.ui_dirty = true;
+            self.request_redraw();
+            return;
+        }
 
         if !is_input {
             return;
@@ -592,11 +1037,9 @@ where
 
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.interaction.focused_key = None;
-                self.interaction.caret_pos = None;
-                self.interaction.selection_all = false;
-                self.ui_dirty = true;
-                self.request_redraw();
+                if self.set_focus(None) {
+                    self.request_redraw();
+                }
             }
             Key::Named(NamedKey::ArrowLeft) => {
                 if self.interaction.selection_all {
@@ -758,6 +1201,77 @@ where
     }
 }
 
+enum ControlClickAction {
+    Checkbox {
+        fk: String,
+        is_uncontrolled: bool,
+        next: bool,
+        on_change_checked: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+        on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    },
+    Radio {
+        fk: String,
+        is_uncontrolled: bool,
+        val: String,
+        on_change_checked: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+        on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    },
+    Range {
+        fk: String,
+        is_uncontrolled: bool,
+        formatted: String,
+        on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    },
+    SelectToggle {
+        fk: String,
+    },
+}
+
+fn ancestor_chain_ids(tree: &LayoutTree, start: Option<usize>) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    while let Some(id) = cur {
+        out.push(id);
+        cur = tree.nodes.get(id).and_then(|n| n.parent);
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn collect_hover_transitions(
+    tree: &LayoutTree,
+    old_hit: Option<usize>,
+    new_hit: Option<usize>,
+) -> (
+    Vec<Arc<dyn Fn() + Send + Sync>>,
+    Vec<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let old_chain = ancestor_chain_ids(tree, old_hit);
+    let new_chain = ancestor_chain_ids(tree, new_hit);
+
+    let mut leave = Vec::new();
+    for &id in &old_chain {
+        if !new_chain.contains(&id)
+            && let Some(node) = tree.nodes.get(id)
+            && !node.disabled
+            && let Some(ref cb) = node.on_mouse_leave
+        {
+            leave.push(cb.clone());
+        }
+    }
+    let mut enter = Vec::new();
+    for &id in &new_chain {
+        if !old_chain.contains(&id)
+            && let Some(node) = tree.nodes.get(id)
+            && !node.disabled
+            && let Some(ref cb) = node.on_mouse_enter
+        {
+            enter.push(cb.clone());
+        }
+    }
+    (leave, enter)
+}
+
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -812,7 +1326,11 @@ fn collect_focusable_dfs(tree: &LayoutTree, node_id: usize, out: &mut Vec<String
     if node.hidden || node.style.opacity.unwrap_or(1.0) <= 0.001 {
         return;
     }
-    if !node.disabled && (node.is_input() || node.tag() == Some("button")) {
+    let explicitly_negative = node.tab_index.is_some_and(|t| t < 0);
+    let is_focusable = node.is_input()
+        || matches!(node.tag(), Some("button" | "a" | "select"))
+        || node.tab_index.is_some_and(|t| t >= 0);
+    if !node.disabled && !explicitly_negative && is_focusable {
         out.push(node.focus_key.clone());
     }
     for &child in &node.children {
@@ -966,29 +1484,47 @@ where
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
             }
+            WindowEvent::Focused(false) => {
+                self.dragging_orbit = false;
+                self.active_orbit_node = None;
+                self.orbit_drag_moved = false;
+                if self.interaction.active_node.take().is_some() {
+                    self.ui_dirty = true;
+                    self.request_redraw();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_logical = (
                     position.x as f32 / self.scale_factor,
                     position.y as f32 / self.scale_factor,
                 );
                 self.interaction.mouse_pos = self.cursor_logical;
-                if self.dragging_orbit
-                    && let Some(node_id) = self.active_orbit_node
-                {
-                    let dx = self.cursor_logical.0 - self.last_drag_pos.0;
-                    let dy = self.cursor_logical.1 - self.last_drag_pos.1;
-                    self.last_drag_pos = self.cursor_logical;
-                    let current = self.interaction.orbit_for(node_id);
-                    let next = OrbitState {
-                        yaw: current.yaw - dx * 0.008,
-                        pitch: (current.pitch + dy * 0.008).clamp(-1.45, 1.45),
-                        zoom: current.zoom,
-                    };
-                    self.interaction.per_node_orbit.insert(node_id, next);
-                    self.interaction.orbit_yaw = next.yaw;
-                    self.interaction.orbit_pitch = next.pitch;
-                    self.interaction.orbit_zoom = next.zoom;
-                    self.request_redraw();
+                if let Some(node_id) = self.active_orbit_node {
+                    if !self.dragging_orbit {
+                        let moved_x = self.cursor_logical.0 - self.drag_start_pos.0;
+                        let moved_y = self.cursor_logical.1 - self.drag_start_pos.1;
+                        if (moved_x * moved_x + moved_y * moved_y).sqrt() > 3.0 {
+                            self.dragging_orbit = true;
+                            self.orbit_drag_moved = true;
+                            self.last_drag_pos = self.cursor_logical;
+                        }
+                    }
+                    if self.dragging_orbit {
+                        let dx = self.cursor_logical.0 - self.last_drag_pos.0;
+                        let dy = self.cursor_logical.1 - self.last_drag_pos.1;
+                        self.last_drag_pos = self.cursor_logical;
+                        let current = self.interaction.orbit_for(node_id);
+                        let next = OrbitState {
+                            yaw: current.yaw - dx * 0.008,
+                            pitch: (current.pitch + dy * 0.008).clamp(-1.45, 1.45),
+                            zoom: current.zoom,
+                        };
+                        self.interaction.per_node_orbit.insert(node_id, next);
+                        self.interaction.orbit_yaw = next.yaw;
+                        self.interaction.orbit_pitch = next.pitch;
+                        self.interaction.orbit_zoom = next.zoom;
+                        self.request_redraw();
+                    }
                 }
                 self.update_hover();
             }
@@ -997,27 +1533,54 @@ where
                 button: MouseButton::Left,
                 ..
             } => {
+                if let Some(ref tree) = self.tree {
+                    let next_active = tree.hit_test(
+                        self.cursor_logical.0,
+                        self.cursor_logical.1,
+                        self.interaction.scroll_y,
+                    );
+                    if self.interaction.active_node != next_active {
+                        self.interaction.active_node = next_active;
+                        self.ui_dirty = true;
+                        self.request_redraw();
+                    }
+                }
                 if let Some(node_id) =
                     self.orbit_canvas_at(self.cursor_logical.0, self.cursor_logical.1)
                 {
-                    self.dragging_orbit = true;
                     self.active_orbit_node = Some(node_id);
+                    self.drag_start_pos = self.cursor_logical;
                     self.last_drag_pos = self.cursor_logical;
+                    self.dragging_orbit = false;
+                    self.orbit_drag_moved = false;
+                } else {
+                    self.handle_click();
                 }
-                self.handle_click();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } => {
+                let had_orbit = self.active_orbit_node.take().is_some();
+                let did_drag = self.orbit_drag_moved;
                 self.dragging_orbit = false;
-                self.active_orbit_node = None;
+                self.orbit_drag_moved = false;
+                if self.interaction.active_node.take().is_some() {
+                    self.ui_dirty = true;
+                    self.request_redraw();
+                }
+                if had_orbit && !did_drag {
+                    self.handle_click();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 40.0,
-                    MouseScrollDelta::PixelDelta(pos) => -(pos.y as f32) / self.scale_factor,
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 40.0, -y * 40.0),
+                    MouseScrollDelta::PixelDelta(pos) => (
+                        -(pos.x as f32) / self.scale_factor,
+                        -(pos.y as f32) / self.scale_factor,
+                    ),
                 };
                 if let Some(node_id) =
                     self.orbit_canvas_at(self.cursor_logical.0, self.cursor_logical.1)
@@ -1035,15 +1598,8 @@ where
                         self.interaction.orbit_zoom = next.zoom;
                         self.request_redraw();
                     }
-                } else if let Some(ref tree) = self.tree {
-                    let max_scroll = tree.max_scroll_y();
-                    let next = (self.interaction.scroll_y + dy).clamp(0.0, max_scroll);
-                    if (next - self.interaction.scroll_y).abs() > 0.1 {
-                        self.interaction.scroll_y = next;
-                        self.ui_dirty = true;
-                        self.update_hover();
-                        self.request_redraw();
-                    }
+                } else {
+                    self.scroll_at(self.cursor_logical.0, self.cursor_logical.1, dx, dy);
                 }
             }
             WindowEvent::KeyboardInput { ref event, .. } => {

@@ -1,10 +1,129 @@
-use rusty_style::{CssStylesheet, NativeStyle, resolve_element_style};
+use std::any::TypeId;
+use std::fmt;
+
+use rusty_style::{
+    CssStylesheet, NativeStyle, parse_inline_style, resolve_element_style,
+    resolve_element_style_with_id,
+};
 
 /// Resolve an element's style from its HTML tag name, whitespace-separated CSS/Tailwind classes,
 /// and the application's parsed stylesheet.
 pub fn style_from_classes(tag: &str, classes: &str, stylesheet: &CssStylesheet) -> NativeStyle {
     let class_opt = (!classes.trim().is_empty()).then_some(classes);
     resolve_element_style(tag, class_opt, &[], Some(stylesheet)).0
+}
+
+/// Resolve an element's style from its HTML tag name, optional `id` attribute,
+/// whitespace-separated CSS/Tailwind classes, and the application's parsed stylesheet.
+pub fn style_from_classes_with_id(
+    tag: &str,
+    id: Option<&str>,
+    classes: &str,
+    stylesheet: &CssStylesheet,
+) -> NativeStyle {
+    let class_opt = (!classes.trim().is_empty()).then_some(classes);
+    resolve_element_style_with_id(tag, id, class_opt, &[], Some(stylesheet)).0
+}
+
+/// Join optional class name fragments, trimming whitespace and dropping empty or `None` entries.
+pub fn clsx<S: AsRef<str>>(parts: &[Option<S>]) -> String {
+    parts
+        .iter()
+        .flatten()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Join class name strings, trimming whitespace and dropping empty entries.
+pub fn join_classes(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse a single CSS property/value pair and merge it into `style`.
+pub fn apply_dynamic_style(style: &mut NativeStyle, prop: &str, value: &str) {
+    let (parsed, _) = parse_inline_style(&[(prop.to_string(), value.to_string())]);
+    *style = style.merge(&parsed);
+}
+
+/// Parse a list of CSS property/value pairs and merge them over `base`.
+pub fn merge_dynamic_style(mut base: NativeStyle, entries: &[(&str, String)]) -> NativeStyle {
+    if entries.is_empty() {
+        return base;
+    }
+    let owned: Vec<(String, String)> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let (parsed, _) = parse_inline_style(&owned);
+    base = base.merge(&parsed);
+    base
+}
+
+/// Approximate JavaScript's `typeof` operator for common static Rust types.
+pub fn js_typeof<T: 'static>(_val: &T) -> String {
+    let tid = TypeId::of::<T>();
+    let kind = if tid == TypeId::of::<String>() || tid == TypeId::of::<&'static str>() {
+        "string"
+    } else if tid == TypeId::of::<f64>()
+        || tid == TypeId::of::<f32>()
+        || tid == TypeId::of::<i64>()
+        || tid == TypeId::of::<i32>()
+        || tid == TypeId::of::<usize>()
+        || tid == TypeId::of::<u64>()
+        || tid == TypeId::of::<u32>()
+    {
+        "number"
+    } else if tid == TypeId::of::<bool>() {
+        "boolean"
+    } else if tid == TypeId::of::<()>() {
+        "undefined"
+    } else {
+        "object"
+    };
+    kind.to_string()
+}
+
+/// Lightweight JavaScript-compatible error type carrying a message string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsError {
+    pub message: String,
+}
+
+impl fmt::Display for JsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for JsError {}
+
+impl From<String> for JsError {
+    fn from(message: String) -> Self {
+        Self { message }
+    }
+}
+
+impl From<&str> for JsError {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<anyhow::Error> for JsError {
+    fn from(err: anyhow::Error) -> Self {
+        Self {
+            message: err.to_string(),
+        }
+    }
 }
 
 /// Placeholder helper emitted for browser-only APIs (e.g. `window`, `document`, `localStorage`)

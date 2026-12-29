@@ -8,9 +8,12 @@ use rusty_ir::{
 use crate::emit_expr::{
     BindingInfo, CodegenCtx, Scope, VarKind, clone_preamble, collect_free_vars_expr,
     collect_free_vars_stmts, collect_free_vars_view, emit_bool_expr, emit_expr, emit_expr_as_str,
-    emit_expr_owned, emit_stmts, find_reassigned_locals, infer_expr_type, wrap_optional_value,
+    emit_expr_owned, emit_stmts, find_reassigned_locals, infer_expr_type, is_string_expr,
+    wrap_optional_value,
 };
-use crate::emit_style::{dynamic_style_field, emit_color, emit_style_expr};
+use crate::emit_style::{
+    dynamic_style_field, dynamic_style_field_expects_number, emit_color, emit_style_expr,
+};
 use crate::util::{escape_rust_string, format_f32, indent, var_ident};
 
 /// Emit a [`ViewNodeIR`] tree as a valid Rust expression evaluating to `VNode`.
@@ -20,7 +23,17 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
         ViewNodeIR::Element(el) => emit_element(el, ctx, scope, depth),
         ViewNodeIR::Text(s) => format!("{pad}text(\"{}\")", escape_rust_string(s)),
         ViewNodeIR::ExprText(e) => {
-            format!("{pad}text(format!(\"{{}}\", {}))", emit_expr(e, ctx, scope))
+            if let ExprIR::Ident(name) = e
+                && scope.get(name).is_some_and(|b| b.kind == VarKind::Children)
+            {
+                let rust_name = scope
+                    .get(name)
+                    .map(|b| b.rust_name.clone())
+                    .unwrap_or_else(|| var_ident(name));
+                format!("{pad}fragment({rust_name}.clone())")
+            } else {
+                format!("{pad}text(format!(\"{{}}\", {}))", emit_expr(e, ctx, scope))
+            }
         }
         ViewNodeIR::ComponentCall {
             name,
@@ -80,26 +93,7 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
         ViewNodeIR::Routes { routes } => {
             let items = routes
                 .iter()
-                .map(|r| {
-                    let r_pad = indent(depth + 1);
-                    let path = escape_rust_string(&r.path);
-                    let free = collect_free_vars_view(&r.element, ctx, scope, &HashSet::new());
-                    let clones = clone_preamble(&free, scope);
-                    let body = emit_view(&r.element, ctx, scope, depth + 2);
-                    if clones.is_empty() {
-                        format!("{r_pad}route(\"{path}\", move |cx| {{\n{body}\n{r_pad}}})")
-                    } else {
-                        let clone_lines = clones
-                            .iter()
-                            .map(|c| format!("{}{c}", indent(depth + 2)))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let body_pad = indent(depth + 2);
-                        format!(
-                            "{r_pad}route(\"{path}\", {{\n{clone_lines}\n{body_pad}move |cx| {{\n{body}\n{body_pad}}}\n{r_pad}}})"
-                        )
-                    }
-                })
+                .map(|r| emit_route_node(r, ctx, scope, depth + 1))
                 .collect::<Vec<_>>()
                 .join(",\n");
             format!("{pad}routes(cx, vec![\n{items},\n{pad}])")
@@ -108,10 +102,19 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
             to,
             style,
             dynamic_class,
+            dynamic_style,
             children,
         } => {
             let to_str = emit_expr_as_str(to, ctx, scope);
-            let style_expr = emit_container_style("a", style, dynamic_class.as_ref(), ctx, scope);
+            let style_expr = emit_container_style(
+                "a",
+                None,
+                style,
+                dynamic_class.as_ref(),
+                dynamic_style,
+                ctx,
+                scope,
+            );
             if children.is_empty() {
                 format!("{pad}link(cx, {to_str}, {style_expr}, vec![])")
             } else {
@@ -122,6 +125,82 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
                     .join(",\n");
                 format!("{pad}link(cx, {to_str}, {style_expr}, vec![\n{items},\n{pad}])")
             }
+        }
+        ViewNodeIR::NavLink {
+            to,
+            style,
+            active_style,
+            dynamic_class,
+            dynamic_style,
+            children,
+        } => {
+            let to_str = emit_expr_as_str(to, ctx, scope);
+            let style_expr = emit_container_style(
+                "a",
+                None,
+                style,
+                dynamic_class.as_ref(),
+                dynamic_style,
+                ctx,
+                scope,
+            );
+            let active_opt = active_style
+                .as_ref()
+                .map(|s| format!("Some({})", emit_style_expr(s)))
+                .unwrap_or_else(|| "None".to_string());
+            if children.is_empty() {
+                format!("{pad}nav_link(cx, {to_str}, {style_expr}, {active_opt}, vec![])")
+            } else {
+                let items = children
+                    .iter()
+                    .map(|c| emit_view(c, ctx, scope, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",\n");
+                format!(
+                    "{pad}nav_link(cx, {to_str}, {style_expr}, {active_opt}, vec![\n{items},\n{pad}])"
+                )
+            }
+        }
+        ViewNodeIR::ContextProvider {
+            context_name,
+            value,
+            children,
+        } => {
+            let ctx_lit = escape_rust_string(context_name);
+            let val_code = emit_expr_owned(value, ctx, scope);
+            let free = children
+                .iter()
+                .flat_map(|c| collect_free_vars_view(c, ctx, scope, &HashSet::new()))
+                .collect::<Vec<_>>();
+            let clones = clone_preamble(&free, scope);
+            let inner_pad = indent(depth + 1);
+            let body = if children.is_empty() {
+                format!("{inner_pad}empty()")
+            } else if children.len() == 1 {
+                emit_view(&children[0], ctx, scope, depth + 1)
+            } else {
+                let items = children
+                    .iter()
+                    .map(|c| emit_view(c, ctx, scope, depth + 2))
+                    .collect::<Vec<_>>()
+                    .join(",\n");
+                format!("{inner_pad}fragment(vec![\n{items},\n{inner_pad}])")
+            };
+            if clones.is_empty() {
+                format!(
+                    "{pad}cx.provide_context(\"{ctx_lit}\", {val_code}, move |cx| {{\n{body}\n{pad}}})"
+                )
+            } else {
+                format!(
+                    "{pad}cx.provide_context(\"{ctx_lit}\", {val_code}, {{\n{inner_pad}{}\n{inner_pad}move |cx| {{\n{body}\n{inner_pad}}}\n{pad}}})",
+                    clones.join(" ")
+                )
+            }
+        }
+        ViewNodeIR::Outlet => format!("{pad}outlet(cx)"),
+        ViewNodeIR::Navigate { to, replace } => {
+            let to_str = emit_expr_as_str(to, ctx, scope);
+            format!("{pad}navigate(cx, {to_str}, {replace})")
         }
         ViewNodeIR::EscapeHatch {
             label,
@@ -147,23 +226,96 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
     }
 }
 
+fn emit_route_node(
+    r: &rusty_ir::RouteNode,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    depth: usize,
+) -> String {
+    let r_pad = indent(depth);
+    let path_str = if r.index && r.path.is_empty() {
+        ""
+    } else {
+        &r.path
+    };
+    let path = escape_rust_string(path_str);
+    let free = collect_free_vars_view(&r.element, ctx, scope, &HashSet::new());
+    let clones = clone_preamble(&free, scope);
+    let body = emit_view(&r.element, ctx, scope, depth + 1);
+    let builder_closure = if clones.is_empty() {
+        format!("move |cx| {{\n{body}\n{r_pad}}}")
+    } else {
+        let clone_lines = clones
+            .iter()
+            .map(|c| format!("{}{c}", indent(depth + 1)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body_pad = indent(depth + 1);
+        format!("{{\n{clone_lines}\n{body_pad}move |cx| {{\n{body}\n{body_pad}}}\n{r_pad}}}")
+    };
+
+    if r.children.is_empty() {
+        format!("{r_pad}route(\"{path}\", {builder_closure})")
+    } else {
+        let child_items = r
+            .children
+            .iter()
+            .map(|c| emit_route_node(c, ctx, scope, depth + 1))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        format!(
+            "{r_pad}route_with_children(\"{path}\", {builder_closure}, vec![\n{child_items},\n{r_pad}])"
+        )
+    }
+}
+
 fn emit_container_style(
     tag: &str,
+    id_attr: Option<&str>,
     style: &rusty_style::NativeStyle,
     dynamic_class: Option<&ExprIR>,
+    dynamic_style: &[(String, ExprIR)],
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
     let base_style = emit_style_expr(style);
-    if let Some(dc) = dynamic_class {
+    let with_class = if let Some(dc) = dynamic_class {
         let dc_str = emit_expr_as_str(dc, ctx, scope);
-        if style.is_default() {
-            format!("cx.style_classes(\"{tag}\", {dc_str})")
+        let class_call = if let Some(id) = id_attr {
+            format!(
+                "cx.style_classes_with_id(\"{}\", \"{}\", {dc_str})",
+                escape_rust_string(tag),
+                escape_rust_string(id)
+            )
         } else {
-            format!("cx.style_classes(\"{tag}\", {dc_str}).merge(&{base_style})")
+            format!(
+                "cx.style_classes(\"{}\", {dc_str})",
+                escape_rust_string(tag)
+            )
+        };
+        if style.is_default() {
+            class_call
+        } else {
+            format!("{class_call}.merge(&{base_style})")
         }
     } else {
         base_style
+    };
+    if dynamic_style.is_empty() {
+        with_class
+    } else {
+        let entries = dynamic_style
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "(\"{}\", format!(\"{{}}\", {}))",
+                    escape_rust_string(k),
+                    emit_expr(v, ctx, scope)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("merge_dynamic_style({with_class}, &[{entries}])")
     }
 }
 
@@ -410,8 +562,10 @@ fn emit_canvas_3d(node: &Canvas3DNode, ctx: &CodegenCtx, scope: &Scope, depth: u
     let inner_pad = indent(depth + 1);
     let style_expr = emit_container_style(
         "canvas",
+        None,
         &node.style,
         node.dynamic_class.as_ref(),
+        &node.dynamic_style,
         ctx,
         scope,
     );
@@ -454,8 +608,10 @@ fn emit_wgsl_canvas(
     let inner_pad = indent(depth + 1);
     let style_expr = emit_container_style(
         "canvas",
+        None,
         &node.style,
         node.dynamic_class.as_ref(),
+        &node.dynamic_style,
         ctx,
         scope,
     );
@@ -475,16 +631,22 @@ fn emit_element(el: &ElementNode, ctx: &CodegenCtx, scope: &Scope, depth: usize)
 
     if let Some(dc) = &el.dynamic_class {
         let dc_str = emit_expr_as_str(dc, ctx, scope);
-        if el.style.is_default() {
-            lines.push(format!(
-                "{inner_pad}.merge_style(cx.style_classes(\"{}\", {dc_str}))",
-                escape_rust_string(&el.tag)
-            ));
+        let class_call = if let Some(id) = &el.id_attr {
+            format!(
+                "cx.style_classes_with_id(\"{}\", \"{}\", {dc_str})",
+                escape_rust_string(&el.tag),
+                escape_rust_string(id)
+            )
         } else {
-            lines.push(format!(
-                "{inner_pad}.style(cx.style_classes(\"{}\", {dc_str}))",
+            format!(
+                "cx.style_classes(\"{}\", {dc_str})",
                 escape_rust_string(&el.tag)
-            ));
+            )
+        };
+        if el.style.is_default() {
+            lines.push(format!("{inner_pad}.merge_style({class_call})"));
+        } else {
+            lines.push(format!("{inner_pad}.style({class_call})"));
             lines.push(format!(
                 "{inner_pad}.merge_style({})",
                 emit_style_expr(&el.style)
@@ -495,13 +657,18 @@ fn emit_element(el: &ElementNode, ctx: &CodegenCtx, scope: &Scope, depth: usize)
     }
 
     let mut dyn_style_fields = Vec::new();
-    let mut dyn_style_comments = Vec::new();
+    let mut dyn_style_generic = Vec::new();
     for (prop, val) in &el.dynamic_style {
         let val_code = emit_expr(val, ctx, scope);
-        if let Some(field) = dynamic_style_field(prop, &val_code) {
+        let skip_typed =
+            dynamic_style_field_expects_number(prop) && is_string_expr(val, ctx, scope);
+        if !skip_typed && let Some(field) = dynamic_style_field(prop, &val_code) {
             dyn_style_fields.push(field);
         } else {
-            dyn_style_comments.push(format!("{prop}: {val_code}"));
+            dyn_style_generic.push(format!(
+                "(\"{}\", format!(\"{{}}\", {val_code}))",
+                escape_rust_string(prop)
+            ));
         }
     }
     if !dyn_style_fields.is_empty() {
@@ -510,10 +677,10 @@ fn emit_element(el: &ElementNode, ctx: &CodegenCtx, scope: &Scope, depth: usize)
             dyn_style_fields.join(", ")
         ));
     }
-    if !dyn_style_comments.is_empty() {
+    if !dyn_style_generic.is_empty() {
         lines.push(format!(
-            "{inner_pad}// dynamic style fallback: {}",
-            dyn_style_comments.join(", ")
+            "{inner_pad}.merge_style(merge_dynamic_style(NativeStyle::default(), &[{}]))",
+            dyn_style_generic.join(", ")
         ));
     }
 
@@ -576,6 +743,19 @@ fn emit_attr(name: &str, value: &AttrValue, ctx: &CodegenCtx, scope: &Scope) -> 
             AttrValue::Dynamic(e) => format!(".disabled({})", emit_bool_expr(e, ctx, scope)),
             AttrValue::Static(_) => ".disabled(true)".to_string(),
         },
+        "checked" => match value {
+            AttrValue::Bool(b) => format!(".checked({b})"),
+            AttrValue::Dynamic(e) => format!(".checked({})", emit_bool_expr(e, ctx, scope)),
+            AttrValue::Static(_) => ".checked(true)".to_string(),
+        },
+        "tabIndex" | "tabindex" => match value {
+            AttrValue::Static(s) => {
+                let n = s.trim().parse::<i32>().unwrap_or(0);
+                format!(".tab_index({n})")
+            }
+            AttrValue::Dynamic(e) => format!(".tab_index(({}) as i32)", emit_expr(e, ctx, scope)),
+            AttrValue::Bool(b) => format!(".tab_index({})", if *b { 0 } else { -1 }),
+        },
         _ => {
             let k = escape_rust_string(name);
             match value {
@@ -590,17 +770,36 @@ fn emit_attr(name: &str, value: &AttrValue, ctx: &CodegenCtx, scope: &Scope) -> 
 }
 
 fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) -> String {
-    let builder_method = match ev.event {
-        EventKind::Click => "on_click",
-        EventKind::Submit => "on_submit",
-        EventKind::Change | EventKind::Input => "on_change",
-        EventKind::KeyDown => "on_key_down",
+    if ev.event == EventKind::Scroll {
+        let _ = depth;
+        return "/* on_scroll not yet wired */".to_string();
+    }
+    let uses_checked = ev.event == EventKind::Change && expr_uses_event_checked(&ev.handler);
+    let builder_method = if uses_checked {
+        "on_change_checked"
+    } else {
+        match ev.event {
+            EventKind::Click => "on_click",
+            EventKind::Submit => "on_submit",
+            EventKind::Change | EventKind::Input => "on_change",
+            EventKind::KeyDown => "on_key_down",
+            EventKind::KeyUp => "on_key_up",
+            EventKind::Focus => "on_focus",
+            EventKind::Blur => "on_blur",
+            EventKind::MouseEnter => "on_mouse_enter",
+            EventKind::MouseLeave => "on_mouse_leave",
+            EventKind::Scroll => unreachable!(),
+        }
     };
-    let takes_string = matches!(
-        ev.event,
-        EventKind::Change | EventKind::Input | EventKind::KeyDown
-    );
-    let arg_name = if matches!(ev.event, EventKind::KeyDown) {
+    let takes_string = !uses_checked
+        && matches!(
+            ev.event,
+            EventKind::Change | EventKind::Input | EventKind::KeyDown | EventKind::KeyUp
+        );
+    let is_key_event = matches!(ev.event, EventKind::KeyDown | EventKind::KeyUp);
+    let arg_name = if uses_checked {
+        "__checked"
+    } else if is_key_event {
         "__key"
     } else {
         "__val"
@@ -610,8 +809,18 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
         ExprIR::ArrowFn { params, body, .. } => {
             let mut bound = HashSet::new();
             let mut inner_scope = scope.child();
-            if takes_string {
-                inner_scope.event_value_var = Some(arg_name.to_string());
+            if uses_checked {
+                inner_scope.event_checked_var = Some(arg_name.to_string());
+                if let Some(p) = params.first() {
+                    bound.insert(p.name.clone());
+                    bound.insert(var_ident(&p.name));
+                }
+            } else if takes_string {
+                if is_key_event {
+                    inner_scope.event_key_var = Some(arg_name.to_string());
+                } else {
+                    inner_scope.event_value_var = Some(arg_name.to_string());
+                }
                 if let Some(p) = params.first() {
                     bound.insert(p.name.clone());
                     bound.insert(var_ident(&p.name));
@@ -638,7 +847,9 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
                     emit_stmts(stmts, ctx, &mut inner_scope, &mutables, 0)
                 }
             };
-            let sig = if takes_string {
+            let sig = if uses_checked {
+                format!("move |{arg_name}: bool|")
+            } else if takes_string {
                 format!("move |{arg_name}: String|")
             } else {
                 "move ||".to_string()
@@ -656,17 +867,19 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
                 .unwrap_or_else(|| var_ident(name));
             let is_setter = binding.is_some_and(|b| b.kind == VarKind::Setter);
             let call_stmt = if is_setter {
-                if takes_string {
+                if uses_checked || takes_string {
                     format!("{rust_name}.set({arg_name});")
                 } else {
                     format!("{rust_name}.set(());")
                 }
-            } else if takes_string {
+            } else if uses_checked || takes_string {
                 format!("{rust_name}.call({arg_name});")
             } else {
                 format!("{rust_name}.call(());")
             };
-            let sig = if takes_string {
+            let sig = if uses_checked {
+                format!("move |{arg_name}: bool|")
+            } else if takes_string {
                 format!("move |{arg_name}: String|")
             } else {
                 "move ||".to_string()
@@ -681,11 +894,19 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
             let free = collect_free_vars_expr(other, ctx, scope, &HashSet::new());
             let clones = clone_preamble(&free, scope);
             let mut inner_scope = scope.child();
-            if takes_string {
-                inner_scope.event_value_var = Some(arg_name.to_string());
+            if uses_checked {
+                inner_scope.event_checked_var = Some(arg_name.to_string());
+            } else if takes_string {
+                if is_key_event {
+                    inner_scope.event_key_var = Some(arg_name.to_string());
+                } else {
+                    inner_scope.event_value_var = Some(arg_name.to_string());
+                }
             }
             let code = emit_expr(other, ctx, &inner_scope);
-            let sig = if takes_string {
+            let sig = if uses_checked {
+                format!("move |{arg_name}: bool|")
+            } else if takes_string {
                 format!("move |{arg_name}: String|")
             } else {
                 "move ||".to_string()
@@ -700,6 +921,65 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
 
     let _ = depth;
     format!(".{builder_method}({closure})")
+}
+
+fn expr_uses_event_checked(expr: &ExprIR) -> bool {
+    match expr {
+        ExprIR::EventTargetChecked => true,
+        ExprIR::Member { object, .. }
+        | ExprIR::Unary {
+            operand: object, ..
+        }
+        | ExprIR::Await(object) => expr_uses_event_checked(object),
+        ExprIR::Index { object, index } => {
+            expr_uses_event_checked(object) || expr_uses_event_checked(index)
+        }
+        ExprIR::Binary { left, right, .. } => {
+            expr_uses_event_checked(left) || expr_uses_event_checked(right)
+        }
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_uses_event_checked(test)
+                || expr_uses_event_checked(consequent)
+                || expr_uses_event_checked(alternate)
+        }
+        ExprIR::Call { callee, args } => {
+            expr_uses_event_checked(callee) || args.iter().any(expr_uses_event_checked)
+        }
+        ExprIR::MethodCall { receiver, args, .. } => {
+            expr_uses_event_checked(receiver) || args.iter().any(expr_uses_event_checked)
+        }
+        ExprIR::ArrowFn { body, .. } => match body {
+            ArrowBody::Expr(e) => expr_uses_event_checked(e),
+            ArrowBody::Block(stmts) => stmts.iter().any(stmt_uses_event_checked),
+        },
+        _ => false,
+    }
+}
+
+fn stmt_uses_event_checked(stmt: &rusty_ir::StmtIR) -> bool {
+    match stmt {
+        rusty_ir::StmtIR::Let { init, .. }
+        | rusty_ir::StmtIR::Assign { value: init, .. }
+        | rusty_ir::StmtIR::Expr(init)
+        | rusty_ir::StmtIR::Return(Some(init))
+        | rusty_ir::StmtIR::Throw(init) => expr_uses_event_checked(init),
+        rusty_ir::StmtIR::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_uses_event_checked(test)
+                || consequent.iter().any(stmt_uses_event_checked)
+                || alternate
+                    .as_deref()
+                    .is_some_and(|a| a.iter().any(stmt_uses_event_checked))
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,12 +1123,31 @@ fn emit_component_call(
             }
         }
 
-        let _ = children;
-        format!(
-            "crate::components::{}(cx, {props_struct} {{ {} }})",
-            sig.fn_name,
-            emitted_fields.join(", ")
-        )
+        if sig.has_children {
+            if children.is_empty() {
+                emitted_fields.push("children: vec![]".to_string());
+            } else {
+                let child_items = children
+                    .iter()
+                    .map(|c| emit_view(c, ctx, scope, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                emitted_fields.push(format!("children: vec![{child_items}]"));
+            }
+        }
+        if sig.has_children && !children.is_empty() {
+            format!(
+                "{{ let __props = {props_struct} {{ {} }}; crate::components::{}(cx, __props) }}",
+                emitted_fields.join(", "),
+                sig.fn_name
+            )
+        } else {
+            format!(
+                "crate::components::{}(cx, {props_struct} {{ {} }})",
+                sig.fn_name,
+                emitted_fields.join(", ")
+            )
+        }
     } else {
         format!("crate::components::{}(cx)", sig.fn_name)
     };

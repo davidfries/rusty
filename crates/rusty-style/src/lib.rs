@@ -9,6 +9,7 @@ pub use colors::{parse_color, tailwind_color};
 pub use css::{apply_css_property, parse_css, parse_dimension};
 pub use defaults::default_tag_style;
 pub use inline::parse_inline_style;
+use tailwind::GradientBuilder;
 pub use tailwind::{parse_tailwind_class, parse_tailwind_classes};
 pub use types::*;
 
@@ -16,11 +17,14 @@ pub use types::*;
 /// 1. `default_tag_style(tag)`
 /// 2. `stylesheet.tags[tag]`
 /// 3. For each class token: `stylesheet.classes[token]` if present, else `parse_tailwind_class(token)`
-/// 4. `parse_inline_style(inline_entries)`
+///    (with Tailwind gradient tokens assembled into `background_gradient`)
+/// 4. `stylesheet.ids[id]`
+/// 5. `parse_inline_style(inline_entries)`
 ///
 /// Only records an unknown-class warning if a class is in neither `stylesheet.classes` nor Tailwind.
-pub fn resolve_element_style(
+pub fn resolve_element_style_with_id(
     tag: &str,
+    id: Option<&str>,
     class_name: Option<&str>,
     inline_entries: &[(String, String)],
     stylesheet: Option<&CssStylesheet>,
@@ -35,16 +39,31 @@ pub fn resolve_element_style(
     }
 
     if let Some(classes) = class_name {
+        let mut grad = GradientBuilder::default();
         for token in classes.split_whitespace() {
             if let Some(sheet) = stylesheet
                 && let Some(cls_style) = sheet.classes.get(token)
             {
                 style = style.merge(cls_style);
+            } else if grad.consume(token) {
+                continue;
             } else if let Some(tw_style) = parse_tailwind_class(token) {
                 style = style.merge(&tw_style);
             } else {
                 warnings.push(format!("unknown class: {token}"));
             }
+        }
+        if let Some(gradient) = grad.finish() {
+            style.background_gradient = Some(gradient);
+        }
+    }
+
+    if let Some(raw_id) = id
+        && let Some(sheet) = stylesheet
+    {
+        let clean_id = raw_id.trim().strip_prefix('#').unwrap_or(raw_id.trim());
+        if let Some(id_style) = sheet.ids.get(clean_id) {
+            style = style.merge(id_style);
         }
     }
 
@@ -55,4 +74,14 @@ pub fn resolve_element_style(
     }
 
     (style, warnings)
+}
+
+/// Resolve the final style for an element without an `id` attribute.
+pub fn resolve_element_style(
+    tag: &str,
+    class_name: Option<&str>,
+    inline_entries: &[(String, String)],
+    stylesheet: Option<&CssStylesheet>,
+) -> (NativeStyle, Vec<String>) {
+    resolve_element_style_with_id(tag, None, class_name, inline_entries, stylesheet)
 }

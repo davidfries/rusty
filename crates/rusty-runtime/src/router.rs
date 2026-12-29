@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -6,6 +7,76 @@ use crate::hooks::WakeupFn;
 
 /// Dynamic route parameters extracted from a matched route pattern (e.g. `/todo/:id`).
 pub type Params = HashMap<String, String>;
+
+/// Parsed URL query string parameters (`?a=1&b=hello+world`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchParams {
+    params: HashMap<String, String>,
+}
+
+impl SearchParams {
+    /// Parse a query string (with or without leading `?`). Decodes `+` as space and `%XX` escapes.
+    pub fn parse(search: &str) -> Self {
+        let trimmed = search.trim();
+        let raw = trimmed.strip_prefix('?').unwrap_or(trimmed);
+        let mut params = HashMap::new();
+        for pair in raw.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (raw_k, raw_v) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            let key = percent_decode_query(raw_k);
+            if !key.is_empty() {
+                params.insert(key, percent_decode_query(raw_v));
+            }
+        }
+        Self { params }
+    }
+
+    pub(crate) fn from_map(params: HashMap<String, String>) -> Self {
+        Self { params }
+    }
+
+    pub fn get(&self, key: impl AsRef<str>) -> Option<String> {
+        self.params.get(key.as_ref()).cloned()
+    }
+
+    pub fn has(&self, key: impl AsRef<str>) -> bool {
+        self.params.contains_key(key.as_ref())
+    }
+
+    pub fn entries(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn to_query_string(&self) -> String {
+        let entries = self.entries();
+        if entries.is_empty() {
+            return String::new();
+        }
+        let joined = entries
+            .into_iter()
+            .map(|(k, v)| format!("{}={}", percent_encode_query(&k), percent_encode_query(&v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("?{joined}")
+    }
+}
+
+impl fmt::Display for SearchParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_query_string())
+    }
+}
 
 /// Current browser-style location tracked by [`RouterState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,12 +134,15 @@ fn normalize_pathname(raw: &str) -> String {
     }
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode_inner(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%'
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
@@ -80,6 +154,35 @@ fn percent_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode(input: &str) -> String {
+    percent_decode_inner(input, false)
+}
+
+fn percent_decode_query(input: &str) -> String {
+    percent_decode_inner(input, true)
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(hex_upper(byte >> 4));
+            out.push(hex_upper(byte & 0x0F));
+        }
+    }
+    out
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        _ => (b'A' + (nibble - 10)) as char,
+    }
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -119,6 +222,15 @@ impl RouterState {
             dirty,
             wakeup,
         }
+    }
+
+    /// Construct a standalone [`RouterState`] initialized at `path`.
+    pub fn with_initial_path(path: impl Into<String>) -> Self {
+        Self::new(
+            path,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+        )
     }
 
     pub fn location(&self) -> Location {
@@ -253,18 +365,26 @@ impl NavigateFn {
 /// Supports:
 /// - Exact static routes (`"/"`, `"/stats"`)
 /// - Dynamic segments (`"/todo/:id"` -> `{"id": "42"}`)
-/// - Wildcard fallback (`"*"` or trailing `"/*"`)
+/// - Single-segment mid-pattern wildcards (`"/files/*/view"` -> `{"*": "docs"}`)
+/// - Trailing splat wildcards (`"*"`, `"/*"`, `"/files/*"`) capturing remaining path into `params["*"]`
 pub fn match_route(pattern: &str, pathname: &str) -> Option<Params> {
     let pat = pattern.trim();
+    let norm_path = Location::parse(pathname).pathname;
+    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+
     if pat == "*" || pat == "/*" {
-        return Some(HashMap::new());
+        let rest = path_segs
+            .iter()
+            .map(|s| percent_decode(s))
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut params = HashMap::new();
+        params.insert("*".to_string(), rest);
+        return Some(params);
     }
 
     let norm_pat = normalize_pathname(pat);
-    let norm_path = Location::parse(pathname).pathname;
-
     let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
 
     let mut params = HashMap::new();
     let mut pi = 0usize;
@@ -273,7 +393,20 @@ pub fn match_route(pattern: &str, pathname: &str) -> Option<Params> {
     while pi < pat_segs.len() {
         let p = pat_segs[pi];
         if p == "*" {
-            return Some(params);
+            if pi + 1 == pat_segs.len() {
+                let rest = path_segs[si..]
+                    .iter()
+                    .map(|s| percent_decode(s))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                params.insert("*".to_string(), rest);
+                return Some(params);
+            }
+            let seg = path_segs.get(si)?;
+            params.insert("*".to_string(), percent_decode(seg));
+            pi += 1;
+            si += 1;
+            continue;
         }
         let seg = path_segs.get(si)?;
         if let Some(key) = p.strip_prefix(':') {
@@ -288,6 +421,79 @@ pub fn match_route(pattern: &str, pathname: &str) -> Option<Params> {
     }
 
     (si == path_segs.len()).then_some(params)
+}
+
+/// Match a route pattern as a segment-aligned prefix of `pathname` for nested routes.
+/// Returns the extracted parameters together with the normalized remaining child pathname.
+pub fn match_route_prefix(pattern: &str, pathname: &str) -> Option<(Params, String)> {
+    let pat = pattern.trim();
+    let norm_path = Location::parse(pathname).pathname;
+    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+
+    if pat == "*" || pat == "/*" {
+        let rest = path_segs
+            .iter()
+            .map(|s| percent_decode(s))
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut params = HashMap::new();
+        params.insert("*".to_string(), rest.clone());
+        let remaining = if rest.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", path_segs.join("/"))
+        };
+        return Some((params, remaining));
+    }
+
+    let norm_pat = normalize_pathname(pat);
+    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+
+    let mut params = HashMap::new();
+    let mut pi = 0usize;
+    let mut si = 0usize;
+
+    while pi < pat_segs.len() {
+        let p = pat_segs[pi];
+        if p == "*" {
+            if pi + 1 == pat_segs.len() {
+                let rest = path_segs[si..]
+                    .iter()
+                    .map(|s| percent_decode(s))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let remaining = if si == path_segs.len() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", path_segs[si..].join("/"))
+                };
+                params.insert("*".to_string(), rest);
+                return Some((params, remaining));
+            }
+            let seg = path_segs.get(si)?;
+            params.insert("*".to_string(), percent_decode(seg));
+            pi += 1;
+            si += 1;
+            continue;
+        }
+        let seg = path_segs.get(si)?;
+        if let Some(key) = p.strip_prefix(':') {
+            if !key.is_empty() {
+                params.insert(key.to_string(), percent_decode(seg));
+            }
+        } else if p != *seg {
+            return None;
+        }
+        pi += 1;
+        si += 1;
+    }
+
+    let remaining = if si == path_segs.len() {
+        "/".to_string()
+    } else {
+        format!("/{}", path_segs[si..].join("/"))
+    };
+    Some((params, remaining))
 }
 
 #[cfg(test)]
@@ -308,11 +514,27 @@ mod tests {
         assert_eq!(multi.get("org").map(String::as_str), Some("acme"));
         assert_eq!(multi.get("id").map(String::as_str), Some("99"));
 
-        assert_eq!(match_route("*", "/anything/here"), Some(HashMap::new()));
+        assert_eq!(
+            match_route("*", "/anything/here"),
+            Some(HashMap::from([(
+                "*".to_string(),
+                "anything/here".to_string()
+            )]))
+        );
         assert_eq!(
             match_route("/files/*", "/files/a/b/c"),
-            Some(HashMap::new())
+            Some(HashMap::from([("*".to_string(), "a/b/c".to_string())]))
         );
+        assert_eq!(
+            match_route("/files/*", "/files"),
+            Some(HashMap::from([("*".to_string(), String::new())]))
+        );
+        assert_eq!(
+            match_route("/files/*/view", "/files/docs/view"),
+            Some(HashMap::from([("*".to_string(), "docs".to_string())]))
+        );
+        assert_eq!(match_route("/files/*/view", "/files/a/b/view"), None);
+        assert_eq!(match_route("/files/*/view", "/files/view"), None);
     }
 
     #[test]

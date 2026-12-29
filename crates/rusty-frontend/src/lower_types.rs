@@ -1,17 +1,82 @@
 use std::collections::HashMap;
 
 use oxc_ast::ast::{
-    BindingPatternKind, PropertyKey, TSInterfaceDeclaration, TSLiteral, TSSignature, TSType,
-    TSTypeAliasDeclaration, TSTypeName,
+    BindingPatternKind, PropertyKey, TSEnumDeclaration, TSInterfaceDeclaration, TSLiteral,
+    TSSignature, TSType, TSTypeAliasDeclaration, TSTypeName,
 };
 use rusty_ir::{ExprIR, FieldDef, TypeDef, TypeIR, sanitize_rust_ident, to_snake_case};
 
 /// Lower a TypeScript `interface` declaration into a `TypeDef::Struct`.
 pub fn lower_interface(decl: &TSInterfaceDeclaration<'_>, exported: bool) -> TypeDef {
-    let fields = lower_signatures(&decl.body.body);
+    let empty = HashMap::new();
+    lower_interface_with_extends(decl, exported, &empty)
+}
+
+/// Lower a TypeScript `interface` declaration, inheriting fields from `extends` bases when known.
+pub fn lower_interface_with_extends(
+    decl: &TSInterfaceDeclaration<'_>,
+    exported: bool,
+    known_structs: &HashMap<String, Vec<FieldDef>>,
+) -> TypeDef {
+    let own_fields = lower_signatures(&decl.body.body);
+    let Some(extends) = decl.extends.as_deref().filter(|e| !e.is_empty()) else {
+        return TypeDef::Struct {
+            name: decl.id.name.to_string(),
+            fields: own_fields,
+            exported,
+        };
+    };
+
+    let own_names: std::collections::HashSet<&str> =
+        own_fields.iter().map(|f| f.name.as_str()).collect();
+    let mut fields = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for heritage in extends {
+        let Some(base_name) = heritage_expr_name(&heritage.expression) else {
+            continue;
+        };
+        if let Some(parent_fields) = known_structs.get(&base_name) {
+            for pf in parent_fields {
+                if !own_names.contains(pf.name.as_str()) && seen.insert(pf.name.clone()) {
+                    fields.push(pf.clone());
+                }
+            }
+        }
+    }
+    fields.extend(own_fields);
+
     TypeDef::Struct {
         name: decl.id.name.to_string(),
         fields,
+        exported,
+    }
+}
+
+fn heritage_expr_name(expr: &oxc_ast::ast::Expression<'_>) -> Option<String> {
+    match expr {
+        oxc_ast::ast::Expression::Identifier(id) => Some(id.name.to_string()),
+        oxc_ast::ast::Expression::StaticMemberExpression(m) => {
+            let base = heritage_expr_name(&m.object)?;
+            Some(format!("{base}.{}", m.property.name))
+        }
+        _ => None,
+    }
+}
+
+/// Lower a TypeScript `enum` declaration into a `TypeDef::Enum`.
+pub fn lower_enum(decl: &TSEnumDeclaration<'_>, exported: bool) -> TypeDef {
+    let variants = decl
+        .members
+        .iter()
+        .map(|member| match &member.id {
+            oxc_ast::ast::TSEnumMemberName::Identifier(id) => id.name.to_string(),
+            oxc_ast::ast::TSEnumMemberName::String(s) => s.value.to_string(),
+        })
+        .collect();
+    TypeDef::Enum {
+        name: decl.id.name.to_string(),
+        variants,
         exported,
     }
 }
@@ -134,6 +199,7 @@ pub fn lower_ts_type(ty: &TSType<'_>) -> TypeIR {
         TSType::TSObjectKeyword(_) => TypeIR::JsonValue,
         TSType::TSParenthesizedType(inner) => lower_ts_type(&inner.type_annotation),
         TSType::TSArrayType(arr) => TypeIR::Array(Box::new(lower_ts_type(&arr.element_type))),
+        TSType::TSTupleType(_) => TypeIR::Array(Box::new(TypeIR::Any)),
         TSType::TSTypeReference(type_ref) => {
             let name = ts_type_name(&type_ref.type_name);
             let args: Vec<&TSType<'_>> = type_ref
@@ -143,10 +209,21 @@ pub fn lower_ts_type(ty: &TSType<'_>) -> TypeIR {
                 .unwrap_or_default();
 
             match (name.as_str(), args.as_slice()) {
-                ("Array" | "ReadonlyArray", [elem]) => TypeIR::Array(Box::new(lower_ts_type(elem))),
-                ("Record", [key, val]) => {
+                ("Array" | "ReadonlyArray" | "Set", [elem]) => {
+                    TypeIR::Array(Box::new(lower_ts_type(elem)))
+                }
+                ("Record" | "Map", [key, val]) => {
                     TypeIR::Map(Box::new(lower_ts_type(key)), Box::new(lower_ts_type(val)))
                 }
+                ("Partial" | "Required" | "Readonly" | "NonNullable" | "Promise", [inner]) => {
+                    lower_ts_type(inner)
+                }
+                ("Pick" | "Omit", [inner, ..]) => lower_ts_type(inner),
+                (
+                    "ReactNode" | "React.ReactNode" | "JSX.Element" | "ReactElement"
+                    | "React.ReactElement",
+                    [],
+                ) => TypeIR::Named("ReactNode".to_string()),
                 _ => TypeIR::Named(name),
             }
         }
@@ -348,15 +425,26 @@ pub fn infer_type_from_expr(expr: &ExprIR, type_env: &HashMap<String, TypeIR>) -
             rusty_ir::BinaryOp::Sub
             | rusty_ir::BinaryOp::Mul
             | rusty_ir::BinaryOp::Div
-            | rusty_ir::BinaryOp::Mod => TypeIR::Number,
+            | rusty_ir::BinaryOp::Mod
+            | rusty_ir::BinaryOp::Pow
+            | rusty_ir::BinaryOp::BitAnd
+            | rusty_ir::BinaryOp::BitOr
+            | rusty_ir::BinaryOp::BitXor
+            | rusty_ir::BinaryOp::Shl
+            | rusty_ir::BinaryOp::Shr
+            | rusty_ir::BinaryOp::UShr => TypeIR::Number,
             rusty_ir::BinaryOp::Add => infer_type_from_expr(left, type_env),
             _ => TypeIR::Any,
         },
         ExprIR::Unary { op, .. } => match op {
             rusty_ir::UnaryOp::Not => TypeIR::Bool,
-            rusty_ir::UnaryOp::Neg | rusty_ir::UnaryOp::Plus => TypeIR::Number,
+            rusty_ir::UnaryOp::Neg | rusty_ir::UnaryOp::Plus | rusty_ir::UnaryOp::BitNot => {
+                TypeIR::Number
+            }
             rusty_ir::UnaryOp::TypeOf => TypeIR::String,
         },
+        ExprIR::EventTargetValue | ExprIR::EventKey => TypeIR::String,
+        ExprIR::EventTargetChecked => TypeIR::Bool,
         ExprIR::Conditional { consequent, .. } => infer_type_from_expr(consequent, type_env),
         _ => TypeIR::Any,
     }

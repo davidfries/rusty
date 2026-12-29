@@ -16,7 +16,7 @@ use rusty_style::CssStylesheet;
 
 pub use lower_component::ParsedModule;
 use lower_component::lower_program_with_shaders;
-use lower_types::{lower_interface, lower_type_alias};
+use lower_types::{lower_interface_with_extends, lower_type_alias};
 use parser::{SourceFile, parse_ast};
 use scanner::scan_project;
 
@@ -99,9 +99,15 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         collect_struct_defs(&program, &mut global_structs);
         parsed.push((source_file, program, parse_diags));
     }
+    // Second pass so `interface Child extends Parent` resolves across files regardless of order.
+    for (_, program, _) in &parsed {
+        collect_struct_defs(program, &mut global_structs);
+    }
 
     let mut types = Vec::new();
     let mut constants = Vec::new();
+    let mut helpers = Vec::new();
+    let mut contexts = Vec::new();
     let mut components = Vec::new();
     let mut routes = Vec::new();
     let mut entry_rendered_root: Option<String> = None;
@@ -124,6 +130,8 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         }
         types.extend(module.types);
         constants.extend(module.constants);
+        helpers.extend(module.helpers);
+        contexts.extend(module.contexts);
         components.extend(module.components);
         routes.extend(module.routes);
         diagnostics.extend(module.diagnostics);
@@ -156,6 +164,8 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         source_files,
         types,
         constants,
+        helpers,
+        contexts,
         shaders,
         components,
         routes,
@@ -171,10 +181,14 @@ fn collect_struct_defs(
     use oxc_ast::ast::{Declaration, Statement};
     for stmt in &program.body {
         let td = match stmt {
-            Statement::TSInterfaceDeclaration(d) => Some(lower_interface(d, false)),
+            Statement::TSInterfaceDeclaration(d) => {
+                Some(lower_interface_with_extends(d, false, structs))
+            }
             Statement::TSTypeAliasDeclaration(d) => Some(lower_type_alias(d, false)),
             Statement::ExportNamedDeclaration(exp) => match exp.declaration.as_ref() {
-                Some(Declaration::TSInterfaceDeclaration(d)) => Some(lower_interface(d, true)),
+                Some(Declaration::TSInterfaceDeclaration(d)) => {
+                    Some(lower_interface_with_extends(d, true, structs))
+                }
                 Some(Declaration::TSTypeAliasDeclaration(d)) => Some(lower_type_alias(d, true)),
                 _ => None,
             },

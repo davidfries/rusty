@@ -2,14 +2,14 @@ use std::collections::HashMap;
 
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentOperator, AssignmentTarget, BinaryOperator,
-    BindingPatternKind, CallExpression, ChainElement, Expression, LogicalOperator,
-    ObjectPropertyKind, SimpleAssignmentTarget, Statement, UnaryOperator, UpdateOperator,
-    VariableDeclarationKind,
+    BindingPattern, BindingPatternKind, CallExpression, ChainElement, Expression, ForStatementInit,
+    ForStatementLeft, LogicalOperator, ObjectPropertyKind, SimpleAssignmentTarget, Statement,
+    UnaryOperator, UpdateOperator, VariableDeclarationKind,
 };
 use oxc_span::GetSpan;
 use rusty_ir::{
     ArrowBody, AssignOp, BinaryOp, Diagnostic, ExprIR, ObjectFieldIR, OptionalChainOp, ParamIR,
-    SpreadItem, StmtIR, TemplatePart, TypeIR, UnaryOp,
+    SpreadItem, StmtIR, SwitchCaseIR, TemplatePart, TypeIR, UnaryOp,
 };
 
 use crate::lower_types::{
@@ -23,6 +23,7 @@ pub struct ExprLowerer<'a, 'b> {
     pub diagnostics: &'b mut Vec<Diagnostic>,
     shader_imports: Option<&'b HashMap<String, String>>,
     keydown_param: Option<String>,
+    destruct_counter: usize,
 }
 
 impl<'a, 'b> ExprLowerer<'a, 'b> {
@@ -32,6 +33,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             diagnostics,
             shader_imports: None,
             keydown_param: None,
+            destruct_counter: 0,
         }
     }
 
@@ -41,7 +43,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         self
     }
 
-    /// Recognize `<param>.key` as `ExprIR::EventTargetValue` while lowering an `onKeyDown` handler.
+    /// Recognize `<param>.key` as `ExprIR::EventKey` while lowering a keyboard/event handler.
     pub fn with_keydown_param(mut self, param: Option<String>) -> Self {
         self.keydown_param = param;
         self
@@ -84,35 +86,21 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     VariableDeclarationKind::Let | VariableDeclarationKind::Var
                 );
                 for declarator in &decl.declarations {
-                    let Some(name) = binding_ident_name(&declarator.id) else {
-                        continue;
-                    };
-                    let mut ty = binding_pattern_type(&declarator.id);
-                    let type_hint = ty.as_ref().and_then(named_type_hint);
-
-                    let init = match &declarator.init {
-                        Some(expr) => {
-                            if ty.is_none()
-                                && let Some(asserted_ty) = extract_as_assertion_type(expr)
-                            {
-                                ty = Some(asserted_ty);
-                            }
-                            self.lower_expr_with_hint(expr, type_hint.as_deref())
-                        }
-                        None => ExprIR::NullLit,
-                    };
-
-                    out.push(StmtIR::Let {
-                        name,
-                        ty,
-                        init,
+                    self.lower_var_declarator(
+                        &declarator.id,
+                        declarator.init.as_ref(),
                         mutable,
-                    });
+                        out,
+                    );
                 }
             }
             Statement::ExpressionStatement(expr_stmt) => {
                 if is_prevent_default_call(&expr_stmt.expression) {
                     out.push(StmtIR::PreventDefault);
+                    return;
+                }
+                if is_stop_propagation_call(&expr_stmt.expression) {
+                    out.push(StmtIR::Expr(ExprIR::StopPropagation));
                     return;
                 }
                 if let Some(callee_name) = extract_local_void_or_plain_call(&expr_stmt.expression)
@@ -123,15 +111,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
                 match unwrap_expr(&expr_stmt.expression) {
                     Expression::AssignmentExpression(assign) => {
-                        let op = match assign.operator {
-                            AssignmentOperator::Assign => AssignOp::Assign,
-                            AssignmentOperator::Addition => AssignOp::AddAssign,
-                            AssignmentOperator::Subtraction => AssignOp::SubAssign,
-                            AssignmentOperator::Multiplication => AssignOp::MulAssign,
-                            AssignmentOperator::Division => AssignOp::DivAssign,
-                            AssignmentOperator::Remainder => AssignOp::ModAssign,
-                            _ => AssignOp::Assign,
-                        };
+                        let op = lower_assign_op(assign.operator);
                         let target = self.lower_assignment_target(&assign.left);
                         let value = self.lower_expr(&assign.right);
                         out.push(StmtIR::Assign { target, op, value });
@@ -167,6 +147,103 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     alternate,
                 });
             }
+            Statement::WhileStatement(while_stmt) => {
+                let test = self.lower_expr(&while_stmt.test);
+                let body = self.lower_single_or_block(&while_stmt.body, local_fns);
+                out.push(StmtIR::While { test, body });
+            }
+            Statement::DoWhileStatement(do_stmt) => {
+                let body = self.lower_single_or_block(&do_stmt.body, local_fns);
+                let test = self.lower_expr(&do_stmt.test);
+                out.extend(body.clone());
+                out.push(StmtIR::While { test, body });
+            }
+            Statement::ForStatement(for_stmt) => {
+                let init = for_stmt.init.as_ref().and_then(|init| match init {
+                    ForStatementInit::VariableDeclaration(decl) => {
+                        let mutable = matches!(
+                            decl.kind,
+                            VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                        );
+                        let mut stmts = Vec::new();
+                        for d in &decl.declarations {
+                            self.lower_var_declarator(&d.id, d.init.as_ref(), mutable, &mut stmts);
+                        }
+                        stmts.into_iter().next().map(Box::new)
+                    }
+                    other => other
+                        .as_expression()
+                        .map(|e| Box::new(StmtIR::Expr(self.lower_expr(e)))),
+                });
+                let test = for_stmt.test.as_ref().map(|e| self.lower_expr(e));
+                let update = for_stmt.update.as_ref().map(|e| match unwrap_expr(e) {
+                    Expression::AssignmentExpression(assign) => Box::new(StmtIR::Assign {
+                        target: self.lower_assignment_target(&assign.left),
+                        op: lower_assign_op(assign.operator),
+                        value: self.lower_expr(&assign.right),
+                    }),
+                    Expression::UpdateExpression(up) => Box::new(StmtIR::Assign {
+                        target: self.lower_simple_assignment_target(&up.argument),
+                        op: match up.operator {
+                            UpdateOperator::Increment => AssignOp::AddAssign,
+                            UpdateOperator::Decrement => AssignOp::SubAssign,
+                        },
+                        value: ExprIR::NumberLit(1.0),
+                    }),
+                    other => Box::new(StmtIR::Expr(self.lower_expr(other))),
+                });
+                let body = self.lower_single_or_block(&for_stmt.body, local_fns);
+                out.push(StmtIR::For {
+                    init,
+                    test,
+                    update,
+                    body,
+                });
+            }
+            Statement::ForOfStatement(for_of) => {
+                let binding = match &for_of.left {
+                    ForStatementLeft::VariableDeclaration(decl) => decl
+                        .declarations
+                        .first()
+                        .and_then(|d| binding_ident_name(&d.id))
+                        .unwrap_or_else(|| "item".to_string()),
+                    other => other
+                        .as_assignment_target()
+                        .and_then(|t| match t {
+                            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                                Some(id.name.to_string())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "item".to_string()),
+                };
+                let iterable = self.lower_expr(&for_of.right);
+                let body = self.lower_single_or_block(&for_of.body, local_fns);
+                out.push(StmtIR::ForOf {
+                    binding,
+                    iterable,
+                    body,
+                });
+            }
+            Statement::SwitchStatement(switch_stmt) => {
+                let discriminant = self.lower_expr(&switch_stmt.discriminant);
+                let mut cases = Vec::new();
+                for case in &switch_stmt.cases {
+                    let test = case.test.as_ref().map(|e| self.lower_expr(e));
+                    let mut body = Vec::new();
+                    let mut case_fns = local_fns.clone();
+                    for s in &case.consequent {
+                        self.lower_stmt_into(s, &mut case_fns, &mut body);
+                    }
+                    cases.push(SwitchCaseIR { test, body });
+                }
+                out.push(StmtIR::Switch {
+                    discriminant,
+                    cases,
+                });
+            }
+            Statement::BreakStatement(_) => out.push(StmtIR::Break),
+            Statement::ContinueStatement(_) => out.push(StmtIR::Continue),
             Statement::TryStatement(try_stmt) => {
                 let try_body = self.lower_stmts(&try_stmt.block.body);
                 let (catch_param, catch_body) = match &try_stmt.handler {
@@ -233,6 +310,186 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         inner
     }
 
+    fn lower_var_declarator(
+        &mut self,
+        pattern: &BindingPattern<'a>,
+        init_opt: Option<&Expression<'a>>,
+        mutable: bool,
+        out: &mut Vec<StmtIR>,
+    ) {
+        if let Some(name) = binding_ident_name(pattern) {
+            let mut ty = binding_pattern_type(pattern);
+            let type_hint = ty.as_ref().and_then(named_type_hint);
+
+            let init = match init_opt {
+                Some(expr) => {
+                    if ty.is_none()
+                        && let Some(asserted_ty) = extract_as_assertion_type(expr)
+                    {
+                        ty = Some(asserted_ty);
+                    }
+                    self.lower_expr_with_hint(expr, type_hint.as_deref())
+                }
+                None => ExprIR::NullLit,
+            };
+
+            out.push(StmtIR::Let {
+                name,
+                ty,
+                init,
+                mutable,
+            });
+            return;
+        }
+
+        let Some(init_expr) = init_opt else {
+            return;
+        };
+        let lowered_init = self.lower_expr(init_expr);
+        let source_expr = if matches!(lowered_init, ExprIR::Ident(_)) {
+            lowered_init
+        } else {
+            let temp = format!("__destruct_{}", self.destruct_counter);
+            self.destruct_counter += 1;
+            out.push(StmtIR::Let {
+                name: temp.clone(),
+                ty: binding_pattern_type(pattern),
+                init: lowered_init,
+                mutable: false,
+            });
+            ExprIR::Ident(temp)
+        };
+        self.desugar_binding_pattern(pattern, &source_expr, mutable, out);
+    }
+
+    fn desugar_binding_pattern(
+        &mut self,
+        pattern: &BindingPattern<'a>,
+        source: &ExprIR,
+        mutable: bool,
+        out: &mut Vec<StmtIR>,
+    ) {
+        match &pattern.kind {
+            BindingPatternKind::ObjectPattern(obj) => {
+                for prop in &obj.properties {
+                    let Some(key) = property_key_name(&prop.key) else {
+                        continue;
+                    };
+                    let member_expr = ExprIR::Member {
+                        object: Box::new(source.clone()),
+                        property: key,
+                    };
+                    match &prop.value.kind {
+                        BindingPatternKind::BindingIdentifier(id) => {
+                            out.push(StmtIR::Let {
+                                name: id.name.to_string(),
+                                ty: binding_pattern_type(&prop.value),
+                                init: member_expr,
+                                mutable,
+                            });
+                        }
+                        BindingPatternKind::AssignmentPattern(assign) => {
+                            if let Some(name) = binding_ident_name(&assign.left) {
+                                let default_val = self.lower_expr(&assign.right);
+                                out.push(StmtIR::Let {
+                                    name,
+                                    ty: binding_pattern_type(&assign.left),
+                                    init: ExprIR::Binary {
+                                        op: BinaryOp::NullishCoalesce,
+                                        left: Box::new(member_expr),
+                                        right: Box::new(default_val),
+                                    },
+                                    mutable,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.desugar_binding_pattern(&prop.value, &member_expr, mutable, out);
+                        }
+                    }
+                }
+            }
+            BindingPatternKind::ArrayPattern(arr) => {
+                for (idx, elem) in arr.elements.iter().enumerate() {
+                    let Some(elem_pat) = elem else {
+                        continue;
+                    };
+                    let index_expr = ExprIR::Index {
+                        object: Box::new(source.clone()),
+                        index: Box::new(ExprIR::NumberLit(idx as f64)),
+                    };
+                    match &elem_pat.kind {
+                        BindingPatternKind::BindingIdentifier(id) => {
+                            out.push(StmtIR::Let {
+                                name: id.name.to_string(),
+                                ty: binding_pattern_type(elem_pat),
+                                init: index_expr,
+                                mutable,
+                            });
+                        }
+                        BindingPatternKind::AssignmentPattern(assign) => {
+                            if let Some(name) = binding_ident_name(&assign.left) {
+                                let default_val = self.lower_expr(&assign.right);
+                                out.push(StmtIR::Let {
+                                    name,
+                                    ty: binding_pattern_type(&assign.left),
+                                    init: ExprIR::Binary {
+                                        op: BinaryOp::NullishCoalesce,
+                                        left: Box::new(index_expr),
+                                        right: Box::new(default_val),
+                                    },
+                                    mutable,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.desugar_binding_pattern(elem_pat, &index_expr, mutable, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Lower a top-level event handler arrow/function expression without treating its own
+    /// parameter as shadowing `keydown_param`.
+    pub fn lower_event_handler_expr(&mut self, expr: &Expression<'a>) -> ExprIR {
+        let unwrapped = unwrap_expr(expr);
+        match unwrapped {
+            Expression::ArrowFunctionExpression(arrow) => {
+                let params = lower_formal_params(&arrow.params.items);
+                let body = if arrow.expression
+                    && let Some(Statement::ExpressionStatement(stmt)) =
+                        arrow.body.statements.first()
+                {
+                    ArrowBody::Expr(Box::new(self.lower_expr(&stmt.expression)))
+                } else {
+                    ArrowBody::Block(self.lower_stmts(&arrow.body.statements))
+                };
+                ExprIR::ArrowFn {
+                    params,
+                    body,
+                    is_async: arrow.r#async,
+                }
+            }
+            Expression::FunctionExpression(func) => {
+                let params = lower_formal_params(&func.params.items);
+                let body = func
+                    .body
+                    .as_ref()
+                    .map(|b| self.lower_stmts(&b.statements))
+                    .unwrap_or_default();
+                ExprIR::ArrowFn {
+                    params,
+                    body: ArrowBody::Block(body),
+                    is_async: func.r#async,
+                }
+            }
+            other => self.lower_expr(other),
+        }
+    }
+
     /// Lower an expression into `ExprIR`.
     pub fn lower_expr(&mut self, expr: &Expression<'a>) -> ExprIR {
         self.lower_expr_with_hint(expr, None)
@@ -272,8 +529,14 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 ExprIR::Ident(id.name.to_string())
             }
             Expression::StaticMemberExpression(member) => {
-                if is_event_target_value(member) || self.is_keydown_event_key(member) {
+                if is_event_target_value(member) {
                     return ExprIR::EventTargetValue;
+                }
+                if is_event_target_checked(member) {
+                    return ExprIR::EventTargetChecked;
+                }
+                if self.is_keydown_event_key(member) {
+                    return ExprIR::EventKey;
                 }
                 if let Some(api_name) = match_browser_api_expr(expr) {
                     return self.emit_browser_api_warning(
@@ -311,6 +574,13 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     BinaryOperator::Multiplication => BinaryOp::Mul,
                     BinaryOperator::Division => BinaryOp::Div,
                     BinaryOperator::Remainder => BinaryOp::Mod,
+                    BinaryOperator::Exponential => BinaryOp::Pow,
+                    BinaryOperator::BitwiseAnd => BinaryOp::BitAnd,
+                    BinaryOperator::BitwiseOR => BinaryOp::BitOr,
+                    BinaryOperator::BitwiseXOR => BinaryOp::BitXor,
+                    BinaryOperator::ShiftLeft => BinaryOp::Shl,
+                    BinaryOperator::ShiftRight => BinaryOp::Shr,
+                    BinaryOperator::ShiftRightZeroFill => BinaryOp::UShr,
                     BinaryOperator::StrictEquality | BinaryOperator::Equality => BinaryOp::Eq,
                     BinaryOperator::StrictInequality | BinaryOperator::Inequality => BinaryOp::Ne,
                     BinaryOperator::LessThan => BinaryOp::Lt,
@@ -354,6 +624,10 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 },
                 UnaryOperator::UnaryPlus => ExprIR::Unary {
                     op: UnaryOp::Plus,
+                    operand: Box::new(self.lower_expr(&un.argument)),
+                },
+                UnaryOperator::BitwiseNot => ExprIR::Unary {
+                    op: UnaryOp::BitNot,
                     operand: Box::new(self.lower_expr(&un.argument)),
                 },
                 UnaryOperator::Typeof => ExprIR::Unary {
@@ -436,6 +710,14 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             }
             Expression::ArrowFunctionExpression(arrow) => {
                 let params = lower_formal_params(&arrow.params.items);
+                let prev_keydown = if params
+                    .iter()
+                    .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
+                {
+                    self.keydown_param.take()
+                } else {
+                    None
+                };
                 let body = if arrow.expression
                     && let Some(Statement::ExpressionStatement(stmt)) =
                         arrow.body.statements.first()
@@ -444,6 +726,9 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 } else {
                     ArrowBody::Block(self.lower_stmts(&arrow.body.statements))
                 };
+                if prev_keydown.is_some() {
+                    self.keydown_param = prev_keydown;
+                }
                 ExprIR::ArrowFn {
                     params,
                     body,
@@ -452,11 +737,22 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             }
             Expression::FunctionExpression(func) => {
                 let params = lower_formal_params(&func.params.items);
+                let prev_keydown = if params
+                    .iter()
+                    .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
+                {
+                    self.keydown_param.take()
+                } else {
+                    None
+                };
                 let body = func
                     .body
                     .as_ref()
                     .map(|b| self.lower_stmts(&b.statements))
                     .unwrap_or_default();
+                if prev_keydown.is_some() {
+                    self.keydown_param = prev_keydown;
+                }
                 ExprIR::ArrowFn {
                     params,
                     body: ArrowBody::Block(body),
@@ -580,6 +876,12 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             return self.emit_browser_api_warning(call.span, &api_name, "browser-only API call");
         }
 
+        if is_stop_propagation_call(callee)
+            || (matches!(callee, Expression::StaticMemberExpression(m) if m.property.name == "stopPropagation"))
+        {
+            return ExprIR::StopPropagation;
+        }
+
         if let Expression::Identifier(id) = callee {
             if id.name == "fetch" {
                 return self.lower_fetch(call);
@@ -623,6 +925,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             .unwrap_or_else(|| ExprIR::StringLit(String::new()));
 
         let mut method = None;
+        let mut headers = None;
         let mut body = None;
 
         if let Some(opts) = call.arguments.get(1).and_then(|a| a.as_expression())
@@ -638,6 +941,9 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                                 method = Some(s.value.to_string());
                             }
                         }
+                        "headers" => {
+                            headers = Some(Box::new(self.lower_expr(&p.value)));
+                        }
                         "body" => {
                             body = Some(Box::new(self.lower_expr(&p.value)));
                         }
@@ -650,6 +956,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         ExprIR::Fetch {
             url: Box::new(url),
             method,
+            headers,
             body,
         }
     }
@@ -807,6 +1114,30 @@ fn is_prevent_default_call(expr: &Expression<'_>) -> bool {
     false
 }
 
+fn is_stop_propagation_call(expr: &Expression<'_>) -> bool {
+    if let Expression::CallExpression(call) = unwrap_expr(expr)
+        && let Expression::StaticMemberExpression(member) = unwrap_expr(&call.callee)
+    {
+        return member.property.name == "stopPropagation";
+    }
+    false
+}
+
+fn lower_assign_op(op: AssignmentOperator) -> AssignOp {
+    match op {
+        AssignmentOperator::Assign => AssignOp::Assign,
+        AssignmentOperator::Addition => AssignOp::AddAssign,
+        AssignmentOperator::Subtraction => AssignOp::SubAssign,
+        AssignmentOperator::Multiplication => AssignOp::MulAssign,
+        AssignmentOperator::Division => AssignOp::DivAssign,
+        AssignmentOperator::Remainder => AssignOp::ModAssign,
+        AssignmentOperator::LogicalNullish => AssignOp::NullishAssign,
+        AssignmentOperator::LogicalOr => AssignOp::OrAssign,
+        AssignmentOperator::LogicalAnd => AssignOp::AndAssign,
+        _ => AssignOp::Assign,
+    }
+}
+
 fn extract_local_void_or_plain_call(expr: &Expression<'_>) -> Option<String> {
     let mut inner = unwrap_expr(expr);
     if let Expression::UnaryExpression(un) = inner
@@ -836,6 +1167,19 @@ fn is_event_target_value(member: &oxc_ast::ast::StaticMemberExpression<'_>) -> b
     false
 }
 
+fn is_event_target_checked(member: &oxc_ast::ast::StaticMemberExpression<'_>) -> bool {
+    if member.property.name != "checked" {
+        return false;
+    }
+    if let Expression::StaticMemberExpression(target) = unwrap_expr(&member.object)
+        && matches!(target.property.name.as_str(), "target" | "currentTarget")
+        && let Expression::Identifier(ev) = unwrap_expr(&target.object)
+    {
+        return matches!(ev.name.as_str(), "e" | "ev" | "event" | "evt");
+    }
+    false
+}
+
 fn chain_has_optional(expr: &Expression<'_>) -> bool {
     let expr = unwrap_expr(expr);
     match expr {
@@ -849,10 +1193,7 @@ fn chain_has_optional(expr: &Expression<'_>) -> bool {
 }
 
 fn is_browser_api_root(ident: &str) -> bool {
-    matches!(
-        ident,
-        "localStorage" | "sessionStorage" | "document" | "navigator"
-    )
+    matches!(ident, "sessionStorage" | "document" | "navigator")
 }
 
 fn match_browser_api_expr(expr: &Expression<'_>) -> Option<String> {
@@ -865,9 +1206,10 @@ fn match_browser_api_expr(expr: &Expression<'_>) -> Option<String> {
             let root_chain = member_chain_prefix(expr)?;
             if matches!(
                 root_chain.as_str(),
-                "window.localStorage"
-                    | "window.sessionStorage"
-                    | "localStorage"
+                "window.sessionStorage"
+                    | "window.alert"
+                    | "window.confirm"
+                    | "window.prompt"
                     | "sessionStorage"
                     | "document"
                     | "navigator"
@@ -900,9 +1242,10 @@ fn member_chain_prefix(expr: &Expression<'_>) -> Option<String> {
     }
     parts.reverse();
     match parts.as_slice() {
-        ["window", "localStorage", ..] => Some("window.localStorage".to_string()),
         ["window", "sessionStorage", ..] => Some("window.sessionStorage".to_string()),
-        ["localStorage", ..] => Some("localStorage".to_string()),
+        ["window", "alert", ..] => Some("window.alert".to_string()),
+        ["window", "confirm", ..] => Some("window.confirm".to_string()),
+        ["window", "prompt", ..] => Some("window.prompt".to_string()),
         ["sessionStorage", ..] => Some("sessionStorage".to_string()),
         ["document", ..] => Some("document".to_string()),
         ["navigator", ..] => Some("navigator".to_string()),
@@ -952,12 +1295,40 @@ fn stmt_contains_async(stmt: &StmtIR) -> bool {
                 || stmts_contain_async(consequent)
                 || alternate.as_deref().is_some_and(stmts_contain_async)
         }
+        StmtIR::While { test, body } => expr_contains_async(test) || stmts_contain_async(body),
+        StmtIR::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_deref().is_some_and(stmt_contains_async)
+                || test.as_ref().is_some_and(expr_contains_async)
+                || update.as_deref().is_some_and(stmt_contains_async)
+                || stmts_contain_async(body)
+        }
+        StmtIR::ForOf { iterable, body, .. } => {
+            expr_contains_async(iterable) || stmts_contain_async(body)
+        }
+        StmtIR::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_contains_async(discriminant)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_contains_async) || stmts_contain_async(&c.body)
+                })
+        }
         StmtIR::TryCatch {
             try_body,
             catch_body,
             ..
         } => stmts_contain_async(try_body) || stmts_contain_async(catch_body),
-        StmtIR::Return(None) | StmtIR::PreventDefault | StmtIR::NativeRust(_) => false,
+        StmtIR::Return(None)
+        | StmtIR::Break
+        | StmtIR::Continue
+        | StmtIR::PreventDefault
+        | StmtIR::NativeRust(_) => false,
     }
 }
 
@@ -1022,6 +1393,9 @@ pub fn expr_contains_async(expr: &ExprIR) -> bool {
         | ExprIR::NullLit
         | ExprIR::Ident(_)
         | ExprIR::EventTargetValue
+        | ExprIR::EventTargetChecked
+        | ExprIR::EventKey
+        | ExprIR::StopPropagation
         | ExprIR::NativeRust(_)
         | ExprIR::Unsupported { .. } => false,
     }

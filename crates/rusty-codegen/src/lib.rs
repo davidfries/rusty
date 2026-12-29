@@ -15,7 +15,7 @@ use rusty_ir::{AppIR, ShaderAssetIR};
 
 pub use emit_style::emit_style_expr;
 
-use emit_component::{emit_component_file, emit_components_mod};
+use emit_component::{emit_component_file, emit_components_mod, emit_contexts_rs, emit_helpers_rs};
 use emit_expr::CodegenCtx;
 use emit_style::emit_styles_rs;
 use emit_types::emit_types_rs;
@@ -110,6 +110,28 @@ impl GeneratedProject {
                 }
             }
         }
+
+        let keep_src: HashSet<&str> = self
+            .files
+            .iter()
+            .filter_map(|f| {
+                let path = Path::new(&f.relative_path);
+                if path.parent() == Some(Path::new("src")) {
+                    path.file_name()?.to_str()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for optional_src in ["shaders.rs", "helpers.rs", "contexts.rs"] {
+            if !keep_src.contains(optional_src) {
+                let stale = out_dir.join("src").join(optional_src);
+                if stale.is_file() {
+                    fs::remove_file(&stale)
+                        .with_context(|| format!("removing stale file {}", stale.display()))?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -143,6 +165,18 @@ pub fn generate_project(app: &AppIR, opts: &CodegenOptions) -> anyhow::Result<Ge
         files.push(GeneratedFile {
             relative_path: "src/shaders.rs".to_string(),
             content: emit_shaders_rs(&app.shaders),
+        });
+    }
+    if !app.helpers.is_empty() {
+        files.push(GeneratedFile {
+            relative_path: "src/helpers.rs".to_string(),
+            content: emit_helpers_rs(app, &ctx),
+        });
+    }
+    if !app.contexts.is_empty() {
+        files.push(GeneratedFile {
+            relative_path: "src/contexts.rs".to_string(),
+            content: emit_contexts_rs(app, &ctx),
         });
     }
 
@@ -214,9 +248,19 @@ fn emit_lib_rs(app: &AppIR, ctx: &CodegenCtx, opts: &CodegenOptions) -> String {
     } else {
         "pub mod shaders;\n"
     };
+    let helpers_mod = if app.helpers.is_empty() {
+        ""
+    } else {
+        "pub mod helpers;\n"
+    };
+    let contexts_mod = if app.contexts.is_empty() {
+        ""
+    } else {
+        "pub mod contexts;\n"
+    };
 
     format!(
-        "#![allow(dead_code, unused_imports, unused_mut, unused_parens, unused_variables)]\n\npub mod components;\n{shaders_mod}pub mod styles;\npub mod types;\n\nuse rusty_runtime::prelude::*;\n\npub fn build_app_config() -> AppConfig {{\n    AppConfig {{\n        title: \"{title}\".to_string(),\n        width: {},\n        height: {},\n        stylesheet: styles::app_stylesheet(),\n    }}\n}}\n\npub fn root_view(cx: &mut Cx) -> VNode {{\n    {root_call}\n}}\n",
+        "#![allow(dead_code, unused_imports, unused_mut, unused_parens, unused_variables)]\n\npub mod components;\n{contexts_mod}{helpers_mod}{shaders_mod}pub mod styles;\npub mod types;\n\nuse rusty_runtime::prelude::*;\n\npub fn build_app_config() -> AppConfig {{\n    AppConfig {{\n        title: \"{title}\".to_string(),\n        width: {},\n        height: {},\n        stylesheet: styles::app_stylesheet(),\n    }}\n}}\n\npub fn root_view(cx: &mut Cx) -> VNode {{\n    {root_call}\n}}\n",
         opts.window_width, opts.window_height
     )
 }

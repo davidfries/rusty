@@ -67,6 +67,12 @@ enum Commands {
         /// Path to a local rusty-runtime crate
         #[arg(long)]
         runtime_path: Option<PathBuf>,
+        /// Window width in logical pixels
+        #[arg(long, default_value_t = 1100)]
+        width: u32,
+        /// Window height in logical pixels
+        #[arg(long, default_value_t = 760)]
+        height: u32,
     },
     /// Port a React + TypeScript project and run `cargo run`
     Run {
@@ -84,6 +90,12 @@ enum Commands {
         /// Path to a local rusty-runtime crate
         #[arg(long)]
         runtime_path: Option<PathBuf>,
+        /// Window width in logical pixels
+        #[arg(long, default_value_t = 1100)]
+        width: u32,
+        /// Window height in logical pixels
+        #[arg(long, default_value_t = 760)]
+        height: u32,
     },
     /// Scaffold a starter React + TypeScript + Tailwind + React Router app
     Init {
@@ -147,6 +159,8 @@ fn dispatch() -> anyhow::Result<bool> {
             release,
             offline,
             runtime_path,
+            width,
+            height,
         } => {
             exec_cargo(
                 "build",
@@ -156,6 +170,8 @@ fn dispatch() -> anyhow::Result<bool> {
                     release,
                     offline,
                     runtime_path,
+                    width,
+                    height,
                 },
             )?;
             Ok(false)
@@ -166,6 +182,8 @@ fn dispatch() -> anyhow::Result<bool> {
             release,
             offline,
             runtime_path,
+            width,
+            height,
         } => {
             exec_cargo(
                 "run",
@@ -175,6 +193,8 @@ fn dispatch() -> anyhow::Result<bool> {
                     release,
                     offline,
                     runtime_path,
+                    width,
+                    height,
                 },
             )?;
             Ok(false)

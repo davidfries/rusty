@@ -9,6 +9,13 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
     Eq,
     Ne,
     Lt,
@@ -26,6 +33,7 @@ pub enum UnaryOp {
     Not,
     Neg,
     Plus,
+    BitNot,
     TypeOf,
 }
 
@@ -38,6 +46,9 @@ pub enum AssignOp {
     MulAssign,
     DivAssign,
     ModAssign,
+    NullishAssign,
+    OrAssign,
+    AndAssign,
 }
 
 /// Optional chaining operation (`?.prop`, `?.[index]`, `?.(args)`, `?.method(args)`).
@@ -139,6 +150,8 @@ pub enum ExprIR {
     Fetch {
         url: Box<ExprIR>,
         method: Option<String>,
+        #[serde(default)]
+        headers: Option<Box<ExprIR>>,
         body: Option<Box<ExprIR>>,
     },
     /// Optional chaining expression (`a?.b`, `a?.[i]`, `a?.b()`, `fn?.()`).
@@ -148,12 +161,25 @@ pub enum ExprIR {
     },
     /// Represents `e.target.value` from form/input events.
     EventTargetValue,
+    /// Represents `e.target.checked` from checkbox/radio input events.
+    EventTargetChecked,
+    /// Represents `e.key` from keyboard events.
+    EventKey,
+    /// Represents `e.stopPropagation()`.
+    StopPropagation,
     /// Inline native Rust expression escape hatch.
     NativeRust(String),
     Unsupported {
         source: String,
         reason: String,
     },
+}
+
+/// Single `case <test>:` or `default:` branch inside a [`StmtIR::Switch`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchCaseIR {
+    pub test: Option<ExprIR>,
+    pub body: Vec<StmtIR>,
 }
 
 /// Statement IR lowered from TypeScript event handlers, effects, and function bodies.
@@ -178,6 +204,27 @@ pub enum StmtIR {
         consequent: Vec<StmtIR>,
         alternate: Option<Vec<StmtIR>>,
     },
+    While {
+        test: ExprIR,
+        body: Vec<StmtIR>,
+    },
+    For {
+        init: Option<Box<StmtIR>>,
+        test: Option<ExprIR>,
+        update: Option<Box<StmtIR>>,
+        body: Vec<StmtIR>,
+    },
+    ForOf {
+        binding: String,
+        iterable: ExprIR,
+        body: Vec<StmtIR>,
+    },
+    Switch {
+        discriminant: ExprIR,
+        cases: Vec<SwitchCaseIR>,
+    },
+    Break,
+    Continue,
     TryCatch {
         try_body: Vec<StmtIR>,
         catch_param: Option<String>,

@@ -54,6 +54,8 @@ pub struct CargoOptions {
     pub release: bool,
     pub offline: bool,
     pub runtime_path: Option<PathBuf>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Options for `rusty init`.
@@ -169,13 +171,12 @@ fn exec_port_with_footer(opts: &PortOptions, show_next_steps: bool) -> Result<()
 
 /// Port the project to `opts.output` and invoke `cargo build` or `cargo run`.
 pub fn exec_cargo(subcommand: &str, opts: &CargoOptions) -> Result<()> {
-    let defaults = CodegenOptions::default();
     let port_opts = PortOptions {
         input: opts.input.clone(),
         output: opts.output.clone(),
         runtime_path: opts.runtime_path.clone(),
-        width: defaults.window_width,
-        height: defaults.window_height,
+        width: opts.width,
+        height: opts.height,
         dump_ir: None,
     };
     exec_port_with_footer(&port_opts, false)?;

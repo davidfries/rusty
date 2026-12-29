@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fontdue::{Font, FontSettings, Metrics};
-use rusty_style::FontWeight;
+use rusty_style::{FontFamily, FontWeight, TextTransform};
 
 const MAX_FONT_CACHE_ENTRIES: usize = 4096;
+const FAMILY_SANS: u8 = 0;
+const FAMILY_MONO: u8 = 1;
+const FAMILY_SERIF: u8 = 2;
 
-type GlyphCacheKey = (bool, char, u32);
+type GlyphCacheKey = (u8, bool, char, u32);
 type CachedGlyph = (Metrics, Arc<[u8]>);
 
 #[derive(Default)]
@@ -15,18 +18,64 @@ struct FontCaches {
     advances: HashMap<GlyphCacheKey, f32>,
 }
 
-/// Cached system sans-serif fonts (normal + optional bold) with a built-in 5x7 ASCII bitmap
-/// fallback so headless CI environments always measure and render visible text.
+/// Cached system sans-serif, monospace, and serif fonts (normal + optional bold) with a built-in
+/// 5x7 ASCII bitmap fallback so headless CI environments always measure and render visible text.
 #[derive(Clone)]
 pub struct FontEngine {
     regular: Option<Arc<Font>>,
     bold: Option<Arc<Font>>,
+    mono_regular: Option<Arc<Font>>,
+    mono_bold: Option<Arc<Font>>,
+    serif_regular: Option<Arc<Font>>,
+    serif_bold: Option<Arc<Font>>,
     caches: Arc<Mutex<FontCaches>>,
 }
 
 struct CachedFonts {
     regular: Option<Arc<Font>>,
     bold: Option<Arc<Font>>,
+    mono_regular: Option<Arc<Font>>,
+    mono_bold: Option<Arc<Font>>,
+    serif_regular: Option<Arc<Font>>,
+    serif_bold: Option<Arc<Font>>,
+}
+
+fn load_font_face(db: &fontdb::Database, id: fontdb::ID) -> Option<Arc<Font>> {
+    db.with_face_data(id, |bytes, face_index| {
+        Font::from_bytes(
+            bytes,
+            FontSettings {
+                collection_index: face_index,
+                ..Default::default()
+            },
+        )
+        .ok()
+        .map(Arc::new)
+    })
+    .flatten()
+}
+
+fn load_family_pair(
+    db: &fontdb::Database,
+    families: &[fontdb::Family<'_>],
+) -> (Option<Arc<Font>>, Option<Arc<Font>>) {
+    let reg_id = db.query(&fontdb::Query {
+        families,
+        weight: fontdb::Weight::NORMAL,
+        ..Default::default()
+    });
+    let regular = reg_id.and_then(|id| load_font_face(db, id));
+
+    let bold_id = db.query(&fontdb::Query {
+        families,
+        weight: fontdb::Weight::BOLD,
+        ..Default::default()
+    });
+    let bold = bold_id
+        .filter(|id| Some(*id) != reg_id)
+        .and_then(|id| load_font_face(db, id));
+
+    (regular, bold)
 }
 
 fn load_system_fonts() -> &'static CachedFonts {
@@ -35,7 +84,7 @@ fn load_system_fonts() -> &'static CachedFonts {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
 
-        let families = [
+        let sans_families = [
             fontdb::Family::SansSerif,
             fontdb::Family::Name("SF Pro Text"),
             fontdb::Family::Name("Helvetica Neue"),
@@ -45,50 +94,34 @@ fn load_system_fonts() -> &'static CachedFonts {
             fontdb::Family::Name("Liberation Sans"),
             fontdb::Family::Name("Segoe UI"),
         ];
+        let mono_families = [
+            fontdb::Family::Monospace,
+            fontdb::Family::Name("SF Mono"),
+            fontdb::Family::Name("Menlo"),
+            fontdb::Family::Name("Consolas"),
+            fontdb::Family::Name("DejaVu Sans Mono"),
+            fontdb::Family::Name("Liberation Mono"),
+        ];
+        let serif_families = [
+            fontdb::Family::Serif,
+            fontdb::Family::Name("Georgia"),
+            fontdb::Family::Name("Times New Roman"),
+            fontdb::Family::Name("DejaVu Serif"),
+            fontdb::Family::Name("Liberation Serif"),
+        ];
 
-        let reg_id = db.query(&fontdb::Query {
-            families: &families,
-            weight: fontdb::Weight::NORMAL,
-            ..Default::default()
-        });
+        let (regular, bold) = load_family_pair(&db, &sans_families);
+        let (mono_regular, mono_bold) = load_family_pair(&db, &mono_families);
+        let (serif_regular, serif_bold) = load_family_pair(&db, &serif_families);
 
-        let regular = reg_id.and_then(|id| {
-            db.with_face_data(id, |bytes, face_index| {
-                Font::from_bytes(
-                    bytes,
-                    FontSettings {
-                        collection_index: face_index,
-                        ..Default::default()
-                    },
-                )
-                .ok()
-                .map(Arc::new)
-            })
-            .flatten()
-        });
-
-        let bold_id = db.query(&fontdb::Query {
-            families: &families,
-            weight: fontdb::Weight::BOLD,
-            ..Default::default()
-        });
-
-        let bold = bold_id.filter(|id| Some(*id) != reg_id).and_then(|id| {
-            db.with_face_data(id, |bytes, face_index| {
-                Font::from_bytes(
-                    bytes,
-                    FontSettings {
-                        collection_index: face_index,
-                        ..Default::default()
-                    },
-                )
-                .ok()
-                .map(Arc::new)
-            })
-            .flatten()
-        });
-
-        CachedFonts { regular, bold }
+        CachedFonts {
+            regular,
+            bold,
+            mono_regular,
+            mono_bold,
+            serif_regular,
+            serif_bold,
+        }
     })
 }
 
@@ -104,6 +137,10 @@ impl FontEngine {
         Self {
             regular: cached.regular.clone(),
             bold: cached.bold.clone(),
+            mono_regular: cached.mono_regular.clone(),
+            mono_bold: cached.mono_bold.clone(),
+            serif_regular: cached.serif_regular.clone(),
+            serif_bold: cached.serif_bold.clone(),
             caches: Arc::new(Mutex::new(FontCaches::default())),
         }
     }
@@ -114,34 +151,99 @@ impl FontEngine {
         Self {
             regular: None,
             bold: None,
+            mono_regular: None,
+            mono_bold: None,
+            serif_regular: None,
+            serif_bold: None,
             caches: Arc::new(Mutex::new(FontCaches::default())),
         }
     }
 
     pub fn has_system_font(&self) -> bool {
-        self.regular.is_some()
+        self.regular.is_some() || self.mono_regular.is_some() || self.serif_regular.is_some()
     }
 
-    pub(crate) fn select_font(&self, weight: FontWeight) -> Option<&Font> {
-        if weight.numeric() >= 600
-            && let Some(ref b) = self.bold
-        {
-            return Some(b.as_ref());
+    /// Apply CSS `text-transform` (`uppercase`, `lowercase`, `capitalize`, or `none`).
+    pub fn apply_text_transform(text: &str, transform: TextTransform) -> String {
+        match transform {
+            TextTransform::None => text.to_string(),
+            TextTransform::Uppercase => text.to_uppercase(),
+            TextTransform::Lowercase => text.to_lowercase(),
+            TextTransform::Capitalize => {
+                let mut out = String::with_capacity(text.len());
+                let mut cap_next = true;
+                for ch in text.chars() {
+                    if ch.is_whitespace() {
+                        cap_next = true;
+                        out.push(ch);
+                    } else if cap_next {
+                        for up in ch.to_uppercase() {
+                            out.push(up);
+                        }
+                        cap_next = false;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out
+            }
         }
-        self.regular.as_deref()
     }
 
-    fn font_cache_key(&self, weight: FontWeight) -> Option<(&Font, bool)> {
-        if weight.numeric() >= 600
-            && let Some(ref b) = self.bold
-        {
-            return Some((b.as_ref(), true));
+    fn resolve_family_pair(
+        &self,
+        family: Option<&FontFamily>,
+    ) -> (u8, Option<&Font>, Option<&Font>) {
+        match family {
+            Some(FontFamily::Mono) if self.mono_regular.is_some() => (
+                FAMILY_MONO,
+                self.mono_regular.as_deref(),
+                self.mono_bold.as_deref(),
+            ),
+            Some(FontFamily::Serif) if self.serif_regular.is_some() => (
+                FAMILY_SERIF,
+                self.serif_regular.as_deref(),
+                self.serif_bold.as_deref(),
+            ),
+            _ => (FAMILY_SANS, self.regular.as_deref(), self.bold.as_deref()),
         }
-        self.regular.as_deref().map(|f| (f, false))
+    }
+
+    pub(crate) fn select_font_family(
+        &self,
+        weight: FontWeight,
+        family: Option<&FontFamily>,
+    ) -> Option<&Font> {
+        let (_, reg, bold) = self.resolve_family_pair(family);
+        if weight.numeric() >= 600
+            && let Some(b) = bold
+        {
+            return Some(b);
+        }
+        reg
+    }
+
+    fn font_cache_key_family(
+        &self,
+        weight: FontWeight,
+        family: Option<&FontFamily>,
+    ) -> Option<(&Font, u8, bool)> {
+        let (bucket, reg, bold) = self.resolve_family_pair(family);
+        if weight.numeric() >= 600
+            && let Some(b) = bold
+        {
+            return Some((b, bucket, true));
+        }
+        reg.map(|f| (f, bucket, false))
     }
 
     pub fn is_faux_bold(&self, weight: FontWeight) -> bool {
-        weight.numeric() >= 600 && self.bold.is_none()
+        self.is_faux_bold_family(weight, None)
+    }
+
+    pub fn is_faux_bold_family(&self, weight: FontWeight, family: Option<&FontFamily>) -> bool {
+        let (_, _, bold) = self.resolve_family_pair(family);
+        weight.numeric() >= 600 && bold.is_none()
     }
 
     /// Resolve CSS `line-height` (multiplier when `<= 4.0`, pixels when `> 4.0`) to logical pixels.
@@ -156,24 +258,41 @@ impl FontEngine {
     /// Rasterize each character in `text` through the bounded glyph cache, calling `f`
     /// with `(ch, metrics, coverage_bitmap)`. Returns `false` if no system font is available
     /// and the caller should fall back to the built-in 5x7 bitmap font.
+    #[cfg(test)]
     pub(crate) fn with_rasterized_glyphs<F>(
         &self,
         text: &str,
         scaled_size: f32,
         weight: FontWeight,
+        f: F,
+    ) -> bool
+    where
+        F: FnMut(char, Metrics, &[u8]),
+    {
+        self.with_rasterized_glyphs_family(text, scaled_size, weight, None, f)
+    }
+
+    /// Family-aware variant of [`Self::with_rasterized_glyphs`].
+    pub(crate) fn with_rasterized_glyphs_family<F>(
+        &self,
+        text: &str,
+        scaled_size: f32,
+        weight: FontWeight,
+        family: Option<&FontFamily>,
         mut f: F,
     ) -> bool
     where
         F: FnMut(char, Metrics, &[u8]),
     {
-        let Some((font, is_bold)) = self.font_cache_key(weight) else {
+        let Some((font, family_bucket, is_bold)) = self.font_cache_key_family(weight, family)
+        else {
             return false;
         };
         let size_key = (scaled_size.max(1.0) * 4.0).round() as u32;
         let quantized_size = (size_key as f32 * 0.25).max(1.0);
         let mut guard = self.caches.lock().expect("font cache mutex poisoned");
         for ch in text.chars() {
-            let key = (is_bold, ch, size_key);
+            let key = (family_bucket, is_bold, ch, size_key);
             if !guard.glyphs.contains_key(&key) {
                 if guard.glyphs.len() >= MAX_FONT_CACHE_ENTRIES {
                     guard.glyphs.clear();
@@ -191,13 +310,14 @@ impl FontEngine {
     #[inline]
     fn cached_char_advance(
         font: &Font,
+        family_bucket: u8,
         is_bold: bool,
         size_key: u32,
         quantized_size: f32,
-        advances: &mut HashMap<(bool, char, u32), f32>,
+        advances: &mut HashMap<GlyphCacheKey, f32>,
         ch: char,
     ) -> f32 {
-        let key = (is_bold, ch, size_key);
+        let key = (family_bucket, is_bold, ch, size_key);
         if let Some(&adv) = advances.get(&key) {
             return adv;
         }
@@ -217,11 +337,23 @@ impl FontEngine {
         weight: FontWeight,
         letter_spacing: f32,
     ) -> f32 {
+        self.measure_text_with_family(text, font_size, weight, letter_spacing, None)
+    }
+
+    /// Measure the advance width of a single line of text in logical pixels using `family`.
+    pub fn measure_text_with_family(
+        &self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        letter_spacing: f32,
+        family: Option<&FontFamily>,
+    ) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
         let font_size = font_size.max(1.0);
-        if let Some((font, is_bold)) = self.font_cache_key(weight) {
+        if let Some((font, family_bucket, is_bold)) = self.font_cache_key_family(weight, family) {
             let size_key = (font_size * 4.0).round() as u32;
             let quantized_size = (size_key as f32 * 0.25).max(1.0);
             let mut guard = self.caches.lock().expect("font cache mutex poisoned");
@@ -230,6 +362,7 @@ impl FontEngine {
             for ch in text.chars() {
                 width += Self::cached_char_advance(
                     font,
+                    family_bucket,
                     is_bold,
                     size_key,
                     quantized_size,
@@ -255,6 +388,82 @@ impl FontEngine {
         }
     }
 
+    /// Truncate `text` to fit within `max_width`, appending `…` when characters are dropped.
+    pub fn truncate_with_ellipsis(
+        &self,
+        text: &str,
+        max_width: f32,
+        font_size: f32,
+        weight: FontWeight,
+        letter_spacing: f32,
+    ) -> String {
+        self.truncate_with_ellipsis_family(text, max_width, font_size, weight, letter_spacing, None)
+    }
+
+    /// Family-aware variant of [`Self::truncate_with_ellipsis`].
+    pub fn truncate_with_ellipsis_family(
+        &self,
+        text: &str,
+        max_width: f32,
+        font_size: f32,
+        weight: FontWeight,
+        letter_spacing: f32,
+        family: Option<&FontFamily>,
+    ) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        if self.measure_text_with_family(text, font_size, weight, letter_spacing, family)
+            <= max_width
+        {
+            return text.to_string();
+        }
+        self.truncate_forced_ellipsis_family(
+            text,
+            max_width,
+            font_size,
+            weight,
+            letter_spacing,
+            family,
+        )
+    }
+
+    /// Truncate `text` (always appending `…`) so the result fits within `max_width`.
+    pub(crate) fn truncate_forced_ellipsis_family(
+        &self,
+        text: &str,
+        max_width: f32,
+        font_size: f32,
+        weight: FontWeight,
+        letter_spacing: f32,
+        family: Option<&FontFamily>,
+    ) -> String {
+        const ELLIPSIS: &str = "…";
+        let ellipsis_w =
+            self.measure_text_with_family(ELLIPSIS, font_size, weight, letter_spacing, family);
+        if max_width <= ellipsis_w {
+            return ELLIPSIS.to_string();
+        }
+        let mut out = String::new();
+        for ch in text.chars() {
+            let mut candidate = out.clone();
+            candidate.push(ch);
+            let candidate_w = self.measure_text_with_family(
+                &candidate,
+                font_size,
+                weight,
+                letter_spacing,
+                family,
+            );
+            if candidate_w + letter_spacing + ellipsis_w > max_width {
+                break;
+            }
+            out.push(ch);
+        }
+        let trimmed = out.trim_end();
+        format!("{trimmed}{ELLIPSIS}")
+    }
+
     /// Wrap `text` against an optional maximum width in O(n), preserving explicit `\n` breaks
     /// and breaking overly long words at character boundaries.
     pub fn wrap_text(
@@ -265,6 +474,19 @@ impl FontEngine {
         letter_spacing: f32,
         max_width: Option<f32>,
     ) -> Vec<String> {
+        self.wrap_text_with_family(text, font_size, weight, letter_spacing, max_width, None)
+    }
+
+    /// Family-aware variant of [`Self::wrap_text`].
+    pub fn wrap_text_with_family(
+        &self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        letter_spacing: f32,
+        max_width: Option<f32>,
+        family: Option<&FontFamily>,
+    ) -> Vec<String> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -274,7 +496,7 @@ impl FontEngine {
         let limit = limit.max(1.0);
         let font_size = font_size.max(1.0);
 
-        let font_info = self.font_cache_key(weight);
+        let font_info = self.font_cache_key_family(weight, family);
         let size_key = (font_size * 4.0).round() as u32;
         let quantized_size = (size_key as f32 * 0.25).max(1.0);
         let bitmap_adv = 6.0 * bitmap_cell_scale(font_size);
@@ -283,9 +505,12 @@ impl FontEngine {
             .then(|| self.caches.lock().expect("font cache mutex poisoned"));
 
         let mut char_adv = |ch: char| -> f32 {
-            if let (Some((font, is_bold)), Some(caches)) = (font_info, guard.as_deref_mut()) {
+            if let (Some((font, family_bucket, is_bold)), Some(caches)) =
+                (font_info, guard.as_deref_mut())
+            {
                 Self::cached_char_advance(
                     font,
+                    family_bucket,
                     is_bold,
                     size_key,
                     quantized_size,
@@ -387,7 +612,7 @@ impl FontEngine {
         let limit = max_width.max(1.0);
         let font_size = font_size.max(1.0);
 
-        let font_info = self.font_cache_key(weight);
+        let font_info = self.font_cache_key_family(weight, None);
         let size_key = (font_size * 4.0).round() as u32;
         let quantized_size = (size_key as f32 * 0.25).max(1.0);
         let bitmap_adv = 6.0 * bitmap_cell_scale(font_size);
@@ -396,9 +621,12 @@ impl FontEngine {
             .then(|| self.caches.lock().expect("font cache mutex poisoned"));
 
         let mut char_adv = |ch: char| -> f32 {
-            if let (Some((font, is_bold)), Some(caches)) = (font_info, guard.as_deref_mut()) {
+            if let (Some((font, family_bucket, is_bold)), Some(caches)) =
+                (font_info, guard.as_deref_mut())
+            {
                 Self::cached_char_advance(
                     font,
+                    family_bucket,
                     is_bold,
                     size_key,
                     quantized_size,
@@ -528,8 +756,19 @@ impl FontEngine {
 
     /// Baseline offset from top of line box for a given font size and line height.
     pub fn baseline_offset(&self, font_size: f32, weight: FontWeight, line_height: f32) -> f32 {
+        self.baseline_offset_family(font_size, weight, line_height, None)
+    }
+
+    /// Family-aware variant of [`Self::baseline_offset`].
+    pub fn baseline_offset_family(
+        &self,
+        font_size: f32,
+        weight: FontWeight,
+        line_height: f32,
+        family: Option<&FontFamily>,
+    ) -> f32 {
         let font_size = font_size.max(1.0);
-        if let Some(font) = self.select_font(weight)
+        if let Some(font) = self.select_font_family(weight, family)
             && let Some(lm) = font.horizontal_line_metrics(font_size)
         {
             let text_h = lm.ascent - lm.descent;
@@ -674,6 +913,7 @@ pub(crate) fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
         '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00],
         _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
     }
 }

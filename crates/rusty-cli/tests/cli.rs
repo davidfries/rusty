@@ -66,15 +66,42 @@ fn check_todo_dashboard_json_matches_expected_metrics() {
     assert_eq!(report.total_components, 7);
     assert_eq!(report.total_routes, 4);
     assert_eq!(report.error_count, 0);
-    assert!(report.warning_count >= 1, "expected >= 1 warning");
+    assert_eq!(
+        report.warning_count, 0,
+        "expected 0 warnings for todo-dashboard"
+    );
+    assert!((report.portability_score - 100.0).abs() < f32::EPSILON);
     assert!(report.escape_hatches >= 1, "expected >= 1 escape hatch");
 }
 
+fn create_warning_fixture(label: &str) -> TempDir {
+    let dir = TempDir::new(label);
+    fs::create_dir_all(dir.path().join("src")).expect("create src dir");
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{ "name": "warn-fixture", "version": "0.1.0" }"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        dir.path().join("src/App.tsx"),
+        r#"
+import React from "react";
+export default function App() {
+  const title = document.title;
+  return <div className="p-4">{title}</div>;
+}
+"#,
+    )
+    .expect("write App.tsx");
+    dir
+}
+
 #[test]
-fn check_todo_dashboard_strict_exits_nonzero_on_warnings() {
+fn check_strict_exits_nonzero_on_warnings() {
+    let fixture = create_warning_fixture("strict-cli");
     let output = rusty_bin()
         .args(["check"])
-        .arg(todo_dashboard_dir())
+        .arg(fixture.path())
         .arg("--strict")
         .output()
         .expect("run rusty check --strict");
@@ -86,24 +113,24 @@ fn check_todo_dashboard_strict_exits_nonzero_on_warnings() {
 
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
     assert!(stdout.contains("Portability Report:"));
-    assert!(stdout.contains("todo-dashboard"));
-    assert!(stdout.contains("Components: 7"));
-    assert!(stdout.contains("Routes: 4"));
+    assert!(stdout.contains("warn-fixture"));
+    assert!(stdout.contains("Components: 1"));
     assert!(stdout.contains("warning["));
 }
 
 #[test]
 fn check_command_handler_reports_strict_failure() {
+    let fixture = create_warning_fixture("strict-handler");
     let outcome = run_check(&CheckOptions {
-        input: todo_dashboard_dir(),
+        input: fixture.path().to_path_buf(),
         json: false,
         strict: true,
     })
     .expect("run_check");
 
-    assert_eq!(outcome.report.total_components, 7);
-    assert_eq!(outcome.report.total_routes, 4);
+    assert_eq!(outcome.report.total_components, 1);
     assert_eq!(outcome.report.error_count, 0);
+    assert!(outcome.report.warning_count >= 1);
     assert!(outcome.failed);
 }
 
@@ -128,6 +155,8 @@ fn init_check_and_port_roundtrip_generates_expected_files() {
     for rel in [
         "package.json",
         "tsconfig.json",
+        "index.html",
+        "vite.config.ts",
         "src/main.tsx",
         "src/App.tsx",
         "src/App.css",
@@ -310,4 +339,127 @@ fn port_summary_quotes_shell_metacharacters_and_can_omit_next_steps() {
         format_port_summary_inner(&report, 3, Path::new("/tmp/safe-dir"), None, false, false);
     assert!(!no_footer.contains("Next steps:"));
     assert!(!no_footer.contains("cargo run"));
+}
+
+#[test]
+fn port_modern_react_ts_tailwind_kitchen_sink_has_zero_warnings() {
+    let app_dir = TempDir::new("kitchen-sink-src");
+    let out_dir = TempDir::new("kitchen-sink-out");
+    fs::create_dir_all(app_dir.path().join("src")).expect("create src");
+    fs::write(
+        app_dir.path().join("package.json"),
+        r#"{ "name": "kitchen-sink", "version": "0.1.0" }"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        app_dir.path().join("src/App.css"),
+        r#"
+:root { --accent: #38bdf8; }
+#banner { background-image: linear-gradient(135deg, var(--accent), #6366f1); border-bottom: 2px solid #0ea5e9; }
+@media (min-width: 768px) { .grid-area { grid-template-columns: 200px 1fr; } }
+"#,
+    )
+    .expect("write App.css");
+    fs::write(
+        app_dir.path().join("src/App.tsx"),
+        r#"
+import React, { createContext, Fragment, memo, useContext, useId, useReducer, useState } from "react";
+import { BrowserRouter, NavLink, Outlet, Route, Routes, useSearchParams } from "react-router-dom";
+
+enum Status { Open = "Open", Done = "Done" }
+interface Base { id: number; }
+interface Item extends Base { title: string; status: Status; }
+const ThemeCtx = createContext<string>("dark");
+
+function step(state: number, action: string): number {
+  switch (action) {
+    case "inc": return state + 1;
+    default: return state;
+  }
+}
+
+const Panel = memo(({ title, children }: { title: string; children?: React.ReactNode }) => {
+  const theme = useContext(ThemeCtx);
+  if (title === "") return <div>Empty</div>;
+  return <div className={clsx("p-4 rounded-t-xl border-b border-slate-700", theme === "dark" && "text-white")}>{children}</div>;
+});
+
+function Home() {
+  const [count, dispatch] = useReducer(step, 0);
+  const [ok, setOk] = useState(false);
+  const id = useId();
+  const [sp] = useSearchParams();
+  const tab = sp.get("tab") ?? "all";
+  const items: Item[] = [{ id: 1, title: "Polish", status: Status.Done }];
+  return (
+    <Fragment>
+      <div id="banner" className="p-4 bg-gradient-to-r from-sky-500 to-indigo-600 md:grid md:grid-cols-2">
+        <button className="px-3 py-1 active:scale-95 focus:ring-2" onClick={() => dispatch("inc")}>{tab}: {count}</button>
+        <input id={id} type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} />
+      </div>
+      <Panel title="List">
+        {items.map((it, idx) => <div key={it.id}>{idx}: {it.title}</div>)}
+      </Panel>
+    </Fragment>
+  );
+}
+
+function Shell() {
+  return <div><NavLink to="/">Home</NavLink><Outlet /></div>;
+}
+
+export default function App() {
+  return (
+    <ThemeCtx.Provider value="dark">
+      <BrowserRouter>
+        <Routes>
+          <Route path="/" element={<Shell />}>
+            <Route index element={<Home />} />
+          </Route>
+        </Routes>
+      </BrowserRouter>
+    </ThemeCtx.Provider>
+  );
+}
+"#,
+    )
+    .expect("write App.tsx");
+
+    let check = rusty_bin()
+        .args(["check"])
+        .arg(app_dir.path())
+        .args(["--json", "--strict"])
+        .output()
+        .expect("run check");
+    assert!(
+        check.status.success(),
+        "strict check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let report: PortabilityReport = serde_json::from_slice(&check.stdout).expect("parse json");
+    assert_eq!(report.error_count, 0);
+    assert_eq!(report.warning_count, 0);
+    assert!((report.portability_score - 100.0).abs() < f32::EPSILON);
+
+    let port = rusty_bin()
+        .args(["port"])
+        .arg(app_dir.path())
+        .arg("-o")
+        .arg(out_dir.path())
+        .output()
+        .expect("run port");
+    assert!(
+        port.status.success(),
+        "port failed: {}",
+        String::from_utf8_lossy(&port.stderr)
+    );
+    for rel in [
+        "src/helpers.rs",
+        "src/contexts.rs",
+        "src/types.rs",
+        "src/styles.rs",
+    ] {
+        assert!(out_dir.path().join(rel).is_file(), "missing {rel}");
+    }
 }

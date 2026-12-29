@@ -290,9 +290,11 @@ export function StorageWidget() {
         .iter()
         .filter(|d| d.code == "RUSTY_BROWSER_API")
         .collect();
-    assert_eq!(browser_warnings.len(), 4);
-    assert!(browser_warnings[0].span.as_ref().unwrap().line == 4);
+    assert_eq!(browser_warnings.len(), 3);
+    assert!(browser_warnings[0].span.as_ref().unwrap().line == 5);
     assert!(browser_warnings[0].suggestion.is_some());
+    assert!(module.components[0].locals.iter().any(|l| l.name == "a"
+        && matches!(&l.init, ExprIR::MethodCall { method, .. } if method == "getItem")));
 
     let escape_infos: Vec<_> = module
         .diagnostics
@@ -510,7 +512,7 @@ fn parses_todo_dashboard_example_project() {
     assert_eq!(stats.native_directives.len(), 1);
     assert!(stats.native_directives[0].contains("platform preferences store"));
 
-    assert!(app.diagnostics.iter().any(|d| {
+    assert!(!app.diagnostics.iter().any(|d| {
         d.code == "RUSTY_BROWSER_API"
             && d.severity == Severity::Warning
             && d.span
@@ -524,11 +526,18 @@ fn parses_todo_dashboard_example_project() {
                 .as_ref()
                 .is_some_and(|s| s.file.ends_with("StatsPage.tsx"))
     }));
-    // CSS warning for font-family should be surfaced as RUSTY_CSS warning, not an error.
+    // font-family is now supported, so App.css parses cleanly without RUSTY_CSS warnings.
     assert!(
-        app.diagnostics
+        !app.diagnostics
             .iter()
             .any(|d| d.code == "RUSTY_CSS" && d.severity == Severity::Warning)
+    );
+    assert!(
+        app.stylesheet
+            .tags
+            .get("body")
+            .and_then(|s| s.font_family.as_ref())
+            .is_some()
     );
     // Verify main.tsx boilerplate did not emit a spurious document.getElementById warning.
     assert!(!app.diagnostics.iter().any(|d| {
@@ -942,7 +951,7 @@ export function Spinner() {
         .iter()
         .filter(|d| d.code == "RUSTY_BROWSER_API")
         .collect();
-    assert_eq!(browser_warnings.len(), 2);
+    assert_eq!(browser_warnings.len(), 1);
 
     match &comp.body {
         ViewNodeIR::Element(div) => {
@@ -1055,7 +1064,7 @@ export function Widget() {
                         Some(StmtIR::If {
                             test: ExprIR::Binary { left, .. },
                             ..
-                        }) if **left == ExprIR::EventTargetValue
+                        }) if **left == ExprIR::EventKey
                     )
                 ));
             }
@@ -1221,4 +1230,483 @@ export function App({ title }: CardProps) {
         }
         other => panic!("expected button element, got {other:?}"),
     }
+}
+
+#[test]
+fn lowers_enums_extends_utility_types_and_tuples() {
+    let proj = TempProject::new("rusty_wave2_types");
+    proj.write("package.json", r#"{ "name": "wave2-types" }"#);
+    proj.write(
+        "src/base.ts",
+        r#"
+export interface BaseEntity {
+  id: number;
+  createdAt: string;
+}
+"#,
+    );
+    proj.write(
+        "src/models.ts",
+        r#"
+export enum Direction {
+  Up = "UP",
+  Down = "DOWN",
+  Left = 0,
+}
+
+export interface User extends BaseEntity {
+  name: string;
+  nickname?: string;
+}
+
+export type PartialUser = Partial<User>;
+export type RequiredUser = Required<User>;
+export type ReadonlyUser = Readonly<User>;
+export type UserName = Pick<User, "name">;
+export type UserNoNick = Omit<User, "nickname">;
+export type AsyncUser = Promise<User>;
+export type UserMap = Map<string, User>;
+export type TagSet = Set<string>;
+export type NonNullName = NonNullable<string>;
+export type Pair = [number, string];
+export type Node = ReactNode;
+"#,
+    );
+    proj.write(
+        "src/App.tsx",
+        "export default function App() { return <div />; }\n",
+    );
+
+    let app = parse_project(&proj.0).expect("parse wave2 types");
+    assert!(!app.has_errors(), "errors: {:?}", app.diagnostics);
+
+    let direction = app.types.iter().find_map(|t| match t {
+        TypeDef::Enum {
+            name,
+            variants,
+            exported,
+        } if name == "Direction" => Some((variants, *exported)),
+        _ => None,
+    });
+    assert_eq!(
+        direction,
+        Some((
+            &vec!["Up".to_string(), "Down".to_string(), "Left".to_string()],
+            true
+        ))
+    );
+
+    let user = app.types.iter().find_map(|t| match t {
+        TypeDef::Struct { name, fields, .. } if name == "User" => Some(fields),
+        _ => None,
+    });
+    let user_fields = user.expect("User struct");
+    let field_names: Vec<&str> = user_fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(field_names, vec!["id", "createdAt", "name", "nickname"]);
+
+    let alias_target = |target_name: &str| {
+        app.types
+            .iter()
+            .find_map(|t| match t {
+                TypeDef::Alias { name, target, .. } if name == target_name => Some(target.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        alias_target("PartialUser"),
+        TypeIR::Named("User".to_string())
+    );
+    assert_eq!(
+        alias_target("RequiredUser"),
+        TypeIR::Named("User".to_string())
+    );
+    assert_eq!(
+        alias_target("ReadonlyUser"),
+        TypeIR::Named("User".to_string())
+    );
+    assert_eq!(alias_target("UserName"), TypeIR::Named("User".to_string()));
+    assert_eq!(
+        alias_target("UserNoNick"),
+        TypeIR::Named("User".to_string())
+    );
+    assert_eq!(alias_target("AsyncUser"), TypeIR::Named("User".to_string()));
+    assert_eq!(
+        alias_target("UserMap"),
+        TypeIR::Map(
+            Box::new(TypeIR::String),
+            Box::new(TypeIR::Named("User".to_string()))
+        )
+    );
+    assert_eq!(
+        alias_target("TagSet"),
+        TypeIR::Array(Box::new(TypeIR::String))
+    );
+    assert_eq!(alias_target("NonNullName"), TypeIR::String);
+    assert_eq!(alias_target("Pair"), TypeIR::Array(Box::new(TypeIR::Any)));
+    assert_eq!(alias_target("Node"), TypeIR::Named("ReactNode".to_string()));
+}
+
+#[test]
+fn lowers_contexts_helpers_memo_forward_ref_default_exports_and_children() {
+    let source = r#"
+import React, { createContext, memo, forwardRef } from "react";
+
+export const ThemeContext = createContext<string>("dark");
+
+export function formatPrice(n: number): string {
+  return `$${n}`;
+}
+
+const doubleIt = (n: number): number => n * 2;
+
+interface CardProps {
+  title: string;
+  children?: ReactNode;
+}
+
+const Card = memo(({ title, children }: CardProps) => {
+  const ready = true;
+  const { a, b = 1 } = { a: 10, b: 20 };
+  const [first, second] = [1, 2];
+  if (!ready) return <p>Loading</p>;
+  return (
+    <div>
+      {title}
+      {children}
+      {a + b + first + second}
+    </div>
+  );
+});
+
+export const FancyInput = forwardRef((props: { label: string }, _ref: any) => {
+  return <input placeholder={props.label} />;
+});
+
+export default memo(Card);
+"#;
+
+    let module = parse_source_file("src/Card.tsx", source, &CssStylesheet::default()).unwrap();
+    assert!(
+        !module
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    );
+    assert_eq!(module.contexts.len(), 1);
+    assert_eq!(module.contexts[0].name, "ThemeContext");
+    assert_eq!(module.contexts[0].value_type, TypeIR::String);
+
+    let helper_names: Vec<&str> = module.helpers.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(helper_names, vec!["formatPrice", "doubleIt"]);
+
+    let card = module.components.iter().find(|c| c.name == "Card").unwrap();
+    assert!(card.exported);
+    assert!(card.is_default_export);
+    assert!(card.has_children);
+    assert_eq!(card.props.len(), 1);
+    assert_eq!(card.props[0].name, "title");
+
+    let local_names: Vec<&str> = card.locals.iter().map(|l| l.name.as_str()).collect();
+    assert!(local_names.contains(&"a"));
+    assert!(local_names.contains(&"b"));
+    assert!(local_names.contains(&"first"));
+    assert!(local_names.contains(&"second"));
+
+    assert!(matches!(
+        &card.body,
+        ViewNodeIR::Conditional {
+            consequent,
+            alternate: Some(_),
+            ..
+        } if matches!(consequent.as_ref(), ViewNodeIR::Element(el) if el.tag == "p")
+    ));
+    assert!(module.components.iter().any(|c| c.name == "FancyInput"));
+
+    let anon = parse_source_file(
+        "src/BannerView.tsx",
+        "export default () => <div>Hi</div>;\n",
+        &CssStylesheet::default(),
+    )
+    .unwrap();
+    assert_eq!(anon.components.len(), 1);
+    assert_eq!(anon.components[0].name, "BannerView");
+    assert!(anon.components[0].is_default_export);
+}
+
+#[test]
+fn lowers_wave2_hooks_events_router_and_styles() {
+    let proj = TempProject::new("rusty_wave2_features");
+    proj.write("package.json", r#"{ "name": "wave2-features" }"#);
+    proj.write(
+        "src/a.css",
+        r#"
+:root { --accent: #38bdf8; }
+#hero { padding: 16px; }
+"#,
+    );
+    proj.write(
+        "src/b.css",
+        r#"
+#hero { margin-top: 8px; }
+"#,
+    );
+    proj.write(
+        "src/App.tsx",
+        r##"
+import React, { Fragment, useReducer, useContext, useLayoutEffect, useId, useState, useMemo, useCallback, useEffect } from "react";
+import { useSearchParams, Outlet, Navigate, NavLink, Routes, Route } from "react-router-dom";
+
+const ThemeContext = createContext<string>("dark");
+
+export function App() {
+  const [count, setCount] = useState(() => 42);
+  const [state, dispatch] = useReducer(reducer, 0);
+  const theme = useContext(ThemeContext);
+  const id = useId();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const memoVal = useMemo(function () { return count + 1; }, [count]);
+  const cb = useCallback(function (x: number) { setCount(x); }, [count]);
+
+  useLayoutEffect(() => {
+    const _v = memoVal;
+  }, [memoVal]);
+
+  useEffect(() => {
+    const t = setTimeout(() => setCount(1), 100);
+    return () => { clearTimeout(t); };
+  }, []);
+
+  const handleKey = (e: KeyboardEvent) => {
+    if (e.key === "Enter") {
+      e.stopPropagation();
+    }
+  };
+
+  const items = [{ id: 1, title: "One" }];
+  const fallbackName = "";
+
+  return (
+    <Fragment>
+      <ThemeContext.Provider value="light">
+        <div
+          id="hero"
+          className={`flex gap-2`}
+          style={{ marginTop: -8, width: "100%" }}
+          onKeyUp={(e) => { if (e.key === "Escape") cb(0); }}
+          onFocus={() => {}}
+          onBlur={() => {}}
+          onMouseEnter={() => {}}
+          onMouseLeave={() => {}}
+          onScroll={() => {}}
+          onCustom={() => {}}
+        >
+          <span className={"text-white " + "font-bold"}>{id}{theme}{state}{dispatch}{searchParams}{setSearchParams}</span>
+          <input type="checkbox" onChange={(e) => setCount(e.target.checked ? 1 : 0)} />
+          <input onKeyDown={handleKey} />
+          {fallbackName || <p>Anon</p>}
+          {items.map(function ({ id, title }) {
+            return <li key={id}>{title}</li>;
+          })}
+          <NavLink to="/about">About</NavLink>
+          <Navigate to="/home" replace />
+          <Routes>
+            <Route path="/" element={<Outlet />}>
+              <Route index element={<p>Home</p>} />
+            </Route>
+          </Routes>
+        </div>
+      </ThemeContext.Provider>
+    </Fragment>
+  );
+}
+"##,
+    );
+
+    let app = parse_project(&proj.0).expect("parse wave2 features");
+    assert!(!app.has_errors(), "errors: {:?}", app.diagnostics);
+    assert!(app.stylesheet.variables.contains_key("--accent"));
+    assert!(app.stylesheet.ids.contains_key("hero"));
+
+    assert!(
+        app.diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_UNSUPPORTED_EVENT")
+    );
+    assert!(
+        !app.diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_BROWSER_API")
+    );
+
+    let comp = app.components.iter().find(|c| c.name == "App").unwrap();
+    assert!(matches!(
+        &comp.hooks[0],
+        HookIR::UseState { initial: ExprIR::NumberLit(n), .. } if (*n - 42.0).abs() < f64::EPSILON
+    ));
+    assert!(matches!(&comp.hooks[1], HookIR::UseReducer { .. }));
+    assert!(
+        matches!(&comp.hooks[2], HookIR::UseContext { context_name, .. } if context_name == "ThemeContext")
+    );
+    assert!(matches!(&comp.hooks[3], HookIR::UseId { .. }));
+    assert!(matches!(
+        &comp.hooks[4],
+        HookIR::UseSearchParams {
+            setter_var: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(&comp.hooks[5], HookIR::UseMemo { .. }));
+    assert!(matches!(&comp.hooks[6], HookIR::UseCallback { .. }));
+    assert!(matches!(&comp.hooks[7], HookIR::UseLayoutEffect { .. }));
+    assert!(matches!(
+        &comp.hooks[8],
+        HookIR::UseEffect { body, .. }
+            if matches!(body.last(), Some(StmtIR::Return(Some(ExprIR::ArrowFn { .. }))))
+    ));
+
+    let handle_key = comp
+        .handlers
+        .iter()
+        .find(|h| h.name == "handleKey")
+        .unwrap();
+    assert!(matches!(
+        &handle_key.body[0],
+        StmtIR::If {
+            test: ExprIR::Binary { left, .. },
+            consequent,
+            ..
+        } if **left == ExprIR::EventKey && consequent.first() == Some(&StmtIR::Expr(ExprIR::StopPropagation))
+    ));
+
+    match &comp.body {
+        ViewNodeIR::Fragment(fc) => match &fc[0] {
+            ViewNodeIR::ContextProvider {
+                context_name,
+                children,
+                ..
+            } => {
+                assert_eq!(context_name, "ThemeContext");
+                match &children[0] {
+                    ViewNodeIR::Element(div) => {
+                        assert_eq!(div.id_attr.as_deref(), Some("hero"));
+                        assert!(div.style.padding.top.is_some());
+                        assert!(div.style.margin.top.is_some());
+                        assert!(!div.attrs.iter().any(|(k, _)| k == "onCustom"));
+                        let events: Vec<EventKind> = div.events.iter().map(|e| e.event).collect();
+                        assert_eq!(
+                            events,
+                            vec![
+                                EventKind::KeyUp,
+                                EventKind::Focus,
+                                EventKind::Blur,
+                                EventKind::MouseEnter,
+                                EventKind::MouseLeave,
+                                EventKind::Scroll,
+                            ]
+                        );
+                        assert!(matches!(
+                            &div.children[4],
+                            ViewNodeIR::List { item_var, key_expr: Some(ExprIR::Member { object, property }), .. }
+                                if item_var == "__item" && matches!(object.as_ref(), ExprIR::Ident(id) if id == "__item") && property == "id"
+                        ));
+                        assert!(matches!(&div.children[5], ViewNodeIR::NavLink { .. }));
+                        assert!(matches!(
+                            &div.children[6],
+                            ViewNodeIR::Navigate { replace: true, .. }
+                        ));
+                        assert!(matches!(
+                            &div.children[7],
+                            ViewNodeIR::Routes { routes } if routes[0].children.len() == 1 && routes[0].children[0].index
+                        ));
+                    }
+                    other => panic!("expected div, got {other:?}"),
+                }
+            }
+            other => panic!("expected ContextProvider, got {other:?}"),
+        },
+        other => panic!("expected Fragment, got {other:?}"),
+    }
+}
+
+#[test]
+fn lowers_control_flow_bitwise_logical_assign_fetch_headers_and_timers() {
+    let source = r#"
+export async function runDemo(items: number[], opt: number | null) {
+  const { a, b = 2 } = { a: 1, b: 3 };
+  let x = a ** b;
+  x = (x & 3) | (1 ^ 2);
+  x = (x << 1) >> 1;
+  x = x >>> 1;
+  x = ~x;
+  let y: number | null = opt;
+  y ??= 1;
+  x ||= 2;
+  x &&= 3;
+
+  while (x > 10) {
+    if (x === 12) continue;
+    break;
+  }
+  do {
+    x = x - 1;
+  } while (x > 0);
+  for (let i = 0; i < 3; i++) {
+    x += i;
+  }
+  for (const item of items) {
+    x += item;
+  }
+  switch (x) {
+    case 1:
+      x = 2;
+      break;
+    default:
+      x = 0;
+  }
+
+  const res = await fetch("/api", {
+    method: "POST",
+    headers: { Authorization: "Bearer tok" },
+    body: "{}",
+  });
+  const id = setInterval(() => {}, 1000);
+  clearInterval(id);
+  return res;
+}
+"#;
+
+    let module = parse_source_file("src/demo.ts", source, &CssStylesheet::default()).unwrap();
+    assert!(
+        !module
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_BROWSER_API")
+    );
+    let helper = module.helpers.iter().find(|h| h.name == "runDemo").unwrap();
+    assert!(helper.is_async);
+    assert!(
+        helper
+            .body
+            .iter()
+            .any(|s| matches!(s, StmtIR::While { .. }))
+    );
+    assert!(helper.body.iter().any(|s| matches!(s, StmtIR::For { .. })));
+    assert!(
+        helper
+            .body
+            .iter()
+            .any(|s| matches!(s, StmtIR::ForOf { .. }))
+    );
+    assert!(
+        helper
+            .body
+            .iter()
+            .any(|s| matches!(s, StmtIR::Switch { .. }))
+    );
+    assert!(helper.body.iter().any(|s| matches!(
+        s,
+        StmtIR::Let { name, init: ExprIR::Await(inner), .. }
+            if name == "res" && matches!(inner.as_ref(), ExprIR::Fetch { headers: Some(_), .. })
+    )));
 }

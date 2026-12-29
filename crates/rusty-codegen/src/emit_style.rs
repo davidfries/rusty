@@ -1,7 +1,8 @@
 use rusty_style::{
-    AlignItems, AlignSelf, BoxShadow, Color, CssStylesheet, Cursor, Dimension, Display, Edges,
-    FlexDirection, FlexWrap, FontWeight, JustifyContent, NativeStyle, Overflow, Position,
-    TextAlign,
+    AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint, Color,
+    CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap, FontFamily,
+    FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient, NativeStyle, Overflow,
+    PointerEvents, Position, TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace,
 };
 
 use crate::util::{format_f32, rust_raw_string};
@@ -56,6 +57,50 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(v) = style.grid_columns {
         fields.push(format!("grid_columns: Some({v}_u16)"));
     }
+    if let Some(v) = style.grid_rows {
+        fields.push(format!("grid_rows: Some({v}_u16)"));
+    }
+    if let Some(ref tracks) = style.grid_template_columns {
+        fields.push(format!(
+            "grid_template_columns: Some(vec![{}])",
+            tracks
+                .iter()
+                .map(|t| emit_grid_track(*t))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(ref tracks) = style.grid_template_rows {
+        fields.push(format!(
+            "grid_template_rows: Some(vec![{}])",
+            tracks
+                .iter()
+                .map(|t| emit_grid_track(*t))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(v) = style.grid_column_span {
+        fields.push(format!("grid_column_span: Some({v}_u16)"));
+    }
+    if let Some(v) = style.grid_row_span {
+        fields.push(format!("grid_row_span: Some({v}_u16)"));
+    }
+    if let Some(v) = style.justify_items {
+        fields.push(format!("justify_items: Some({})", emit_align_items(v)));
+    }
+    if let Some(v) = style.justify_self {
+        fields.push(format!("justify_self: Some({})", emit_align_self(v)));
+    }
+    if let Some(v) = style.aspect_ratio {
+        fields.push(format!("aspect_ratio: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.order {
+        fields.push(format!("order: Some({v}_i32)"));
+    }
+    if let Some(v) = style.z_index {
+        fields.push(format!("z_index: Some({v}_i32)"));
+    }
     if let Some(v) = style.position {
         fields.push(format!("position: Some({})", emit_position(v)));
     }
@@ -97,17 +142,62 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(v) = style.background_color {
         fields.push(format!("background_color: Some({})", emit_color(v)));
     }
+    if let Some(ref grad) = style.background_gradient {
+        fields.push(format!(
+            "background_gradient: Some({})",
+            emit_linear_gradient(grad)
+        ));
+    }
     if let Some(v) = style.color {
         fields.push(format!("color: Some({})", emit_color(v)));
     }
     if let Some(v) = style.border_width {
         fields.push(format!("border_width: Some({})", format_f32(v)));
     }
+    if !style.border_widths.is_empty() {
+        fields.push(format!(
+            "border_widths: {}",
+            emit_border_widths(&style.border_widths)
+        ));
+    }
+    if let Some(v) = style.border_style {
+        fields.push(format!("border_style: Some({})", emit_border_style(v)));
+    }
     if let Some(v) = style.border_color {
         fields.push(format!("border_color: Some({})", emit_color(v)));
     }
     if let Some(v) = style.border_radius {
         fields.push(format!("border_radius: Some({})", format_f32(v)));
+    }
+    if !style.border_radii.is_empty() {
+        fields.push(format!(
+            "border_radii: {}",
+            emit_border_radii(&style.border_radii)
+        ));
+    }
+    if let Some(v) = style.ring_width {
+        fields.push(format!("ring_width: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.ring_color {
+        fields.push(format!("ring_color: Some({})", emit_color(v)));
+    }
+    if let Some(v) = style.outline_width {
+        fields.push(format!("outline_width: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.outline_color {
+        fields.push(format!("outline_color: Some({})", emit_color(v)));
+    }
+    if let Some(v) = style.outline_offset {
+        fields.push(format!("outline_offset: Some({})", format_f32(v)));
+    }
+    if !style.transform.is_empty() {
+        fields.push(format!("transform: {}", emit_transform(&style.transform)));
+    }
+    if let Some(v) = style.visibility {
+        fields.push(format!("visibility: Some({})", emit_visibility(v)));
+    }
+    if let Some(v) = style.pointer_events {
+        fields.push(format!("pointer_events: Some({})", emit_pointer_events(v)));
     }
     if let Some(v) = style.opacity {
         fields.push(format!("opacity: Some({})", format_f32(v)));
@@ -125,6 +215,12 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(v) = style.font_weight {
         fields.push(format!("font_weight: Some({})", emit_font_weight(v)));
     }
+    if let Some(ref v) = style.font_family {
+        fields.push(format!("font_family: Some({})", emit_font_family(v)));
+    }
+    if let Some(v) = style.font_italic {
+        fields.push(format!("font_italic: Some({v})"));
+    }
     if let Some(v) = style.line_height {
         fields.push(format!("line_height: Some({})", format_f32(v)));
     }
@@ -133,6 +229,18 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     }
     if let Some(v) = style.letter_spacing {
         fields.push(format!("letter_spacing: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.text_transform {
+        fields.push(format!("text_transform: Some({})", emit_text_transform(v)));
+    }
+    if let Some(v) = style.white_space {
+        fields.push(format!("white_space: Some({})", emit_white_space(v)));
+    }
+    if let Some(v) = style.text_overflow_ellipsis {
+        fields.push(format!("text_overflow_ellipsis: Some({v})"));
+    }
+    if let Some(v) = style.line_clamp {
+        fields.push(format!("line_clamp: Some({v}_u16)"));
     }
     if let Some(v) = style.text_decoration_line_through {
         fields.push(format!("text_decoration_line_through: Some({v})"));
@@ -144,6 +252,32 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(hover) = &style.hover {
         fields.push(format!("hover: Some(Box::new({}))", emit_style_expr(hover)));
     }
+    if let Some(focus) = &style.focus {
+        fields.push(format!("focus: Some(Box::new({}))", emit_style_expr(focus)));
+    }
+    if let Some(active) = &style.active {
+        fields.push(format!(
+            "active: Some(Box::new({}))",
+            emit_style_expr(active)
+        ));
+    }
+    if let Some(disabled) = &style.disabled {
+        fields.push(format!(
+            "disabled: Some(Box::new({}))",
+            emit_style_expr(disabled)
+        ));
+    }
+    if !style.responsive.is_empty() {
+        let entries = style
+            .responsive
+            .iter()
+            .map(|(bp, st)| format!("({}, {})", emit_breakpoint(*bp), emit_style_expr(st)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(format!(
+            "responsive: std::collections::BTreeMap::from([{entries}])"
+        ));
+    }
 
     format!(
         "NativeStyle {{ {}, ..NativeStyle::default() }}",
@@ -153,7 +287,11 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
 
 /// Emit `src/styles.rs` embedding the parsed `CssStylesheet` losslessly via JSON.
 pub fn emit_styles_rs(stylesheet: &CssStylesheet) -> anyhow::Result<String> {
-    if stylesheet.classes.is_empty() && stylesheet.tags.is_empty() && stylesheet.warnings.is_empty()
+    if stylesheet.classes.is_empty()
+        && stylesheet.tags.is_empty()
+        && stylesheet.ids.is_empty()
+        && stylesheet.variables.is_empty()
+        && stylesheet.warnings.is_empty()
     {
         return Ok(
             "use rusty_runtime::prelude::*;\n\npub fn app_stylesheet() -> CssStylesheet {\n    CssStylesheet::default()\n}\n"
@@ -166,6 +304,43 @@ pub fn emit_styles_rs(stylesheet: &CssStylesheet) -> anyhow::Result<String> {
     Ok(format!(
         "use rusty_runtime::prelude::*;\n\npub fn app_stylesheet() -> CssStylesheet {{\n    serde_json::from_str({raw}).unwrap_or_default()\n}}\n"
     ))
+}
+
+/// Return `true` if the `dynamic_style_field` fast path casts `expr` directly to `f32`.
+pub fn dynamic_style_field_expects_number(prop: &str) -> bool {
+    matches!(
+        prop,
+        "opacity"
+            | "borderRadius"
+            | "border-radius"
+            | "borderWidth"
+            | "border-width"
+            | "fontSize"
+            | "font-size"
+            | "lineHeight"
+            | "line-height"
+            | "letterSpacing"
+            | "letter-spacing"
+            | "gap"
+            | "rowGap"
+            | "row-gap"
+            | "columnGap"
+            | "column-gap"
+            | "flexGrow"
+            | "flex-grow"
+            | "flexShrink"
+            | "flex-shrink"
+            | "width"
+            | "height"
+            | "minWidth"
+            | "min-width"
+            | "maxWidth"
+            | "max-width"
+            | "minHeight"
+            | "min-height"
+            | "maxHeight"
+            | "max-height"
+    )
 }
 
 /// Map a simple React dynamic inline style entry `(camelCaseProp, expr)` onto a `NativeStyle` field.
@@ -231,7 +406,7 @@ pub fn dynamic_style_field(prop: &str, expr: &str) -> Option<String> {
 
 fn overflow_match_expr(expr: &str) -> String {
     format!(
-        "match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"visible\" => Some(Overflow::Visible), \"hidden\" => Some(Overflow::Hidden), \"scroll\" | \"auto\" => Some(Overflow::Scroll), _ => None }}"
+        "match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"visible\" => Some(Overflow::Visible), \"hidden\" => Some(Overflow::Hidden), \"scroll\" => Some(Overflow::Scroll), \"auto\" => Some(Overflow::Auto), \"clip\" => Some(Overflow::Clip), _ => None }}"
     )
 }
 
@@ -342,6 +517,8 @@ fn emit_position(v: Position) -> &'static str {
     match v {
         Position::Relative => "Position::Relative",
         Position::Absolute => "Position::Absolute",
+        Position::Fixed => "Position::Fixed",
+        Position::Sticky => "Position::Sticky",
     }
 }
 
@@ -350,6 +527,8 @@ fn emit_overflow(v: Overflow) -> &'static str {
         Overflow::Visible => "Overflow::Visible",
         Overflow::Hidden => "Overflow::Hidden",
         Overflow::Scroll => "Overflow::Scroll",
+        Overflow::Auto => "Overflow::Auto",
+        Overflow::Clip => "Overflow::Clip",
     }
 }
 
@@ -363,11 +542,187 @@ fn emit_font_weight(v: FontWeight) -> String {
     }
 }
 
+fn emit_font_family(v: &FontFamily) -> String {
+    match v {
+        FontFamily::Sans => "FontFamily::Sans".to_string(),
+        FontFamily::Serif => "FontFamily::Serif".to_string(),
+        FontFamily::Mono => "FontFamily::Mono".to_string(),
+        FontFamily::Custom(name) => format!("FontFamily::Custom({name:?}.to_string())"),
+    }
+}
+
 fn emit_text_align(v: TextAlign) -> &'static str {
     match v {
         TextAlign::Left => "TextAlign::Left",
         TextAlign::Center => "TextAlign::Center",
         TextAlign::Right => "TextAlign::Right",
+    }
+}
+
+fn emit_text_transform(v: TextTransform) -> &'static str {
+    match v {
+        TextTransform::None => "TextTransform::None",
+        TextTransform::Uppercase => "TextTransform::Uppercase",
+        TextTransform::Lowercase => "TextTransform::Lowercase",
+        TextTransform::Capitalize => "TextTransform::Capitalize",
+    }
+}
+
+fn emit_white_space(v: WhiteSpace) -> &'static str {
+    match v {
+        WhiteSpace::Normal => "WhiteSpace::Normal",
+        WhiteSpace::Nowrap => "WhiteSpace::Nowrap",
+        WhiteSpace::Pre => "WhiteSpace::Pre",
+        WhiteSpace::PreWrap => "WhiteSpace::PreWrap",
+    }
+}
+
+fn emit_visibility(v: Visibility) -> &'static str {
+    match v {
+        Visibility::Visible => "Visibility::Visible",
+        Visibility::Hidden => "Visibility::Hidden",
+    }
+}
+
+fn emit_pointer_events(v: PointerEvents) -> &'static str {
+    match v {
+        PointerEvents::Auto => "PointerEvents::Auto",
+        PointerEvents::None => "PointerEvents::None",
+    }
+}
+
+fn emit_border_style(v: BorderStyle) -> &'static str {
+    match v {
+        BorderStyle::Solid => "BorderStyle::Solid",
+        BorderStyle::Dashed => "BorderStyle::Dashed",
+        BorderStyle::Dotted => "BorderStyle::Dotted",
+        BorderStyle::None => "BorderStyle::None",
+    }
+}
+
+fn emit_border_widths(bw: &BorderWidths) -> String {
+    if let (Some(t), Some(r), Some(b), Some(l)) = (bw.top, bw.right, bw.bottom, bw.left)
+        && t == r
+        && r == b
+        && b == l
+    {
+        return format!("BorderWidths::all({})", format_f32(t));
+    }
+    let mut parts = Vec::new();
+    if let Some(t) = bw.top {
+        parts.push(format!("top: Some({})", format_f32(t)));
+    }
+    if let Some(r) = bw.right {
+        parts.push(format!("right: Some({})", format_f32(r)));
+    }
+    if let Some(b) = bw.bottom {
+        parts.push(format!("bottom: Some({})", format_f32(b)));
+    }
+    if let Some(l) = bw.left {
+        parts.push(format!("left: Some({})", format_f32(l)));
+    }
+    format!(
+        "BorderWidths {{ {}, ..BorderWidths::default() }}",
+        parts.join(", ")
+    )
+}
+
+fn emit_border_radii(br: &BorderRadii) -> String {
+    if let (Some(tl), Some(tr), Some(br_c), Some(bl)) =
+        (br.top_left, br.top_right, br.bottom_right, br.bottom_left)
+        && tl == tr
+        && tr == br_c
+        && br_c == bl
+    {
+        return format!("BorderRadii::all({})", format_f32(tl));
+    }
+    let mut parts = Vec::new();
+    if let Some(tl) = br.top_left {
+        parts.push(format!("top_left: Some({})", format_f32(tl)));
+    }
+    if let Some(tr) = br.top_right {
+        parts.push(format!("top_right: Some({})", format_f32(tr)));
+    }
+    if let Some(br_c) = br.bottom_right {
+        parts.push(format!("bottom_right: Some({})", format_f32(br_c)));
+    }
+    if let Some(bl) = br.bottom_left {
+        parts.push(format!("bottom_left: Some({})", format_f32(bl)));
+    }
+    format!(
+        "BorderRadii {{ {}, ..BorderRadii::default() }}",
+        parts.join(", ")
+    )
+}
+
+fn emit_grid_track(t: GridTrack) -> String {
+    match t {
+        GridTrack::Fr(v) => format!("GridTrack::Fr({})", format_f32(v)),
+        GridTrack::Px(v) => format!("GridTrack::Px({})", format_f32(v)),
+        GridTrack::Percent(v) => format!("GridTrack::Percent({})", format_f32(v)),
+        GridTrack::Auto => "GridTrack::Auto".to_string(),
+        GridTrack::MinMax { min_px, max_fr } => format!(
+            "GridTrack::MinMax {{ min_px: {}, max_fr: {} }}",
+            format_f32(min_px),
+            format_f32(max_fr)
+        ),
+    }
+}
+
+fn emit_linear_gradient(g: &LinearGradient) -> String {
+    let stops = g
+        .stops
+        .iter()
+        .map(emit_gradient_stop)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "LinearGradient {{ angle_deg: {}, stops: vec![{stops}] }}",
+        format_f32(g.angle_deg)
+    )
+}
+
+fn emit_gradient_stop(s: &GradientStop) -> String {
+    let pos = match s.position {
+        Some(p) => format!("Some({})", format_f32(p)),
+        None => "None".to_string(),
+    };
+    format!(
+        "GradientStop {{ color: {}, position: {pos} }}",
+        emit_color(s.color)
+    )
+}
+
+fn emit_transform(t: &Transform2D) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = t.translate_x {
+        parts.push(format!("translate_x: Some({})", emit_dimension(v)));
+    }
+    if let Some(v) = t.translate_y {
+        parts.push(format!("translate_y: Some({})", emit_dimension(v)));
+    }
+    if let Some(v) = t.scale_x {
+        parts.push(format!("scale_x: Some({})", format_f32(v)));
+    }
+    if let Some(v) = t.scale_y {
+        parts.push(format!("scale_y: Some({})", format_f32(v)));
+    }
+    if let Some(v) = t.rotate_deg {
+        parts.push(format!("rotate_deg: Some({})", format_f32(v)));
+    }
+    format!(
+        "Transform2D {{ {}, ..Transform2D::default() }}",
+        parts.join(", ")
+    )
+}
+
+fn emit_breakpoint(bp: Breakpoint) -> &'static str {
+    match bp {
+        Breakpoint::Sm => "Breakpoint::Sm",
+        Breakpoint::Md => "Breakpoint::Md",
+        Breakpoint::Lg => "Breakpoint::Lg",
+        Breakpoint::Xl => "Breakpoint::Xl",
+        Breakpoint::Xl2 => "Breakpoint::Xl2",
     }
 }
 
@@ -377,6 +732,18 @@ fn emit_cursor(v: Cursor) -> &'static str {
         Cursor::Pointer => "Cursor::Pointer",
         Cursor::Text => "Cursor::Text",
         Cursor::NotAllowed => "Cursor::NotAllowed",
+        Cursor::Grab => "Cursor::Grab",
+        Cursor::Grabbing => "Cursor::Grabbing",
+        Cursor::Move => "Cursor::Move",
+        Cursor::Crosshair => "Cursor::Crosshair",
+        Cursor::Wait => "Cursor::Wait",
+        Cursor::Help => "Cursor::Help",
+        Cursor::ColResize => "Cursor::ColResize",
+        Cursor::RowResize => "Cursor::RowResize",
+        Cursor::NwseResize => "Cursor::NwseResize",
+        Cursor::NeswResize => "Cursor::NeswResize",
+        Cursor::ZoomIn => "Cursor::ZoomIn",
+        Cursor::ZoomOut => "Cursor::ZoomOut",
     }
 }
 

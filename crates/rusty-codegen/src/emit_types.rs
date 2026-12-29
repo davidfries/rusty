@@ -43,6 +43,7 @@ pub fn type_ir_to_rust(ty: &TypeIR) -> String {
                 match stripped {
                     "ReactNode" | "JSX.Element" => "VNode".to_string(),
                     "CSSProperties" => "NativeStyle".to_string(),
+                    "JsError" => "JsError".to_string(),
                     _ => type_ident(stripped),
                 }
             }
@@ -77,7 +78,7 @@ pub fn field_type_to_rust(ty: &TypeIR, optional: bool) -> String {
     }
 }
 
-/// Return `true` if `ty` directly or indirectly contains a `Callback` type.
+/// Return `true` if `ty` directly or indirectly contains a `Callback` or non-serializable `VNode` type.
 pub fn type_contains_callback(ty: &TypeIR, callback_types: &HashSet<String>) -> bool {
     match ty {
         TypeIR::Callback { .. } => true,
@@ -87,7 +88,13 @@ pub fn type_contains_callback(ty: &TypeIR, callback_types: &HashSet<String>) -> 
         TypeIR::Map(k, v) => {
             type_contains_callback(k, callback_types) || type_contains_callback(v, callback_types)
         }
-        TypeIR::Named(name) => callback_types.contains(name),
+        TypeIR::Named(name) => {
+            callback_types.contains(name)
+                || matches!(
+                    name.strip_prefix("React.").unwrap_or(name.as_str()),
+                    "ReactNode" | "JSX.Element"
+                )
+        }
         TypeIR::String
         | TypeIR::Number
         | TypeIR::Bool
@@ -153,13 +160,28 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
     }
     sections.push(imports.join("\n"));
 
+    let props_with_children: HashSet<String> = app
+        .components
+        .iter()
+        .filter(|c| c.has_children)
+        .filter_map(|c| ctx.component_sigs.get(&c.name)?.props_struct_name.clone())
+        .collect();
+
     for td in &app.types {
         match td {
             TypeDef::Struct { name, fields, .. } => {
                 let rust_type_name = type_ident(name);
                 emitted_names.insert(rust_type_name.clone());
-                let has_cb = ctx.callback_types.contains(name);
-                sections.push(emit_struct_def(&rust_type_name, fields, has_cb));
+                let has_children = props_with_children.contains(&rust_type_name)
+                    && !fields.iter().any(|f| f.name == "children");
+                let has_cb = ctx.callback_types.contains(name)
+                    || props_with_children.contains(&rust_type_name);
+                sections.push(emit_struct_def(
+                    &rust_type_name,
+                    fields,
+                    has_cb,
+                    has_children,
+                ));
             }
             TypeDef::Enum { name, variants, .. } => {
                 let rust_type_name = type_ident(name);
@@ -179,7 +201,7 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
 
     // Synthesize props structs for components whose props struct wasn't already declared in app.types.
     for comp in &app.components {
-        if comp.props.is_empty() {
+        if comp.props.is_empty() && !comp.has_children {
             continue;
         }
         let Some(sig) = ctx.component_sigs.get(&comp.name) else {
@@ -211,7 +233,12 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
             .iter()
             .any(|f| type_contains_callback(&f.ty, &ctx.callback_types));
         // Synthesized component props structs are internal Rust call structs, not JSON payloads.
-        sections.push(emit_props_struct_def(props_name, &fields, has_cb));
+        sections.push(emit_props_struct_def(
+            props_name,
+            &fields,
+            has_cb,
+            comp.has_children,
+        ));
     }
 
     // Emit module-level constants as helper functions because String/Vec aren't const-constructible.
@@ -232,7 +259,12 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
     format!("{}\n", sections.join("\n\n"))
 }
 
-fn emit_struct_def(name: &str, fields: &[FieldDef], has_callback: bool) -> String {
+fn emit_struct_def(
+    name: &str,
+    fields: &[FieldDef],
+    has_callback: bool,
+    has_children: bool,
+) -> String {
     let mut lines = Vec::new();
     if has_callback {
         lines.push("#[derive(Clone)]".to_string());
@@ -260,19 +292,39 @@ fn emit_struct_def(name: &str, fields: &[FieldDef], has_callback: bool) -> Strin
                 lines.push(format!("    #[serde({})]", attrs.join(", ")));
             }
         }
-        lines.push(format!(
-            "    pub {rust_name}: {},",
+        let field_ty = if field.name == "children"
+            && matches!(
+                &field.ty,
+                TypeIR::Named(n)
+                    if matches!(
+                        n.strip_prefix("React.").unwrap_or(n.as_str()),
+                        "ReactNode" | "JSX.Element" | "ReactElement"
+                    )
+            ) {
+            "Vec<VNode>".to_string()
+        } else {
             field_type_to_rust(&field.ty, field.optional)
-        ));
+        };
+        lines.push(format!("    pub {rust_name}: {field_ty},"));
+    }
+    if has_children {
+        lines.push("    pub children: Vec<VNode>,".to_string());
     }
     lines.push("}".to_string());
     lines.join("\n")
 }
 
-fn emit_props_struct_def(name: &str, fields: &[FieldDef], has_callback: bool) -> String {
+fn emit_props_struct_def(
+    name: &str,
+    fields: &[FieldDef],
+    has_callback: bool,
+    has_children: bool,
+) -> String {
     let mut lines = Vec::new();
     if has_callback {
         lines.push("#[derive(Clone)]".to_string());
+    } else if has_children {
+        lines.push("#[derive(Clone, Default)]".to_string());
     } else {
         lines.push("#[derive(Debug, Clone, PartialEq, Default)]".to_string());
     }
@@ -283,10 +335,23 @@ fn emit_props_struct_def(name: &str, fields: &[FieldDef], has_callback: bool) ->
         } else {
             sanitize_rust_ident(&field.rust_name)
         };
-        lines.push(format!(
-            "    pub {rust_name}: {},",
+        let field_ty = if field.name == "children"
+            && matches!(
+                &field.ty,
+                TypeIR::Named(n)
+                    if matches!(
+                        n.strip_prefix("React.").unwrap_or(n.as_str()),
+                        "ReactNode" | "JSX.Element" | "ReactElement"
+                    )
+            ) {
+            "Vec<VNode>".to_string()
+        } else {
             field_type_to_rust(&field.ty, field.optional)
-        ));
+        };
+        lines.push(format!("    pub {rust_name}: {field_ty},"));
+    }
+    if has_children {
+        lines.push("    pub children: Vec<VNode>,".to_string());
     }
     lines.push("}".to_string());
     lines.join("\n")

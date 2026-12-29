@@ -6,11 +6,12 @@ use rusty_style::{Cursor, NativeStyle};
 
 use crate::gpu::types::{Scene3D, WgslProgram};
 use crate::hooks::Cx;
-use crate::router::match_route;
+use crate::router::{Location, Params, match_route, match_route_prefix};
 
 pub use crate::gpu::types::GpuSurface;
 
 /// Declarative native UI node produced by components.
+#[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum VNode {
     Element(VElement),
@@ -49,6 +50,7 @@ impl From<&str> for VNode {
 }
 
 /// Element node in the virtual tree.
+#[derive(Clone)]
 pub struct VElement {
     pub tag: String,
     pub style: NativeStyle,
@@ -56,12 +58,20 @@ pub struct VElement {
     pub value: Option<String>,
     pub placeholder: Option<String>,
     pub input_type: Option<String>,
+    pub checked: Option<bool>,
+    pub tab_index: Option<i32>,
     pub disabled: bool,
     pub key: Option<String>,
     pub on_click: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_change_checked: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     pub on_submit: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_key_down: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_key_up: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_focus: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_blur: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_enter: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_leave: Option<Arc<dyn Fn() + Send + Sync>>,
     pub gpu_surface: Option<GpuSurface>,
     pub children: Vec<VNode>,
 }
@@ -73,6 +83,8 @@ impl fmt::Debug for VElement {
             .field("value", &self.value)
             .field("placeholder", &self.placeholder)
             .field("input_type", &self.input_type)
+            .field("checked", &self.checked)
+            .field("tab_index", &self.tab_index)
             .field("disabled", &self.disabled)
             .field("key", &self.key)
             .field("gpu_surface", &self.gpu_surface.is_some())
@@ -96,12 +108,20 @@ impl ElementBuilder {
                 value: None,
                 placeholder: None,
                 input_type: None,
+                checked: None,
+                tab_index: None,
                 disabled: false,
                 key: None,
                 on_click: None,
                 on_change: None,
+                on_change_checked: None,
                 on_submit: None,
                 on_key_down: None,
+                on_key_up: None,
+                on_focus: None,
+                on_blur: None,
+                on_mouse_enter: None,
+                on_mouse_leave: None,
                 gpu_surface: None,
                 children: Vec::new(),
             },
@@ -138,6 +158,16 @@ impl ElementBuilder {
         self
     }
 
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.elem.checked = Some(checked);
+        self
+    }
+
+    pub fn tab_index(mut self, tab_index: i32) -> Self {
+        self.elem.tab_index = Some(tab_index);
+        self
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.elem.disabled = disabled;
         self
@@ -164,6 +194,14 @@ impl ElementBuilder {
         self
     }
 
+    pub fn on_change_checked<F>(mut self, f: F) -> Self
+    where
+        F: Fn(bool) + Send + Sync + 'static,
+    {
+        self.elem.on_change_checked = Some(Arc::new(f));
+        self
+    }
+
     pub fn on_submit<F>(mut self, f: F) -> Self
     where
         F: Fn() + Send + Sync + 'static,
@@ -177,6 +215,46 @@ impl ElementBuilder {
         F: Fn(String) + Send + Sync + 'static,
     {
         self.elem.on_key_down = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_key_up<F>(mut self, f: F) -> Self
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        self.elem.on_key_up = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_focus<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.elem.on_focus = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_blur<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.elem.on_blur = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_mouse_enter<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.elem.on_mouse_enter = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_mouse_leave<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.elem.on_mouse_leave = Some(Arc::new(f));
         self
     }
 
@@ -204,6 +282,8 @@ impl ElementBuilder {
 pub struct RouteEntry {
     pub path: String,
     pub render: Box<dyn FnOnce(&mut Cx) -> VNode>,
+    pub children: Vec<RouteEntry>,
+    pub index: bool,
 }
 
 /// Create a new [`ElementBuilder`] for the given HTML tag.
@@ -240,19 +320,95 @@ where
     RouteEntry {
         path: path.into(),
         render: Box::new(render),
+        children: Vec::new(),
+        index: false,
     }
 }
 
-/// Match the current location against `entries` in order, invoking only the first matching
-/// route closure with its extracted route parameters active on `cx`.
+/// Declare a parent route entry with nested child routes rendered via [`outlet`].
+pub fn route_with_children<F>(
+    path: impl Into<String>,
+    render: F,
+    children: Vec<RouteEntry>,
+) -> RouteEntry
+where
+    F: FnOnce(&mut Cx) -> VNode + 'static,
+{
+    RouteEntry {
+        path: path.into(),
+        render: Box::new(render),
+        children,
+        index: false,
+    }
+}
+
+/// Declare an index route rendered when the parent route matches exactly.
+pub fn index_route<F>(render: F) -> RouteEntry
+where
+    F: FnOnce(&mut Cx) -> VNode + 'static,
+{
+    RouteEntry {
+        path: String::new(),
+        render: Box::new(render),
+        children: Vec::new(),
+        index: true,
+    }
+}
+
+/// Match the current location against `entries` in order (supporting nested routes via [`outlet`]),
+/// invoking only the first matching route closure with extracted route parameters active on `cx`.
 pub fn routes(cx: &mut Cx, entries: Vec<RouteEntry>) -> VNode {
     let pathname = cx.use_location().pathname;
+    let base_params = cx.use_params();
+    match_and_render_routes(cx, &pathname, entries, &base_params)
+        .map(|(node, _)| node)
+        .unwrap_or_else(empty)
+}
+
+fn match_and_render_routes(
+    cx: &mut Cx,
+    pathname: &str,
+    entries: Vec<RouteEntry>,
+    inherited_params: &Params,
+) -> Option<(VNode, Params)> {
     for entry in entries {
-        if let Some(params) = match_route(&entry.path, &pathname) {
-            return cx.with_params(params, entry.render);
+        if entry.children.is_empty() {
+            if entry.index {
+                if pathname == "/" {
+                    let params = inherited_params.clone();
+                    let node = cx.with_params(params.clone(), entry.render);
+                    return Some((node, params));
+                }
+            } else if let Some(matched) = match_route(&entry.path, pathname) {
+                let mut params = inherited_params.clone();
+                params.extend(matched);
+                let node = cx.with_params(params.clone(), entry.render);
+                return Some((node, params));
+            }
+        } else if let Some((matched, remaining)) = match_route_prefix(&entry.path, pathname) {
+            let mut parent_params = inherited_params.clone();
+            parent_params.extend(matched);
+            if let Some((child_node, child_params)) =
+                match_and_render_routes(cx, &remaining, entry.children, &parent_params)
+            {
+                let node = cx.with_params(child_params.clone(), |cx| {
+                    cx.with_outlet(child_node, entry.render)
+                });
+                return Some((node, child_params));
+            } else if remaining == "/" {
+                let node = cx.with_params(parent_params.clone(), |cx| {
+                    cx.with_outlet(empty(), entry.render)
+                });
+                return Some((node, parent_params));
+            }
         }
     }
-    empty()
+    None
+}
+
+/// Render the matched nested child route inside a parent route layout.
+pub fn outlet(cx: &mut Cx) -> VNode {
+    cx.outlet()
 }
 
 /// Navigation link element that pushes `to` onto router history when clicked.
@@ -274,6 +430,52 @@ pub fn link(
         .on_click(move || nav.push(click_target.clone()))
         .children(children)
         .build()
+}
+
+/// Navigation link element that merges `active_style` when the current pathname matches `to`.
+pub fn nav_link(
+    cx: &mut Cx,
+    to: impl Into<String>,
+    mut base_style: NativeStyle,
+    active_style: Option<NativeStyle>,
+    children: impl IntoIterator<Item = VNode>,
+) -> VNode {
+    let target = to.into();
+    let current_path = cx.use_location().pathname;
+    let target_path = Location::parse(&target).pathname;
+    let is_active = current_path == target_path;
+    if is_active && let Some(active) = active_style {
+        base_style = base_style.merge(&active);
+    }
+    let nav = cx.use_navigate();
+    if base_style.cursor.is_none() {
+        base_style.cursor = Some(Cursor::Pointer);
+    }
+    let click_target = target.clone();
+    let mut builder = el("a")
+        .style(base_style)
+        .attr("href", target)
+        .on_click(move || nav.push(click_target.clone()))
+        .children(children);
+    if is_active {
+        builder = builder.attr("aria-current", "page");
+    }
+    builder.build()
+}
+
+/// Declarative redirect component that navigates to `to` during effect flush and renders nothing.
+pub fn navigate(cx: &mut Cx, to: impl Into<String>, replace: bool) -> VNode {
+    let target = to.into();
+    let nav = cx.use_navigate();
+    cx.use_effect((target.clone(), replace), move || {
+        if replace {
+            nav.replace(target);
+        } else {
+            nav.push(target);
+        }
+        None
+    });
+    empty()
 }
 
 /// Escape-hatch placeholder widget for unsupported web components/elements.

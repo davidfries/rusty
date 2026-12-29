@@ -8,6 +8,8 @@ use serde_json::json;
 pub const SCAFFOLD_FILES: &[&str] = &[
     "package.json",
     "tsconfig.json",
+    "index.html",
+    "vite.config.ts",
     "src/main.tsx",
     "src/App.tsx",
     "src/App.css",
@@ -72,6 +74,8 @@ pub fn scaffold_project(dir: &Path, name_override: Option<&str>) -> Result<Scaff
     let entries: &[(&str, String)] = &[
         ("package.json", format!("{package_json}\n")),
         ("tsconfig.json", TSCONFIG_JSON.to_string()),
+        ("index.html", render_index_html(&title)),
+        ("vite.config.ts", VITE_CONFIG_TS.to_string()),
         ("src/main.tsx", MAIN_TSX.to_string()),
         ("src/App.tsx", render_app_tsx(&title)),
         ("src/App.css", APP_CSS.to_string()),
@@ -151,6 +155,33 @@ fn escape_jsx_text(text: &str) -> String {
         .replace('{', "&#123;")
         .replace('}', "&#125;")
 }
+
+fn render_index_html(title: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{title}</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+"#
+    )
+}
+
+const VITE_CONFIG_TS: &str = r#"import { defineConfig } from "vite";
+
+export default defineConfig({
+  server: {
+    port: 5173,
+  },
+});
+"#;
 
 const TSCONFIG_JSON: &str = r#"{
   "compilerOptions": {

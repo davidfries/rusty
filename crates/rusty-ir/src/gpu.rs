@@ -95,6 +95,8 @@ pub enum SceneNodeIR {
 pub struct Canvas3DNode {
     pub style: NativeStyle,
     pub dynamic_class: Option<ExprIR>,
+    #[serde(default)]
+    pub dynamic_style: Vec<(String, ExprIR)>,
     pub camera: CameraIR,
     pub background: Option<Color>,
     pub orbit_controls: bool,
@@ -106,6 +108,8 @@ pub struct Canvas3DNode {
 pub struct WgslCanvasNode {
     pub style: NativeStyle,
     pub dynamic_class: Option<ExprIR>,
+    #[serde(default)]
+    pub dynamic_style: Vec<(String, ExprIR)>,
     pub wgsl: ExprIR,
     pub vertex_entry: String,
     pub fragment_entry: String,

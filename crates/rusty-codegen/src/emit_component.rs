@@ -11,6 +11,69 @@ use crate::emit_types::type_ir_to_rust;
 use crate::emit_view::emit_view;
 use crate::util::{component_fn_name, escape_rust_string, indent, var_ident};
 
+/// Emit `src/helpers.rs` containing module-level helper functions lowered from JS/TS.
+pub fn emit_helpers_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
+    let mut sections = vec![
+        "use rusty_runtime::prelude::*;".to_string(),
+        "#[allow(unused_imports)]\nuse crate::types::*;".to_string(),
+    ];
+    for helper in &app.helpers {
+        let fn_name = var_ident(&helper.name);
+        let mut scope = Scope::new();
+        scope.in_async = helper.is_async;
+        let params = helper
+            .params
+            .iter()
+            .map(|p| {
+                let rp = var_ident(&p.name);
+                let ty = p.ty.as_ref().unwrap_or(&TypeIR::Any);
+                let rust_ty = type_ir_to_rust(ty);
+                scope.insert(
+                    p.name.clone(),
+                    BindingInfo {
+                        rust_name: rp.clone(),
+                        kind: VarKind::Local,
+                        ty: Some(ty.clone()),
+                        is_fetch_response: false,
+                    },
+                );
+                format!("{rp}: {rust_ty}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ret_ty = helper
+            .return_type
+            .as_ref()
+            .filter(|t| !matches!(t, TypeIR::Void))
+            .map(|t| format!(" -> {}", type_ir_to_rust(t)))
+            .unwrap_or_default();
+        let async_kw = if helper.is_async { "async " } else { "" };
+        let mutables = find_reassigned_locals(&helper.body);
+        let body = emit_stmts(&helper.body, ctx, &mut scope, &mutables, 1);
+        sections.push(format!(
+            "pub {async_kw}fn {fn_name}({params}){ret_ty} {{\n{body}\n}}"
+        ));
+    }
+    format!("{}\n", sections.join("\n\n"))
+}
+
+/// Emit `src/contexts.rs` providing default value constructors for `createContext` definitions.
+pub fn emit_contexts_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
+    let mut sections = vec![
+        "use rusty_runtime::prelude::*;".to_string(),
+        "#[allow(unused_imports)]\nuse crate::types::*;".to_string(),
+    ];
+    for c in &app.contexts {
+        let fn_name = format!("default_{}", var_ident(&c.name));
+        let ty = type_ir_to_rust(&c.value_type);
+        let mut scope = Scope::new();
+        scope.expected_type = Some(c.value_type.clone());
+        let val = emit_expr_owned(&c.default_value, ctx, &scope);
+        sections.push(format!("pub fn {fn_name}() -> {ty} {{\n    {val}\n}}"));
+    }
+    format!("{}\n", sections.join("\n\n"))
+}
+
 /// Emit `src/components/mod.rs` re-exporting all generated component functions.
 pub fn emit_components_mod(app: &AppIR) -> String {
     let mut lines = Vec::new();
@@ -113,6 +176,18 @@ pub fn emit_component_file(comp: &ComponentIR, ctx: &CodegenCtx) -> String {
                 );
             }
         }
+        if sig.has_children {
+            body_lines.push(format!("{}let children = props.children;", indent(2)));
+            scope.insert(
+                "children".to_string(),
+                BindingInfo {
+                    rust_name: "children".to_string(),
+                    kind: VarKind::Children,
+                    ty: Some(TypeIR::Named("ReactNode".to_string())),
+                    is_fetch_response: false,
+                },
+            );
+        }
     }
 
     // Emit hooks in declaration order.
@@ -189,9 +264,19 @@ pub fn emit_component_file(comp: &ComponentIR, ctx: &CodegenCtx) -> String {
     } else {
         "#[allow(unused_imports)]\nuse crate::shaders::*;\n"
     };
+    let helpers_import = if ctx.helpers.is_empty() {
+        ""
+    } else {
+        "#[allow(unused_imports)]\nuse crate::helpers::*;\n"
+    };
+    let contexts_import = if ctx.contexts.is_empty() {
+        ""
+    } else {
+        "#[allow(unused_imports)]\nuse crate::contexts::*;\n"
+    };
 
     format!(
-        "use rusty_runtime::prelude::*;\n#[allow(unused_imports)]\nuse crate::types::*;\n{shaders_import}\n{signature} {{\n    cx.component(\"{comp_name}\", |cx| {{\n{body}\n    }})\n}}\n"
+        "use rusty_runtime::prelude::*;\n#[allow(unused_imports)]\nuse crate::types::*;\n{contexts_import}{helpers_import}{shaders_import}\n{signature} {{\n    cx.component(\"{comp_name}\", |cx| {{\n{body}\n    }})\n}}\n"
     )
 }
 
@@ -318,7 +403,7 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
             var_name,
             params,
             body,
-            ..
+            deps,
         } => {
             let rust_name = var_ident(var_name);
             let mut bound = HashSet::new();
@@ -356,67 +441,167 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
                     is_fetch_response: false,
                 },
             );
-            format!("{pad}let {rust_name} = cx.use_callback({closure});")
+            if deps.is_empty() {
+                format!("{pad}let {rust_name} = cx.use_callback({closure});")
+            } else {
+                let deps_code = emit_deps(deps, ctx, scope);
+                format!("{pad}let {rust_name} = cx.use_callback_deps({deps_code}, {closure});")
+            }
         }
         HookIR::UseEffect {
             body,
             deps,
             is_async,
+        } => emit_effect_hook(
+            "use_effect",
+            body,
+            deps.as_deref(),
+            *is_async,
+            ctx,
+            scope,
+            depth,
+        ),
+        HookIR::UseLayoutEffect {
+            body,
+            deps,
+            is_async,
+        } => emit_effect_hook(
+            "use_layout_effect",
+            body,
+            deps.as_deref(),
+            *is_async,
+            ctx,
+            scope,
+            depth,
+        ),
+        HookIR::UseReducer {
+            state_var,
+            dispatch_var,
+            reducer,
+            initial,
+            state_type,
+            action_type,
         } => {
-            let deps_code = deps
-                .as_deref()
-                .map(|d| emit_deps(d, ctx, scope))
-                .unwrap_or_else(|| "()".to_string());
-            // Strip trailing cleanup arrow function return (noted as comment) because EffectCleanup signature is opaque.
-            let (exec_body, has_cleanup) = match body.split_last() {
-                Some((StmtIR::Return(Some(ExprIR::ArrowFn { .. })), rest)) => (rest, true),
-                _ => (body.as_slice(), false),
-            };
-            let free = collect_free_vars_stmts(exec_body, ctx, scope, &HashSet::new());
-            let outer_clones = clone_preamble(&free, scope);
-            let mut inner_scope = scope.child();
-            inner_scope.in_async = *is_async;
-            let mutables = find_reassigned_locals(exec_body);
-
-            let inner_pad = indent(depth + 1);
-            let mut lines = Vec::new();
-            lines.push(format!("{pad}cx.use_effect({deps_code}, {{"));
-            for c in &outer_clones {
-                lines.push(format!("{inner_pad}{c}"));
-            }
-            lines.push(format!("{inner_pad}move || {{"));
-
-            if *is_async {
-                let async_pad = indent(depth + 2);
-                // Re-clone inside `move ||` so the effect closure stays `Fn`, not `FnOnce`.
-                for c in &outer_clones {
-                    lines.push(format!("{async_pad}{c}"));
-                }
-                lines.push(format!("{async_pad}spawn_async(async move {{"));
-                let body_code = emit_stmts(exec_body, ctx, &mut inner_scope, &mutables, depth + 3);
-                if !body_code.is_empty() {
-                    lines.push(body_code);
-                }
-                lines.push(format!("{async_pad}}});"));
-                if has_cleanup {
-                    lines.push(format!(
-                        "{async_pad}// effect cleanup callback omitted for async effect"
-                    ));
-                }
+            let s_rust = var_ident(state_var);
+            let d_rust = var_ident(dispatch_var);
+            let reducer_code = emit_expr_owned(reducer, ctx, scope);
+            let init_scope = scope.with_expected_type(Some(state_type.clone()));
+            let init_code = emit_expr_owned(initial, ctx, &init_scope);
+            let ty_ann = if matches!(state_type, TypeIR::Any | TypeIR::Void)
+                || matches!(action_type, TypeIR::Any | TypeIR::Void)
+            {
+                String::new()
             } else {
-                let body_code = emit_stmts(exec_body, ctx, &mut inner_scope, &mutables, depth + 2);
-                if !body_code.is_empty() {
-                    lines.push(body_code);
-                }
-                if has_cleanup {
-                    lines.push(format!("{}// effect cleanup callback", indent(depth + 2)));
-                }
+                format!(
+                    ": ({}, Callback<{}>)",
+                    type_ir_to_rust(state_type),
+                    type_ir_to_rust(action_type)
+                )
+            };
+            scope.insert(
+                state_var.clone(),
+                BindingInfo {
+                    rust_name: s_rust.clone(),
+                    kind: VarKind::State,
+                    ty: Some(state_type.clone()),
+                    is_fetch_response: false,
+                },
+            );
+            scope.insert(
+                dispatch_var.clone(),
+                BindingInfo {
+                    rust_name: d_rust.clone(),
+                    kind: VarKind::Dispatch,
+                    ty: Some(action_type.clone()),
+                    is_fetch_response: false,
+                },
+            );
+            format!(
+                "{pad}let ({s_rust}, {d_rust}){ty_ann} = cx.use_reducer(move |__state, __action| ({reducer_code})(__state.clone(), __action), {init_code});"
+            )
+        }
+        HookIR::UseContext {
+            var_name,
+            context_name,
+            value_type,
+        } => {
+            let rust_name = var_ident(var_name);
+            let ctx_lit = escape_rust_string(context_name);
+            let resolved_ty = if matches!(value_type, TypeIR::Any | TypeIR::Void) {
+                ctx.contexts
+                    .get(context_name)
+                    .map(|c| c.value_type.clone())
+                    .unwrap_or_else(|| value_type.clone())
+            } else {
+                value_type.clone()
+            };
+            let rust_ty = type_ir_to_rust(&resolved_ty);
+            let default_expr = if ctx.contexts.contains_key(context_name) {
+                format!("crate::contexts::default_{}()", var_ident(context_name))
+            } else {
+                "Default::default()".to_string()
+            };
+            scope.insert(
+                var_name.clone(),
+                BindingInfo {
+                    rust_name: rust_name.clone(),
+                    kind: VarKind::Context,
+                    ty: Some(resolved_ty),
+                    is_fetch_response: false,
+                },
+            );
+            format!(
+                "{pad}let {rust_name}: {rust_ty} = cx.use_context::<{rust_ty}>(\"{ctx_lit}\", {default_expr});"
+            )
+        }
+        HookIR::UseId { var_name } => {
+            let rust_name = var_ident(var_name);
+            scope.insert(
+                var_name.clone(),
+                BindingInfo {
+                    rust_name: rust_name.clone(),
+                    kind: VarKind::Local,
+                    ty: Some(TypeIR::String),
+                    is_fetch_response: false,
+                },
+            );
+            format!("{pad}let {rust_name}: String = cx.use_id();")
+        }
+        HookIR::UseSearchParams {
+            params_var,
+            setter_var,
+        } => {
+            let p_rust = var_ident(params_var);
+            scope.insert(
+                params_var.clone(),
+                BindingInfo {
+                    rust_name: p_rust.clone(),
+                    kind: VarKind::SearchParams,
+                    ty: Some(TypeIR::Map(
+                        Box::new(TypeIR::String),
+                        Box::new(TypeIR::String),
+                    )),
+                    is_fetch_response: false,
+                },
+            );
+            if let Some(setter) = setter_var {
+                let s_rust = var_ident(setter);
+                scope.insert(
+                    setter.clone(),
+                    BindingInfo {
+                        rust_name: s_rust.clone(),
+                        kind: VarKind::CallbackVar { param_count: 1 },
+                        ty: Some(TypeIR::Map(
+                            Box::new(TypeIR::String),
+                            Box::new(TypeIR::String),
+                        )),
+                        is_fetch_response: false,
+                    },
+                );
+                format!("{pad}let ({p_rust}, {s_rust}) = cx.use_search_params();")
+            } else {
+                format!("{pad}let ({p_rust}, _) = cx.use_search_params();")
             }
-
-            lines.push(format!("{}None", indent(depth + 2)));
-            lines.push(format!("{inner_pad}}}"));
-            lines.push(format!("{pad}}});"));
-            lines.join("\n")
         }
         HookIR::UseNavigate { var_name } => {
             let rust_name = var_ident(var_name);
@@ -553,6 +738,102 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
             lines.join("\n")
         }
     }
+}
+
+fn emit_effect_hook(
+    method: &str,
+    body: &[StmtIR],
+    deps: Option<&[ExprIR]>,
+    is_async: bool,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    depth: usize,
+) -> String {
+    let pad = indent(depth);
+    let deps_code = deps
+        .map(|d| emit_deps(d, ctx, scope))
+        .unwrap_or_else(|| "()".to_string());
+    let (exec_body, cleanup_fn) = match body.split_last() {
+        Some((StmtIR::Return(Some(ExprIR::ArrowFn { body: cb_body, .. })), rest)) => {
+            (rest, Some(cb_body))
+        }
+        _ => (body, None),
+    };
+    let free = collect_free_vars_stmts(exec_body, ctx, scope, &HashSet::new());
+    let outer_clones = clone_preamble(&free, scope);
+    let mut inner_scope = scope.child();
+    inner_scope.in_async = is_async;
+    let mutables = find_reassigned_locals(exec_body);
+
+    let inner_pad = indent(depth + 1);
+    let mut lines = Vec::new();
+    lines.push(format!("{pad}cx.{method}({deps_code}, {{"));
+    for c in &outer_clones {
+        lines.push(format!("{inner_pad}{c}"));
+    }
+    lines.push(format!("{inner_pad}move || {{"));
+
+    if is_async {
+        let async_pad = indent(depth + 2);
+        // Re-clone inside `move ||` so the effect closure stays `Fn`, not `FnOnce`.
+        for c in &outer_clones {
+            lines.push(format!("{async_pad}{c}"));
+        }
+        lines.push(format!("{async_pad}spawn_async(async move {{"));
+        let body_code = emit_stmts(exec_body, ctx, &mut inner_scope, &mutables, depth + 3);
+        if !body_code.is_empty() {
+            lines.push(body_code);
+        }
+        lines.push(format!("{async_pad}}});"));
+        if cleanup_fn.is_some() {
+            lines.push(format!(
+                "{async_pad}// effect cleanup callback omitted for async effect"
+            ));
+        }
+        lines.push(format!("{}None", indent(depth + 2)));
+    } else {
+        let body_code = emit_stmts(exec_body, ctx, &mut inner_scope, &mutables, depth + 2);
+        if !body_code.is_empty() {
+            lines.push(body_code);
+        }
+        if let Some(cleanup_body) = cleanup_fn {
+            let cleanup_free = match cleanup_body {
+                ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, &inner_scope, &HashSet::new()),
+                ArrowBody::Block(stmts) => {
+                    collect_free_vars_stmts(stmts, ctx, &inner_scope, &HashSet::new())
+                }
+            };
+            let cleanup_clones = clone_preamble(&cleanup_free, &inner_scope);
+            let mut cleanup_scope = inner_scope.child();
+            let cleanup_code = match cleanup_body {
+                ArrowBody::Expr(e) => {
+                    format!("{};", emit_expr_owned(e, ctx, &cleanup_scope))
+                }
+                ArrowBody::Block(stmts) => {
+                    let c_muts = find_reassigned_locals(stmts);
+                    emit_stmts(stmts, ctx, &mut cleanup_scope, &c_muts, 0)
+                }
+            };
+            if cleanup_clones.is_empty() {
+                lines.push(format!(
+                    "{}Some(Box::new(move || {{ {cleanup_code} }}))",
+                    indent(depth + 2)
+                ));
+            } else {
+                lines.push(format!(
+                    "{}Some(Box::new({{ {} move || {{ {cleanup_code} }} }}))",
+                    indent(depth + 2),
+                    cleanup_clones.join(" ")
+                ));
+            }
+        } else {
+            lines.push(format!("{}None", indent(depth + 2)));
+        }
+    }
+
+    lines.push(format!("{inner_pad}}}"));
+    lines.push(format!("{pad}}});"));
+    lines.join("\n")
 }
 
 fn emit_handler(

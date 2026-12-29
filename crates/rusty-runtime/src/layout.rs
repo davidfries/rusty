@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rusty_style::{
-    AlignItems, AlignSelf, Color, Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap,
-    FontWeight, JustifyContent, NativeStyle, Overflow, Position, TextAlign,
+    AlignItems, AlignSelf, Color, CssStylesheet, Dimension, Display, Edges, FlexDirection,
+    FlexWrap, FontWeight, GridTrack, JustifyContent, NativeStyle, Overflow, PointerEvents,
+    Position, TextAlign, Visibility,
 };
 use taffy::prelude::*;
 
@@ -11,7 +12,7 @@ use crate::font::FontEngine;
 use crate::gpu::types::GpuSurface;
 use crate::vdom::VNode;
 
-/// Inheritable CSS typography and cursor properties propagated down the layout tree.
+/// Inheritable CSS typography properties propagated down the layout tree.
 #[derive(Debug, Clone)]
 pub struct InheritedStyle {
     pub color: Color,
@@ -22,7 +23,6 @@ pub struct InheritedStyle {
     pub letter_spacing: f32,
     pub underline: bool,
     pub line_through: bool,
-    pub cursor: Cursor,
 }
 
 impl Default for InheritedStyle {
@@ -36,7 +36,6 @@ impl Default for InheritedStyle {
             letter_spacing: 0.0,
             underline: false,
             line_through: false,
-            cursor: Cursor::Default,
         }
     }
 }
@@ -54,7 +53,6 @@ impl InheritedStyle {
             line_through: style
                 .text_decoration_line_through
                 .unwrap_or(self.line_through),
-            cursor: style.cursor.unwrap_or(self.cursor),
         }
     }
 }
@@ -84,10 +82,22 @@ pub struct ComputedNode {
     pub inherited: InheritedStyle,
     pub attrs: HashMap<String, String>,
     pub disabled: bool,
+    pub checked: Option<bool>,
+    pub tab_index: Option<i32>,
     pub on_click: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_change_checked: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     pub on_submit: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_key_down: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_key_up: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_focus: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_blur: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_enter: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_leave: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub scroll_offset_x: f32,
+    pub scroll_offset_y: f32,
+    pub content_scroll_width: f32,
+    pub content_scroll_height: f32,
     pub gpu_surface: Option<GpuSurface>,
     pub input_value: Option<String>,
     pub placeholder: Option<String>,
@@ -113,10 +123,10 @@ impl ComputedNode {
     pub fn is_clips_children(&self) -> bool {
         matches!(
             self.style.overflow_x,
-            Some(Overflow::Hidden | Overflow::Scroll)
+            Some(Overflow::Hidden | Overflow::Scroll | Overflow::Auto | Overflow::Clip)
         ) || matches!(
             self.style.overflow_y,
-            Some(Overflow::Hidden | Overflow::Scroll)
+            Some(Overflow::Hidden | Overflow::Scroll | Overflow::Auto | Overflow::Clip)
         )
     }
 
@@ -164,11 +174,12 @@ impl LayoutTree {
     }
 
     /// Hit-test a logical viewport coordinate `(x, y)` adjusted by `scroll_y`.
-    /// Returns the topmost visible node containing the point.
+    /// Returns the topmost visible node containing the point, respecting `z_index`,
+    /// `pointer-events`, `visibility`, and nested scroll offsets.
     pub fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<usize> {
         let root = self.root?;
         let world_y = y + scroll_y;
-        self.hit_test_node(root, x, world_y, None)
+        self.hit_test_node(root, x, world_y, None, PointerEvents::Auto)
     }
 
     fn hit_test_node(
@@ -177,9 +188,13 @@ impl LayoutTree {
         px: f32,
         py: f32,
         clip: Option<[f32; 4]>,
+        inherited_pointer_events: PointerEvents,
     ) -> Option<usize> {
         let node = self.nodes.get(node_id)?;
-        if node.hidden || node.style.opacity.unwrap_or(1.0) <= 0.001 {
+        if node.hidden
+            || node.style.opacity.unwrap_or(1.0) <= 0.001
+            || node.style.visibility == Some(Visibility::Hidden)
+        {
             return None;
         }
         if let Some([cx, cy, cw, ch]) = clip
@@ -191,6 +206,10 @@ impl LayoutTree {
             return None;
         }
 
+        let effective_pe = node
+            .style
+            .pointer_events
+            .unwrap_or(inherited_pointer_events);
         let child_clip = if node.is_clips_children() {
             let own = [node.x, node.y, node.width, node.height];
             Some(match clip {
@@ -200,13 +219,30 @@ impl LayoutTree {
         } else {
             clip
         };
+        let next_px = px + node.scroll_offset_x;
+        let next_py = py + node.scroll_offset_y;
+        let shifted_clip = child_clip
+            .map(|[cx, cy, cw, ch]| [cx + node.scroll_offset_x, cy + node.scroll_offset_y, cw, ch]);
 
-        for &child_id in node.children.iter().rev() {
-            if let Some(hit) = self.hit_test_node(child_id, px, py, child_clip) {
+        let mut order: Vec<(i32, usize, usize)> = node
+            .children
+            .iter()
+            .enumerate()
+            .map(|(dom_idx, &cid)| {
+                let z = self.nodes[cid].style.z_index.unwrap_or(0);
+                (z, dom_idx, cid)
+            })
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        for (_, _, child_id) in order {
+            if let Some(hit) =
+                self.hit_test_node(child_id, next_px, next_py, shifted_clip, effective_pe)
+            {
                 return Some(hit);
             }
         }
-        Some(node_id)
+        (effective_pe != PointerEvents::None).then_some(node_id)
     }
 
     /// Walk up from `node_id` to find the nearest interactive element (`on_click`, input, or
@@ -436,6 +472,10 @@ enum MeasureKind {
         letter_spacing: f32,
         is_textarea: bool,
     },
+    Intrinsic {
+        width: Option<f32>,
+        height: f32,
+    },
 }
 
 struct DraftNode {
@@ -444,10 +484,18 @@ struct DraftNode {
     inherited: InheritedStyle,
     attrs: HashMap<String, String>,
     disabled: bool,
+    checked: Option<bool>,
+    tab_index: Option<i32>,
     on_click: Option<Arc<dyn Fn() + Send + Sync>>,
     on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_change_checked: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     on_submit: Option<Arc<dyn Fn() + Send + Sync>>,
     on_key_down: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_key_up: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_focus: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_blur: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_mouse_enter: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_mouse_leave: Option<Arc<dyn Fn() + Send + Sync>>,
     gpu_surface: Option<GpuSurface>,
     input_value: Option<String>,
     placeholder: Option<String>,
@@ -457,20 +505,26 @@ struct DraftNode {
     children: Vec<NodeId>,
 }
 
-struct LayoutBuilder {
+struct LayoutBuilder<'a> {
     taffy: TaffyTree<MeasureKind>,
     drafts: HashMap<NodeId, DraftNode>,
     viewport_w: f32,
     viewport_h: f32,
+    node_scrolls: &'a HashMap<String, (f32, f32)>,
 }
 
-impl LayoutBuilder {
-    fn new(viewport_w: f32, viewport_h: f32) -> Self {
+impl<'a> LayoutBuilder<'a> {
+    fn new(
+        viewport_w: f32,
+        viewport_h: f32,
+        node_scrolls: &'a HashMap<String, (f32, f32)>,
+    ) -> Self {
         Self {
             taffy: TaffyTree::new(),
             drafts: HashMap::new(),
             viewport_w,
             viewport_h,
+            node_scrolls,
         }
     }
 
@@ -532,10 +586,18 @@ impl LayoutBuilder {
                         inherited: parent_inherited.clone(),
                         attrs: HashMap::new(),
                         disabled: false,
+                        checked: None,
+                        tab_index: None,
                         on_click: None,
                         on_change: None,
+                        on_change_checked: None,
                         on_submit: None,
                         on_key_down: None,
+                        on_key_up: None,
+                        on_focus: None,
+                        on_blur: None,
+                        on_mouse_enter: None,
+                        on_mouse_leave: None,
                         gpu_surface: None,
                         input_value: None,
                         placeholder: None,
@@ -548,8 +610,9 @@ impl LayoutBuilder {
                 Some(taffy_id)
             }
             VNode::Element(elem) => {
-                let hidden = parent_hidden || elem.style.display == Some(Display::None);
-                let inherited = parent_inherited.apply(&elem.style);
+                let resolved_style = elem.style.resolve_for_viewport(self.viewport_w);
+                let hidden = parent_hidden || resolved_style.display == Some(Display::None);
+                let inherited = parent_inherited.apply(&resolved_style);
                 let focus_key = if let Some(k) = elem
                     .key
                     .as_deref()
@@ -562,10 +625,75 @@ impl LayoutBuilder {
                     format!("{parent_path}/{}:{index}", elem.tag)
                 };
 
-                let taffy_style = to_taffy_style(&elem.style, self.viewport_w, self.viewport_h);
+                let mut taffy_style =
+                    to_taffy_style(&resolved_style, self.viewport_w, self.viewport_h);
+                if hidden {
+                    taffy_style.display = taffy::Display::None;
+                }
+                let lower_input_type = elem
+                    .input_type
+                    .as_deref()
+                    .or_else(|| elem.attrs.get("type").map(String::as_str))
+                    .map(|s| s.trim().to_ascii_lowercase());
+
+                let is_select_with_children = elem.tag == "select" && !elem.children.is_empty();
+                let intrinsic = match (elem.tag.as_str(), lower_input_type.as_deref()) {
+                    ("input", Some("checkbox" | "radio")) => {
+                        if resolved_style.width.is_none() {
+                            taffy_style.size.width = length(18.0_f32);
+                        }
+                        if resolved_style.height.is_none() {
+                            taffy_style.size.height = length(18.0_f32);
+                        }
+                        Some((Some(18.0), 18.0))
+                    }
+                    ("input", Some("range")) => Some((Some(160.0), 24.0)),
+                    ("select", _) if !is_select_with_children => Some((Some(160.0), 36.0)),
+                    ("select", _) => {
+                        if resolved_style.width.is_none() {
+                            taffy_style.size.width = length(160.0_f32);
+                        }
+                        if resolved_style.height.is_none() {
+                            taffy_style.size.height = length(36.0_f32);
+                        }
+                        None
+                    }
+                    ("hr", _) => {
+                        if resolved_style.width.is_none() {
+                            taffy_style.size.width = percent(1.0_f32);
+                        }
+                        Some((None, 2.0))
+                    }
+                    _ => None,
+                };
                 let is_input = elem.tag == "input" || elem.tag == "textarea";
 
-                let (taffy_id, child_ids) = if is_input {
+                let (taffy_id, child_ids) = if let Some((width, height)) = intrinsic {
+                    let id = self
+                        .taffy
+                        .new_leaf_with_context(
+                            taffy_style,
+                            MeasureKind::Intrinsic { width, height },
+                        )
+                        .expect("failed to allocate taffy intrinsic leaf");
+                    (id, Vec::new())
+                } else if is_select_with_children {
+                    // Keep <option> children attached (hidden from layout/painting/closed hit-test)
+                    // so the renderer and interaction handlers can display and pick options.
+                    let mut child_ids = Vec::new();
+                    self.build_children(
+                        &elem.children,
+                        &inherited,
+                        &focus_key,
+                        true,
+                        &mut child_ids,
+                    );
+                    let id = self
+                        .taffy
+                        .new_with_children(taffy_style, &child_ids)
+                        .expect("failed to allocate taffy select node");
+                    (id, child_ids)
+                } else if is_input {
                     let display_text = elem
                         .value
                         .as_deref()
@@ -609,14 +737,22 @@ impl LayoutBuilder {
                         kind: ComputedNodeKind::Element {
                             tag: elem.tag.clone(),
                         },
-                        style: elem.style.clone(),
+                        style: resolved_style,
                         inherited,
                         attrs: elem.attrs.clone(),
                         disabled: elem.disabled,
+                        checked: elem.checked,
+                        tab_index: elem.tab_index,
                         on_click: elem.on_click.clone(),
                         on_change: elem.on_change.clone(),
+                        on_change_checked: elem.on_change_checked.clone(),
                         on_submit: elem.on_submit.clone(),
                         on_key_down: elem.on_key_down.clone(),
+                        on_key_up: elem.on_key_up.clone(),
+                        on_focus: elem.on_focus.clone(),
+                        on_blur: elem.on_blur.clone(),
+                        on_mouse_enter: elem.on_mouse_enter.clone(),
+                        on_mouse_leave: elem.on_mouse_leave.clone(),
                         gpu_surface: elem.gpu_surface.clone(),
                         input_value: elem.value.clone(),
                         placeholder: elem.placeholder.clone(),
@@ -705,6 +841,11 @@ impl LayoutBuilder {
             ComputedNodeKind::Element { .. } => Vec::new(),
         };
 
+        let (initial_scroll_x, initial_scroll_y) = self
+            .node_scrolls
+            .get(&draft.focus_key)
+            .copied()
+            .unwrap_or((0.0, 0.0));
         let id = out.len();
         out.push(ComputedNode {
             id,
@@ -724,10 +865,22 @@ impl LayoutBuilder {
             inherited: draft.inherited,
             attrs: draft.attrs,
             disabled: draft.disabled,
+            checked: draft.checked,
+            tab_index: draft.tab_index,
             on_click: draft.on_click,
             on_change: draft.on_change,
+            on_change_checked: draft.on_change_checked,
             on_submit: draft.on_submit,
             on_key_down: draft.on_key_down,
+            on_key_up: draft.on_key_up,
+            on_focus: draft.on_focus,
+            on_blur: draft.on_blur,
+            on_mouse_enter: draft.on_mouse_enter,
+            on_mouse_leave: draft.on_mouse_leave,
+            scroll_offset_x: initial_scroll_x,
+            scroll_offset_y: initial_scroll_y,
+            content_scroll_width: layout.size.width,
+            content_scroll_height: layout.size.height,
             gpu_surface: draft.gpu_surface,
             input_value: draft.input_value,
             placeholder: draft.placeholder,
@@ -740,14 +893,73 @@ impl LayoutBuilder {
 
         let clips = out[id].is_clips_children();
         let mut subtree_bounds = own_bounds;
+        let mut max_child_right = 0.0f32;
+        let mut max_child_bottom = 0.0f32;
+        let mut has_visible_child = false;
         let mut child_indices = Vec::with_capacity(draft.children.len());
         for child_taffy_id in draft.children {
             let child_idx = self.flatten(child_taffy_id, Some(id), abs_x, abs_y, font_engine, out);
-            if !clips && !out[child_idx].hidden {
-                subtree_bounds = union_rect(subtree_bounds, out[child_idx].subtree_bounds);
+            if !out[child_idx].hidden {
+                has_visible_child = true;
+                let rel_x = out[child_idx].x - abs_x;
+                let rel_y = out[child_idx].y - abs_y;
+                let child_r = if out[child_idx].is_clips_children() {
+                    rel_x + out[child_idx].width
+                } else {
+                    rel_x
+                        + out[child_idx]
+                            .content_scroll_width
+                            .max(out[child_idx].width)
+                };
+                let child_b = if out[child_idx].is_clips_children() {
+                    rel_y + out[child_idx].height
+                } else {
+                    rel_y
+                        + out[child_idx]
+                            .content_scroll_height
+                            .max(out[child_idx].height)
+                };
+                max_child_right = max_child_right.max(child_r);
+                max_child_bottom = max_child_bottom.max(child_b);
+                if !clips {
+                    subtree_bounds = union_rect(subtree_bounds, out[child_idx].subtree_bounds);
+                }
             }
             child_indices.push(child_idx);
         }
+        let content_scroll_width = if has_visible_child {
+            (max_child_right + layout.padding.right + layout.border.right).max(layout.size.width)
+        } else {
+            layout.size.width
+        };
+        let content_scroll_height = if has_visible_child {
+            (max_child_bottom + layout.padding.bottom + layout.border.bottom)
+                .max(layout.size.height)
+        } else {
+            layout.size.height
+        };
+        let scrolls_x = matches!(
+            out[id].style.overflow_x,
+            Some(Overflow::Scroll | Overflow::Auto)
+        );
+        let scrolls_y = matches!(
+            out[id].style.overflow_y,
+            Some(Overflow::Scroll | Overflow::Auto)
+        );
+        out[id].scroll_offset_x = if scrolls_x {
+            let max_x = (content_scroll_width - layout.size.width).max(0.0);
+            out[id].scroll_offset_x.clamp(0.0, max_x)
+        } else {
+            0.0
+        };
+        out[id].scroll_offset_y = if scrolls_y {
+            let max_y = (content_scroll_height - layout.size.height).max(0.0);
+            out[id].scroll_offset_y.clamp(0.0, max_y)
+        } else {
+            0.0
+        };
+        out[id].content_scroll_width = content_scroll_width;
+        out[id].content_scroll_height = content_scroll_height;
         out[id].children = child_indices;
         out[id].subtree_bounds = subtree_bounds;
         id
@@ -761,16 +973,44 @@ pub fn compute_layout(
     viewport_height: f32,
     font_engine: &FontEngine,
 ) -> LayoutTree {
+    compute_layout_with_scroll(
+        root,
+        viewport_width,
+        viewport_height,
+        font_engine,
+        None,
+        &HashMap::new(),
+    )
+}
+
+/// Lay out a [`VNode`] tree with optional stylesheet `body` background fallback and per-node
+/// scroll offsets for nested scroll containers.
+pub fn compute_layout_with_scroll(
+    root: &VNode,
+    viewport_width: f32,
+    viewport_height: f32,
+    font_engine: &FontEngine,
+    stylesheet: Option<&CssStylesheet>,
+    node_scrolls: &HashMap<String, (f32, f32)>,
+) -> LayoutTree {
     let viewport_w = viewport_width.max(1.0);
     let viewport_h = viewport_height.max(1.0);
     let default_bg = Color::rgb(15, 23, 42);
+    let body_bg = stylesheet
+        .and_then(|s| s.tags.get("body"))
+        .and_then(|b| b.background_color);
+    let fallback_bg = body_bg.unwrap_or(default_bg);
 
     let root_bg = match root {
-        VNode::Element(elem) => elem.style.background_color.unwrap_or(default_bg),
-        _ => default_bg,
+        VNode::Element(elem) => elem
+            .style
+            .resolve_for_viewport(viewport_w)
+            .background_color
+            .unwrap_or(fallback_bg),
+        _ => fallback_bg,
     };
 
-    let mut builder = LayoutBuilder::new(viewport_w, viewport_h);
+    let mut builder = LayoutBuilder::new(viewport_w, viewport_h, node_scrolls);
     let inherited = InheritedStyle::default();
 
     let effective_root_id = match root {
@@ -806,10 +1046,18 @@ pub fn compute_layout(
                         inherited,
                         attrs: HashMap::new(),
                         disabled: false,
+                        checked: None,
+                        tab_index: None,
                         on_click: None,
                         on_change: None,
+                        on_change_checked: None,
                         on_submit: None,
                         on_key_down: None,
+                        on_key_up: None,
+                        on_focus: None,
+                        on_blur: None,
+                        on_mouse_enter: None,
+                        on_mouse_leave: None,
                         gpu_surface: None,
                         input_value: None,
                         placeholder: None,
@@ -931,6 +1179,16 @@ pub fn compute_layout(
                             }
                         }
                     }
+                    MeasureKind::Intrinsic { width, height } => {
+                        let default_w = width.unwrap_or_else(|| match available.width {
+                            AvailableSpace::Definite(w) => w,
+                            AvailableSpace::MinContent | AvailableSpace::MaxContent => 0.0,
+                        });
+                        Size {
+                            width: known.width.unwrap_or(default_w),
+                            height: known.height.unwrap_or(*height),
+                        }
+                    }
                 }
             },
         )
@@ -938,11 +1196,7 @@ pub fn compute_layout(
 
     let mut nodes = Vec::new();
     let root_idx = builder.flatten(root_taffy_id, None, 0.0, 0.0, font_engine, &mut nodes);
-    let content_height = nodes
-        .iter()
-        .filter(|n| !n.hidden)
-        .map(|n| n.y + n.height)
-        .fold(0.0f32, f32::max);
+    let content_height = visible_content_bottom(&nodes, root_idx).max(0.0);
 
     LayoutTree {
         nodes,
@@ -954,20 +1208,79 @@ pub fn compute_layout(
     }
 }
 
+fn visible_content_bottom(nodes: &[ComputedNode], node_id: usize) -> f32 {
+    let Some(node) = nodes.get(node_id) else {
+        return 0.0;
+    };
+    if node.hidden {
+        return 0.0;
+    }
+    let own_bottom = node.y + node.height;
+    if node.is_clips_children() {
+        return own_bottom;
+    }
+    node.children.iter().fold(own_bottom, |acc, &cid| {
+        acc.max(visible_content_bottom(nodes, cid))
+    })
+}
+
+fn align_items_to_taffy(ai: AlignItems) -> taffy::AlignItems {
+    match ai {
+        AlignItems::Stretch => taffy::AlignItems::Stretch,
+        AlignItems::FlexStart => taffy::AlignItems::FlexStart,
+        AlignItems::FlexEnd => taffy::AlignItems::FlexEnd,
+        AlignItems::Center => taffy::AlignItems::Center,
+        AlignItems::Baseline => taffy::AlignItems::Baseline,
+    }
+}
+
+fn align_self_to_taffy(aself: AlignSelf) -> Option<taffy::AlignItems> {
+    match aself {
+        AlignSelf::Auto => None,
+        AlignSelf::Stretch => Some(taffy::AlignItems::Stretch),
+        AlignSelf::FlexStart => Some(taffy::AlignItems::FlexStart),
+        AlignSelf::FlexEnd => Some(taffy::AlignItems::FlexEnd),
+        AlignSelf::Center => Some(taffy::AlignItems::Center),
+        AlignSelf::Baseline => Some(taffy::AlignItems::Baseline),
+    }
+}
+
+fn grid_track_to_taffy(track: GridTrack) -> TrackSizingFunction {
+    match track {
+        GridTrack::Fr(v) => fr(v),
+        GridTrack::Px(v) => length(v),
+        GridTrack::Percent(v) => percent(v / 100.0),
+        GridTrack::Auto => auto(),
+        GridTrack::MinMax { min_px, max_fr } => minmax(length(min_px), fr(max_fr)),
+    }
+}
+
 fn to_taffy_style(native: &NativeStyle, viewport_w: f32, viewport_h: f32) -> Style {
+    let has_gap = native.gap.is_some() || native.row_gap.is_some() || native.column_gap.is_some();
+    let promoted_block = matches!(native.display, Some(Display::Block)) && has_gap;
     let display = match native.display {
         Some(Display::None) => taffy::Display::None,
         Some(Display::Flex) => taffy::Display::Flex,
         Some(Display::Grid) => taffy::Display::Grid,
-        Some(Display::Block) => taffy::Display::Block,
+        Some(Display::Block) => {
+            if promoted_block {
+                taffy::Display::Flex
+            } else {
+                taffy::Display::Block
+            }
+        }
         Some(Display::Inline) => taffy::Display::Flex,
         None => {
-            if native.grid_columns.is_some() {
+            if native.grid_columns.is_some()
+                || native.grid_rows.is_some()
+                || native.grid_template_columns.is_some()
+                || native.grid_template_rows.is_some()
+            {
                 taffy::Display::Grid
             } else if native.flex_direction.is_some()
                 || native.justify_content.is_some()
                 || native.align_items.is_some()
-                || native.gap.is_some()
+                || has_gap
                 || native.flex_wrap.is_some()
             {
                 taffy::Display::Flex
@@ -988,6 +1301,8 @@ fn to_taffy_style(native: &NativeStyle, viewport_w: f32, viewport_h: f32) -> Sty
             FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
             FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
         };
+    } else if promoted_block {
+        style.flex_direction = taffy::FlexDirection::Column;
     }
 
     if let Some(wrap) = native.flex_wrap {
@@ -1010,24 +1325,26 @@ fn to_taffy_style(native: &NativeStyle, viewport_w: f32, viewport_h: f32) -> Sty
     }
 
     if let Some(ai) = native.align_items {
-        style.align_items = Some(match ai {
-            AlignItems::Stretch => taffy::AlignItems::Stretch,
-            AlignItems::FlexStart => taffy::AlignItems::FlexStart,
-            AlignItems::FlexEnd => taffy::AlignItems::FlexEnd,
-            AlignItems::Center => taffy::AlignItems::Center,
-            AlignItems::Baseline => taffy::AlignItems::Baseline,
-        });
+        style.align_items = Some(align_items_to_taffy(ai));
     }
 
     if let Some(aself) = native.align_self {
-        style.align_self = match aself {
-            AlignSelf::Auto => None,
-            AlignSelf::Stretch => Some(taffy::AlignItems::Stretch),
-            AlignSelf::FlexStart => Some(taffy::AlignItems::FlexStart),
-            AlignSelf::FlexEnd => Some(taffy::AlignItems::FlexEnd),
-            AlignSelf::Center => Some(taffy::AlignItems::Center),
-            AlignSelf::Baseline => Some(taffy::AlignItems::Baseline),
-        };
+        style.align_self = align_self_to_taffy(aself);
+    }
+
+    if let Some(ji) = native.justify_items {
+        style.justify_items = Some(align_items_to_taffy(ji));
+    }
+
+    if let Some(js) = native.justify_self {
+        style.justify_self = align_self_to_taffy(js);
+    }
+
+    if let Some(ar) = native.aspect_ratio
+        && ar.is_finite()
+        && ar > 0.0
+    {
+        style.aspect_ratio = Some(ar);
     }
 
     if let Some(grow) = native.flex_grow {
@@ -1047,15 +1364,42 @@ fn to_taffy_style(native: &NativeStyle, viewport_w: f32, viewport_h: f32) -> Sty
         height: length(gap_y),
     };
 
-    if let Some(cols) = native.grid_columns {
+    if let Some(ref tracks) = native.grid_template_columns
+        && !tracks.is_empty()
+    {
+        style.grid_template_columns = tracks.iter().copied().map(grid_track_to_taffy).collect();
+    } else if let Some(cols) = native.grid_columns {
         let count = cols.max(1) as usize;
         style.grid_template_columns = (0..count)
             .map(|_| minmax(length(0.0_f32), fr(1.0_f32)))
             .collect();
     }
 
+    if let Some(ref tracks) = native.grid_template_rows
+        && !tracks.is_empty()
+    {
+        style.grid_template_rows = tracks.iter().copied().map(grid_track_to_taffy).collect();
+    } else if let Some(rows) = native.grid_rows {
+        let count = rows.max(1) as usize;
+        style.grid_template_rows = vec![auto(); count];
+    }
+
+    if let Some(span) = native.grid_column_span {
+        style.grid_column = taffy::Line {
+            start: taffy::GridPlacement::Auto,
+            end: taffy::GridPlacement::Span(span.max(1)),
+        };
+    }
+
+    if let Some(span) = native.grid_row_span {
+        style.grid_row = taffy::Line {
+            start: taffy::GridPlacement::Auto,
+            end: taffy::GridPlacement::Span(span.max(1)),
+        };
+    }
+
     style.position = match native.position {
-        Some(Position::Absolute) => taffy::Position::Absolute,
+        Some(Position::Absolute | Position::Fixed | Position::Sticky) => taffy::Position::Absolute,
         Some(Position::Relative) | None => taffy::Position::Relative,
     };
 
@@ -1063,15 +1407,13 @@ fn to_taffy_style(native: &NativeStyle, viewport_w: f32, viewport_h: f32) -> Sty
     style.margin = edges_to_lpa(&native.margin, viewport_w, viewport_h);
     style.padding = edges_to_lp(&native.padding, viewport_w, viewport_h);
 
-    if let Some(bw) = native.border_width {
-        let b = length(bw.max(0.0));
-        style.border = Rect {
-            left: b,
-            right: b,
-            top: b,
-            bottom: b,
-        };
-    }
+    let (bt, br, bb, bl) = native.effective_border_widths();
+    style.border = Rect {
+        top: length(bt.max(0.0)),
+        right: length(br.max(0.0)),
+        bottom: length(bb.max(0.0)),
+        left: length(bl.max(0.0)),
+    };
 
     if let Some(w) = native.width {
         style.size.width = dim_to_taffy(w, viewport_w, viewport_h);
@@ -1095,15 +1437,15 @@ fn to_taffy_style(native: &NativeStyle, viewport_w: f32, viewport_h: f32) -> Sty
     if let Some(ox) = native.overflow_x {
         style.overflow.x = match ox {
             Overflow::Visible => taffy::Overflow::Visible,
-            Overflow::Hidden => taffy::Overflow::Hidden,
-            Overflow::Scroll => taffy::Overflow::Scroll,
+            Overflow::Hidden | Overflow::Clip => taffy::Overflow::Hidden,
+            Overflow::Scroll | Overflow::Auto => taffy::Overflow::Scroll,
         };
     }
     if let Some(oy) = native.overflow_y {
         style.overflow.y = match oy {
             Overflow::Visible => taffy::Overflow::Visible,
-            Overflow::Hidden => taffy::Overflow::Hidden,
-            Overflow::Scroll => taffy::Overflow::Scroll,
+            Overflow::Hidden | Overflow::Clip => taffy::Overflow::Hidden,
+            Overflow::Scroll | Overflow::Auto => taffy::Overflow::Scroll,
         };
     }
 

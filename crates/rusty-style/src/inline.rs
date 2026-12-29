@@ -23,7 +23,20 @@ pub fn parse_inline_style(entries: &[(String, String)]) -> (NativeStyle, Vec<Str
 }
 
 fn camel_to_kebab(key: &str) -> String {
-    let mut out = String::with_capacity(key.len() + 4);
+    if key.starts_with("--") {
+        return key.to_string();
+    }
+
+    let vendor_prefix = ["Webkit", "Moz", "Ms", "O"].iter().any(|prefix| {
+        key.strip_prefix(prefix)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+    });
+
+    let mut out = String::with_capacity(key.len() + 5);
+    if vendor_prefix {
+        out.push('-');
+    }
     for ch in key.chars() {
         if ch.is_ascii_uppercase() {
             if !out.is_empty() && !out.ends_with('-') {
@@ -57,5 +70,15 @@ fn is_unitless_property(kebab: &str) -> bool {
             | "font-weight"
             | "line-height"
             | "z-index"
+            | "order"
+            | "grid-row"
+            | "grid-column"
+            | "column-count"
+            | "tab-size"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "stroke-width"
+            | "animation-iteration-count"
+            | "-webkit-line-clamp"
     )
 }
