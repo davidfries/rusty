@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat3, Mat4, Vec3, Vec4};
@@ -58,27 +58,69 @@ impl GpuAdapterInfo {
 }
 
 pub(crate) fn configured_backends() -> wgpu::Backends {
-    match std::env::var("RUSTY_GPU_BACKEND")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let raw = std::env::var("RUSTY_GPU_BACKEND").unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
         "vulkan" | "vk" => wgpu::Backends::VULKAN,
         "metal" | "mtl" => wgpu::Backends::METAL,
         "dx12" | "d3d12" => wgpu::Backends::DX12,
         "gl" | "gles" | "opengl" => wgpu::Backends::GL,
         "software" | "cpu" | "none" => wgpu::Backends::empty(),
         "all" | "" => wgpu::Backends::all(),
-        _ => wgpu::Backends::all(),
+        other => {
+            static WARN_ONCE: Once = Once::new();
+            WARN_ONCE.call_once(|| {
+                eprintln!(
+                    "[rusty-gpu] unknown RUSTY_GPU_BACKEND value {other:?}; falling back to all backends"
+                );
+            });
+            wgpu::Backends::all()
+        }
     }
 }
 
+fn strip_wgsl_comments(wgsl: &str) -> String {
+    let mut out = String::with_capacity(wgsl.len());
+    let mut chars = wgsl.chars().peekable();
+    let mut block_depth = 0usize;
+
+    while let Some(c) = chars.next() {
+        if block_depth > 0 {
+            if c == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                block_depth += 1;
+            } else if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                block_depth -= 1;
+                if block_depth == 0 {
+                    out.push(' ');
+                }
+            } else if c == '\n' {
+                out.push('\n');
+            }
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            block_depth = 1;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn parse_workgroup_size_x(wgsl: &str) -> u32 {
-    let Some(start) = wgsl.find("@workgroup_size(") else {
+    let stripped = strip_wgsl_comments(wgsl);
+    let Some(start) = stripped.find("@workgroup_size(") else {
         return 64;
     };
-    let rest = &wgsl[start + "@workgroup_size(".len()..];
+    let rest = &stripped[start + "@workgroup_size(".len()..];
     let digits: String = rest
         .trim_start()
         .chars()
@@ -221,7 +263,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
 }
 
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     if (u.material.z > 0.5) {
         return u.base_color;
     }
@@ -233,7 +275,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let f0 = mix(vec3<f32>(0.04), albedo, metalness);
     let diffuse_base = albedo * (1.0 - metalness);
 
-    let n = normalize(in.world_normal);
+    let raw_n = normalize(in.world_normal);
+    let n = select(-raw_n, raw_n, is_front);
     let v = normalize(u.camera_pos.xyz - in.world_pos);
     let ndotv = max(dot(n, v), 0.0);
 
@@ -504,6 +547,12 @@ fn compute_camera_matrices(
     (eye, proj * view)
 }
 
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn hash_pipeline_key(wgsl: &str, vertex_entry: &str, fragment_entry: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     wgsl.hash(&mut hasher);
@@ -589,11 +638,79 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 "#;
 
 const MAX_CACHED_MESHES: usize = 256;
+const MAX_CACHED_PIPELINES: usize = 128;
+const MAX_COMPUTE_PIPELINES: usize = 64;
+const MAX_OFFSCREEN_TARGETS: usize = 8;
+
+/// Evict the oldest entries strictly older than `current_frame` down to `target_len`.
+/// Entries touched during `current_frame` are never evicted so earlier draws/targets
+/// in the same frame stay valid.
+fn evict_lru_before_frame<K: Eq + Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    max_entries: usize,
+    target_len: usize,
+    current_frame: u64,
+    last_used: impl Fn(&V) -> u64,
+) {
+    if map.len() < max_entries {
+        return;
+    }
+    let to_remove = map.len().saturating_sub(target_len);
+    if to_remove == 0 {
+        return;
+    }
+    let keys_to_remove: Vec<K> = {
+        let mut candidates: Vec<(u64, &K)> = map
+            .iter()
+            .filter_map(|(k, v)| {
+                let used = last_used(v);
+                (used < current_frame).then_some((used, k))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(used, _)| *used);
+        candidates
+            .into_iter()
+            .take(to_remove)
+            .map(|(_, k)| k.clone())
+            .collect()
+    };
+    for key in keys_to_remove {
+        map.remove(&key);
+    }
+}
 
 struct CachedMeshBuffers {
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    last_used_frame: u64,
+}
+
+struct CachedWgslPipeline {
+    result: Result<wgpu::RenderPipeline, String>,
+    last_used_frame: u64,
+}
+
+struct CachedMeshShaderPipeline {
+    pipeline: Option<wgpu::RenderPipeline>,
+    last_used_frame: u64,
+}
+
+struct CachedComputePipeline {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ComputePipelineCache {
+    entries: HashMap<(u64, String), CachedComputePipeline>,
+    use_counter: u64,
+}
+
+struct CachedOffscreenTargets {
+    targets: OffscreenTargets,
+    last_used_frame: u64,
 }
 
 struct OffscreenTargets {
@@ -701,14 +818,17 @@ pub(crate) struct WgpuContext {
     wgsl_uniform_bump: usize,
     wgsl_uniform_buf: wgpu::Buffer,
     wgsl_bind_group: wgpu::BindGroup,
-    wgsl_pipelines: HashMap<u64, Result<wgpu::RenderPipeline, String>>,
-    mesh_shader_pipelines: HashMap<u64, Option<wgpu::RenderPipeline>>,
+    wgsl_pipelines: HashMap<u64, CachedWgslPipeline>,
+    mesh_shader_pipelines: HashMap<u64, CachedMeshShaderPipeline>,
+    compute_pipelines: Mutex<ComputePipelineCache>,
     mesh_buffers: HashMap<u64, CachedMeshBuffers>,
     error_pipeline: wgpu::RenderPipeline,
-    targets: Option<OffscreenTargets>,
+    offscreen_targets: HashMap<(u32, u32), CachedOffscreenTargets>,
+    frame_counter: u64,
     scratch_meshes: Vec<FlatMesh>,
     scratch_prepared: Vec<PreparedDraw>,
     scratch_uniform_bytes: Vec<u8>,
+    scratch_wgsl_uniform_bytes: Vec<u8>,
 }
 
 impl WgpuContext {
@@ -927,12 +1047,15 @@ impl WgpuContext {
                 wgsl_bind_group,
                 wgsl_pipelines: HashMap::new(),
                 mesh_shader_pipelines: HashMap::new(),
+                compute_pipelines: Mutex::new(ComputePipelineCache::default()),
                 mesh_buffers: HashMap::new(),
                 error_pipeline,
-                targets: None,
+                offscreen_targets: HashMap::new(),
+                frame_counter: 0,
                 scratch_meshes: Vec::new(),
                 scratch_prepared: Vec::new(),
                 scratch_uniform_bytes: Vec::new(),
+                scratch_wgsl_uniform_bytes: Vec::new(),
             },
             adapter,
         ))
@@ -973,7 +1096,8 @@ impl WgpuContext {
         wireframe: bool,
     ) -> Option<u64> {
         let key = hash_geometry(geometry, wireframe);
-        if self.mesh_buffers.contains_key(&key) {
+        if let Some(entry) = self.mesh_buffers.get_mut(&key) {
+            entry.last_used_frame = self.frame_counter;
             return Some(key);
         }
         let (verts, tri_indices) = build_mesh(geometry);
@@ -985,9 +1109,13 @@ impl WgpuContext {
         if indices.is_empty() {
             return None;
         }
-        if self.mesh_buffers.len() >= MAX_CACHED_MESHES {
-            self.mesh_buffers.clear();
-        }
+        evict_lru_before_frame(
+            &mut self.mesh_buffers,
+            MAX_CACHED_MESHES,
+            (MAX_CACHED_MESHES * 3 / 4).max(1),
+            self.frame_counter,
+            |entry| entry.last_used_frame,
+        );
         let vertex_buf = wgpu::util::DeviceExt::create_buffer_init(
             &self.device,
             &wgpu::util::BufferInitDescriptor {
@@ -1010,27 +1138,39 @@ impl WgpuContext {
                 vertex_buf,
                 index_buf,
                 index_count: indices.len() as u32,
+                last_used_frame: self.frame_counter,
             },
         );
         Some(key)
     }
 
-    fn ensure_targets(&mut self, width: u32, height: u32) -> &OffscreenTargets {
-        let w = width.max(1);
-        let h = height.max(1);
-        let needs_new = self
-            .targets
-            .as_ref()
-            .is_none_or(|t| t.width != w || t.height != h);
-        if needs_new {
-            self.targets = Some(OffscreenTargets::new(&self.device, w, h));
+    fn ensure_offscreen_targets(&mut self, width: u32, height: u32) -> (u32, u32) {
+        let key = (width.max(1), height.max(1));
+        if let Some(entry) = self.offscreen_targets.get_mut(&key) {
+            entry.last_used_frame = self.frame_counter;
+            return key;
         }
-        self.targets.as_ref().expect("targets just initialized")
+        evict_lru_before_frame(
+            &mut self.offscreen_targets,
+            MAX_OFFSCREEN_TARGETS,
+            MAX_OFFSCREEN_TARGETS.saturating_sub(1).max(1),
+            self.frame_counter,
+            |entry| entry.last_used_frame,
+        );
+        self.offscreen_targets.insert(
+            key,
+            CachedOffscreenTargets {
+                targets: OffscreenTargets::new(&self.device, key.0, key.1),
+                last_used_frame: self.frame_counter,
+            },
+        );
+        key
     }
 
-    /// Reset per-frame uniform bump allocators. Must be called once before recording
-    /// any GPU viewports into a frame's command encoder.
+    /// Advance the frame counter and reset per-frame uniform bump allocators. Must be
+    /// called once before recording any GPU viewports into a frame's command encoder.
     pub(crate) fn begin_frame(&mut self) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         self.scene_uniform_bump = 0;
         self.wgsl_uniform_bump = 0;
     }
@@ -1135,54 +1275,96 @@ impl WgpuContext {
             entry_point
         };
 
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("rusty-compute-wgsl"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
-            });
-        if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
-            return Err(err.to_string());
-        }
+        let cache_key = (hash_str(wgsl), entry.to_string());
+        let cached = {
+            let mut cache = self
+                .compute_pipelines
+                .lock()
+                .expect("compute pipeline cache mutex poisoned");
+            cache.use_counter = cache.use_counter.wrapping_add(1);
+            let stamp = cache.use_counter;
+            cache.entries.get_mut(&cache_key).map(|entry| {
+                entry.last_used = stamp;
+                (entry.pipeline.clone(), entry.bind_group_layout.clone())
+            })
+        };
 
-        let bgl = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("rusty-compute-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let (pipeline, bgl) = if let Some(pair) = cached {
+            pair
+        } else {
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("rusty-compute-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+                });
+            if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+                return Err(err.to_string());
+            }
+
+            let bgl = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("rusty-compute-bgl"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("rusty-compute-layout"),
+                    bind_group_layouts: &[&bgl],
+                    push_constant_ranges: &[],
+                });
+
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pipeline = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("rusty-compute-pipeline"),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+            if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+                return Err(err.to_string());
+            }
+
+            let mut cache = self
+                .compute_pipelines
+                .lock()
+                .expect("compute pipeline cache mutex poisoned");
+            let stamp = cache.use_counter;
+            if !cache.entries.contains_key(&cache_key) {
+                evict_lru_before_frame(
+                    &mut cache.entries,
+                    MAX_COMPUTE_PIPELINES,
+                    (MAX_COMPUTE_PIPELINES * 3 / 4).max(1),
+                    stamp,
+                    |e| e.last_used,
+                );
+                cache.entries.insert(
+                    cache_key,
+                    CachedComputePipeline {
+                        pipeline: pipeline.clone(),
+                        bind_group_layout: bgl.clone(),
+                        last_used: stamp,
                     },
-                    count: None,
-                }],
-            });
-        let layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("rusty-compute-layout"),
-                bind_group_layouts: &[&bgl],
-                push_constant_ranges: &[],
-            });
-
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("rusty-compute-pipeline"),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-        if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
-            return Err(err.to_string());
-        }
+                );
+            }
+            (pipeline, bgl)
+        };
 
         let byte_size = std::mem::size_of_val(input) as u64;
         let storage_buf = wgpu::util::DeviceExt::create_buffer_init(
@@ -1261,12 +1443,21 @@ impl WgpuContext {
             program.fragment_entry.as_str()
         };
         let key = hash_pipeline_key(&program.wgsl, vs_entry, fs_entry);
-        if let Some(cached) = self.wgsl_pipelines.get(&key) {
-            return match cached {
+        if let Some(cached) = self.wgsl_pipelines.get_mut(&key) {
+            cached.last_used_frame = self.frame_counter;
+            return match &cached.result {
                 Ok(_) => Ok(key),
                 Err(e) => Err(e.clone()),
             };
         }
+
+        evict_lru_before_frame(
+            &mut self.wgsl_pipelines,
+            MAX_CACHED_PIPELINES,
+            (MAX_CACHED_PIPELINES * 3 / 4).max(1),
+            self.frame_counter,
+            |entry| entry.last_used_frame,
+        );
 
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self
@@ -1277,7 +1468,13 @@ impl WgpuContext {
             });
         if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
             let msg = err.to_string();
-            self.wgsl_pipelines.insert(key, Err(msg.clone()));
+            self.wgsl_pipelines.insert(
+                key,
+                CachedWgslPipeline {
+                    result: Err(msg.clone()),
+                    last_used_frame: self.frame_counter,
+                },
+            );
             return Err(msg);
         }
 
@@ -1298,7 +1495,9 @@ impl WgpuContext {
                     entry_point: Some(fs_entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        // Fullscreen WGSL passes write straight RGBA onto a freshly cleared
+                        // transparent target so alpha compositing happens once in the presenter.
+                        blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1314,19 +1513,40 @@ impl WgpuContext {
             });
         if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
             let msg = err.to_string();
-            self.wgsl_pipelines.insert(key, Err(msg.clone()));
+            self.wgsl_pipelines.insert(
+                key,
+                CachedWgslPipeline {
+                    result: Err(msg.clone()),
+                    last_used_frame: self.frame_counter,
+                },
+            );
             return Err(msg);
         }
 
-        self.wgsl_pipelines.insert(key, Ok(pipeline));
+        self.wgsl_pipelines.insert(
+            key,
+            CachedWgslPipeline {
+                result: Ok(pipeline),
+                last_used_frame: self.frame_counter,
+            },
+        );
         Ok(key)
     }
 
     fn get_or_compile_mesh_shader_pipeline(&mut self, wgsl: &str) -> Option<u64> {
         let key = hash_pipeline_key(wgsl, "mesh_vs_main", "mesh_fs_main");
-        if let Some(cached) = self.mesh_shader_pipelines.get(&key) {
-            return cached.as_ref().map(|_| key);
+        if let Some(cached) = self.mesh_shader_pipelines.get_mut(&key) {
+            cached.last_used_frame = self.frame_counter;
+            return cached.pipeline.as_ref().map(|_| key);
         }
+
+        evict_lru_before_frame(
+            &mut self.mesh_shader_pipelines,
+            MAX_CACHED_PIPELINES,
+            (MAX_CACHED_PIPELINES * 3 / 4).max(1),
+            self.frame_counter,
+            |entry| entry.last_used_frame,
+        );
 
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self
@@ -1336,7 +1556,13 @@ impl WgpuContext {
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
             });
         if pollster::block_on(self.device.pop_error_scope()).is_some() {
-            self.mesh_shader_pipelines.insert(key, None);
+            self.mesh_shader_pipelines.insert(
+                key,
+                CachedMeshShaderPipeline {
+                    pipeline: None,
+                    last_used_frame: self.frame_counter,
+                },
+            );
             return None;
         }
 
@@ -1380,16 +1606,32 @@ impl WgpuContext {
                 cache: None,
             });
         if pollster::block_on(self.device.pop_error_scope()).is_some() {
-            self.mesh_shader_pipelines.insert(key, None);
+            self.mesh_shader_pipelines.insert(
+                key,
+                CachedMeshShaderPipeline {
+                    pipeline: None,
+                    last_used_frame: self.frame_counter,
+                },
+            );
             return None;
         }
 
-        self.mesh_shader_pipelines.insert(key, Some(pipeline));
+        self.mesh_shader_pipelines.insert(
+            key,
+            CachedMeshShaderPipeline {
+                pipeline: Some(pipeline),
+                last_used_frame: self.frame_counter,
+            },
+        );
         Some(key)
     }
 
-    fn readback_targets(&self) -> Vec<u8> {
-        let targets = self.targets.as_ref().expect("targets must exist");
+    fn readback_targets(&self, key: (u32, u32)) -> Vec<u8> {
+        let targets = &self
+            .offscreen_targets
+            .get(&key)
+            .expect("targets must exist")
+            .targets;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1631,17 +1873,29 @@ impl WgpuContext {
             .count();
         if custom_count > 0 {
             let base_slot = self.alloc_wgsl_uniform_slots(custom_count);
-            let wgsl_stride = self.wgsl_uniform_stride;
-            let mut next_slot = base_slot;
+            let wgsl_stride = self.wgsl_uniform_stride as usize;
+            let mut wgsl_bytes = std::mem::take(&mut self.scratch_wgsl_uniform_bytes);
+            let total_bytes = custom_count * wgsl_stride;
+            if wgsl_bytes.len() < total_bytes {
+                wgsl_bytes.resize(total_bytes, 0);
+            }
+            let mut idx = 0usize;
             for draw in prepared.iter_mut() {
                 if let Some(cu) = draw.custom_uniforms {
-                    let off = next_slot as u64 * wgsl_stride;
-                    self.queue
-                        .write_buffer(&self.wgsl_uniform_buf, off, bytemuck::bytes_of(&cu));
-                    draw.custom_offset = Some(off as u32);
-                    next_slot += 1;
+                    let local_off = idx * wgsl_stride;
+                    let bytes = bytemuck::bytes_of(&cu);
+                    wgsl_bytes[local_off..local_off + bytes.len()].copy_from_slice(bytes);
+                    draw.custom_offset =
+                        Some(((base_slot + idx) as u64 * self.wgsl_uniform_stride) as u32);
+                    idx += 1;
                 }
             }
+            self.queue.write_buffer(
+                &self.wgsl_uniform_buf,
+                base_slot as u64 * self.wgsl_uniform_stride,
+                &wgsl_bytes[..total_bytes],
+            );
+            self.scratch_wgsl_uniform_bytes = wgsl_bytes;
         }
 
         let bg = scene.background;
@@ -1696,7 +1950,7 @@ impl WgpuContext {
                         let pipe = self
                             .mesh_shader_pipelines
                             .get(&key)
-                            .and_then(|p| p.as_ref());
+                            .and_then(|c| c.pipeline.as_ref());
                         if let (Some(pipe), Some(off)) = (pipe, draw.custom_offset) {
                             pass.set_pipeline(pipe);
                             pass.set_bind_group(0, &self.wgsl_bind_group, &[off]);
@@ -1716,38 +1970,6 @@ impl WgpuContext {
         self.scratch_uniform_bytes = uniform_bytes;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_scene_3d_to_view(
-        &mut self,
-        color_view: &wgpu::TextureView,
-        depth_view: &wgpu::TextureView,
-        scene: &Scene3D,
-        width: u32,
-        height: u32,
-        elapsed_time: f32,
-        mouse_pos: (f32, f32),
-        orbit: OrbitState,
-    ) {
-        self.begin_frame();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rusty-scene3d-encoder"),
-            });
-        self.record_scene_3d_to_view(
-            &mut encoder,
-            color_view,
-            depth_view,
-            scene,
-            width,
-            height,
-            elapsed_time,
-            mouse_pos,
-            orbit,
-        );
-        self.queue.submit(Some(encoder.finish()));
-    }
-
     fn render_scene_3d(
         &mut self,
         scene: &Scene3D,
@@ -1757,23 +1979,32 @@ impl WgpuContext {
         mouse_pos: (f32, f32),
         orbit: OrbitState,
     ) -> Vec<u8> {
-        let w = width.max(1);
-        let h = height.max(1);
-        let _ = self.ensure_targets(w, h);
-        // Take targets out temporarily so we can borrow `&mut self` while referencing the views.
-        let targets = self.targets.take().expect("targets just initialized");
-        self.render_scene_3d_to_view(
-            &targets.color_view,
-            &targets.depth_view,
+        self.begin_frame();
+        let key = self.ensure_offscreen_targets(width, height);
+        // Remove entry temporarily so we can borrow `&mut self` while referencing its views.
+        let entry = self
+            .offscreen_targets
+            .remove(&key)
+            .expect("targets just initialized");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rusty-scene3d-encoder"),
+            });
+        self.record_scene_3d_to_view(
+            &mut encoder,
+            &entry.targets.color_view,
+            &entry.targets.depth_view,
             scene,
-            w,
-            h,
+            key.0,
+            key.1,
             elapsed_time,
             mouse_pos,
             orbit,
         );
-        self.targets = Some(targets);
-        self.readback_targets()
+        self.queue.submit(Some(encoder.finish()));
+        self.offscreen_targets.insert(key, entry);
+        self.readback_targets(key)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1810,7 +2041,7 @@ impl WgpuContext {
                     view: color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1819,7 +2050,9 @@ impl WgpuContext {
                 occlusion_query_set: None,
             });
             match (
-                compiled_key.and_then(|k| self.wgsl_pipelines.get(&k)),
+                compiled_key
+                    .and_then(|k| self.wgsl_pipelines.get(&k))
+                    .map(|c| &c.result),
                 bind_offset,
             ) {
                 (Some(Ok(pipeline)), Some(off)) => {
@@ -1835,34 +2068,6 @@ impl WgpuContext {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_wgsl_program_to_view(
-        &mut self,
-        color_view: &wgpu::TextureView,
-        program: &WgslProgram,
-        width: u32,
-        height: u32,
-        elapsed_time: f32,
-        mouse_pos: (f32, f32),
-    ) {
-        self.begin_frame();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rusty-wgsl-encoder"),
-            });
-        self.record_wgsl_program_to_view(
-            &mut encoder,
-            color_view,
-            program,
-            width,
-            height,
-            elapsed_time,
-            mouse_pos,
-        );
-        self.queue.submit(Some(encoder.finish()));
-    }
-
     fn render_wgsl_program(
         &mut self,
         program: &WgslProgram,
@@ -1871,23 +2076,34 @@ impl WgpuContext {
         elapsed_time: f32,
         mouse_pos: (f32, f32),
     ) -> Vec<u8> {
+        self.begin_frame();
         let w = width.max(1);
         let h = height.max(1);
         if self.get_or_compile_wgsl_pipeline(program).is_err() {
             return render_error_pattern(w, h);
         }
-        let _ = self.ensure_targets(w, h);
-        let targets = self.targets.take().expect("targets just initialized");
-        self.render_wgsl_program_to_view(
-            &targets.color_view,
+        let key = self.ensure_offscreen_targets(w, h);
+        let entry = self
+            .offscreen_targets
+            .remove(&key)
+            .expect("targets just initialized");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rusty-wgsl-encoder"),
+            });
+        self.record_wgsl_program_to_view(
+            &mut encoder,
+            &entry.targets.color_view,
             program,
-            w,
-            h,
+            key.0,
+            key.1,
             elapsed_time,
             mouse_pos,
         );
-        self.targets = Some(targets);
-        self.readback_targets()
+        self.queue.submit(Some(encoder.finish()));
+        self.offscreen_targets.insert(key, entry);
+        self.readback_targets(key)
     }
 }
 
@@ -2258,9 +2474,12 @@ fn render_scene_3d_software(
             let shade = if is_basic {
                 base_color
             } else {
-                let n = (v0.1 + v1.1 + v2.1).normalize_or_zero();
+                let mut n = (v0.1 + v1.1 + v2.1).normalize_or_zero();
                 let wp = (v0.0 + v1.0 + v2.0) / 3.0;
                 let view_dir = (camera_pos - wp).normalize_or_zero();
+                if is_plane && n.dot(view_dir) < 0.0 {
+                    n = -n;
+                }
                 let mut lit = base_color * lights.ambient;
                 for (l_dir, l_col) in lights.dir_lights() {
                     let ndotl = n.dot(*l_dir).max(0.0);
@@ -2676,5 +2895,370 @@ fn fs_main() -> @location(0) vec4<f32> {
                 assert_color_close(pixel(&pixels_wgsl_b, x, y), expected_wgsl_b, "wgsl B pixel");
             }
         }
+    }
+
+    #[test]
+    fn parse_workgroup_size_x_ignores_comments() {
+        let with_line_comment = r#"
+// @workgroup_size(1)
+@compute @workgroup_size(32)
+fn main() {}
+"#;
+        assert_eq!(parse_workgroup_size_x(with_line_comment), 32);
+
+        let with_block_comment = r#"
+/* @workgroup_size(2) */
+@compute @workgroup_size(128, 1, 1)
+fn main() {}
+"#;
+        assert_eq!(parse_workgroup_size_x(with_block_comment), 128);
+
+        let with_nested_block_comment = r#"
+/* outer /* @workgroup_size(4) */ @workgroup_size(8) */
+@compute @workgroup_size( 16 )
+fn main() {}
+"#;
+        assert_eq!(parse_workgroup_size_x(with_nested_block_comment), 16);
+
+        let only_comment = "/* @workgroup_size(1) */\n// @workgroup_size(2)\nfn main() {}";
+        assert_eq!(parse_workgroup_size_x(only_comment), 64);
+    }
+
+    #[test]
+    fn evict_lru_before_frame_protects_current_frame_and_evicts_oldest() {
+        let mut map = HashMap::from([(1u32, 1u64), (2, 3), (3, 2), (4, 4)]);
+        // All entries from frame 4 stay protected.
+        evict_lru_before_frame(&mut map, 4, 2, 4, |&f| f);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&2));
+        assert!(map.contains_key(&4));
+        assert!(!map.contains_key(&1));
+        assert!(!map.contains_key(&3));
+
+        // When every entry was touched in the current frame, nothing is evicted.
+        let mut current_only = HashMap::from([(10u32, 5u64), (11, 5), (12, 5)]);
+        evict_lru_before_frame(&mut current_only, 3, 1, 5, |&f| f);
+        assert_eq!(current_only.len(), 3);
+    }
+
+    #[test]
+    fn mesh_cache_preserves_current_frame_entries_past_cap() {
+        let Some(mut ctx) = WgpuContext::try_init() else {
+            return;
+        };
+
+        ctx.begin_frame();
+        let total_same_frame = MAX_CACHED_MESHES + 10;
+        let mut keys = Vec::with_capacity(total_same_frame);
+        for i in 0..total_same_frame {
+            let geom = Geometry3D::Box {
+                width: 1.0 + i as f32 * 0.01,
+                height: 1.0,
+                depth: 1.0,
+            };
+            let key = ctx
+                .get_or_create_mesh_buffers(&geom, false)
+                .expect("box mesh buffers should be created");
+            keys.push(key);
+        }
+
+        assert_eq!(ctx.mesh_buffers.len(), total_same_frame);
+        for key in &keys {
+            assert!(
+                ctx.mesh_buffers.contains_key(key),
+                "mesh {key} from the current frame must not be evicted mid-frame"
+            );
+        }
+
+        // Next frame should evict older-frame entries down toward the cap target.
+        ctx.begin_frame();
+        let new_geom = Geometry3D::Box {
+            width: 99.0,
+            height: 1.0,
+            depth: 1.0,
+        };
+        let new_key = ctx
+            .get_or_create_mesh_buffers(&new_geom, false)
+            .expect("new mesh buffers should be created");
+        assert!(ctx.mesh_buffers.contains_key(&new_key));
+        assert!(
+            ctx.mesh_buffers.len() < total_same_frame,
+            "previous-frame mesh entries should be evicted once a new frame starts"
+        );
+    }
+
+    #[test]
+    fn compute_pipeline_cache_reuses_compiled_pipeline() {
+        let Some(ctx) = WgpuContext::try_init() else {
+            return;
+        };
+        let shader = r#"
+// @workgroup_size(1)
+@group(0) @binding(0)
+var<storage, read_write> data: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let idx = id.x;
+    if (idx < arrayLength(&data)) {
+        data[idx] = data[idx] * 3.0 - 2.0;
+    }
+}
+"#;
+        let input_a: Vec<f32> = (0..130).map(|i| i as f32).collect();
+        let out_a = ctx
+            .run_wgsl_compute(shader, "main", &input_a)
+            .expect("first compute dispatch should succeed");
+        for (inp, out) in input_a.iter().zip(out_a.iter()) {
+            assert!((out - (inp * 3.0 - 2.0)).abs() < 1e-4);
+        }
+        let first_stamp = {
+            let cache = ctx.compute_pipelines.lock().unwrap();
+            assert_eq!(cache.entries.len(), 1);
+            cache.entries.values().next().unwrap().last_used
+        };
+
+        let input_b: Vec<f32> = (0..64).map(|i| -0.5 * i as f32).collect();
+        let out_b = ctx
+            .run_wgsl_compute(shader, "main", &input_b)
+            .expect("second compute dispatch should hit cache and succeed");
+        for (inp, out) in input_b.iter().zip(out_b.iter()) {
+            assert!((out - (inp * 3.0 - 2.0)).abs() < 1e-4);
+        }
+        let second_stamp = {
+            let cache = ctx.compute_pipelines.lock().unwrap();
+            assert_eq!(cache.entries.len(), 1);
+            cache.entries.values().next().unwrap().last_used
+        };
+        assert!(second_stamp > first_stamp);
+    }
+
+    #[test]
+    fn offscreen_target_pool_reuses_differently_sized_targets() {
+        let Some(mut ctx) = WgpuContext::try_init() else {
+            return;
+        };
+        let scene = scene_with(
+            Color::rgb(12, 24, 36),
+            Geometry3D::Box {
+                width: 1.0,
+                height: 1.0,
+                depth: 1.0,
+            },
+            Color::rgb(200, 80, 60),
+        );
+
+        let _ = ctx.render_scene_3d(&scene, 64, 48, 0.0, (0.0, 0.0), OrbitState::default());
+        let first_frame_64x48 = ctx.offscreen_targets[&(64, 48)].last_used_frame;
+        assert_eq!(ctx.offscreen_targets.len(), 1);
+
+        let _ = ctx.render_scene_3d(&scene, 96, 32, 0.0, (0.0, 0.0), OrbitState::default());
+        assert_eq!(ctx.offscreen_targets.len(), 2);
+        assert!(ctx.offscreen_targets.contains_key(&(64, 48)));
+        assert!(ctx.offscreen_targets.contains_key(&(96, 32)));
+
+        let _ = ctx.render_scene_3d(&scene, 64, 48, 0.0, (0.0, 0.0), OrbitState::default());
+        assert_eq!(ctx.offscreen_targets.len(), 2);
+        assert!(ctx.offscreen_targets[&(64, 48)].last_used_frame > first_frame_64x48);
+    }
+
+    #[test]
+    fn double_sided_plane_lit_from_behind() {
+        let scene = Scene3D {
+            camera: Camera3D {
+                fov_deg: 45.0,
+                position: [0.0, 0.0, -5.0],
+                target: [0.0, 0.0, 0.0],
+            },
+            background: Color::rgb(0, 0, 0),
+            orbit_controls: false,
+            nodes: vec![
+                SceneObject::AmbientLight {
+                    color: Color::rgb(255, 255, 255),
+                    intensity: 0.0,
+                },
+                SceneObject::DirectionalLight {
+                    color: Color::rgb(255, 255, 255),
+                    intensity: 1.0,
+                    position: [0.0, 0.0, -5.0],
+                },
+                SceneObject::Mesh {
+                    geometry: Geometry3D::Plane {
+                        width: 4.0,
+                        height: 4.0,
+                    },
+                    material: Material3D::Standard {
+                        color: Color::rgb(220, 60, 60),
+                        roughness: 0.7,
+                        metalness: 0.0,
+                        wireframe: false,
+                    },
+                    position: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.0, 0.0, 0.0],
+                },
+            ],
+        };
+
+        let sw =
+            render_scene_3d_software(&scene, TEST_WIDTH, TEST_HEIGHT, 0.0, OrbitState::default());
+        let sw_center = pixel(&sw, TEST_WIDTH / 2, TEST_HEIGHT / 2);
+        assert!(
+            sw_center[0] > 120,
+            "software fallback back-facing plane should be lit, got {sw_center:?}"
+        );
+
+        let Some(mut ctx) = WgpuContext::try_init() else {
+            return;
+        };
+        let gpu = ctx.render_scene_3d(
+            &scene,
+            TEST_WIDTH,
+            TEST_HEIGHT,
+            0.0,
+            (0.0, 0.0),
+            OrbitState::default(),
+        );
+        let gpu_center = pixel(&gpu, TEST_WIDTH / 2, TEST_HEIGHT / 2);
+        assert!(
+            gpu_center[0] > 120,
+            "wgpu back-facing plane should be lit, got {gpu_center:?}"
+        );
+    }
+
+    #[test]
+    fn transparent_wgsl_program_preserves_alpha() {
+        let Some(mut ctx) = WgpuContext::try_init() else {
+            return;
+        };
+        let wgsl = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    return vec4<f32>(positions[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.8, 0.2, 0.4, 0.5);
+}
+"#;
+        let program = WgslProgram {
+            wgsl: wgsl.to_string(),
+            vertex_entry: "vs_main".to_string(),
+            fragment_entry: "fs_main".to_string(),
+            uniforms: Vec::new(),
+        };
+        let frame = ctx.render_wgsl_program(&program, TEST_WIDTH, TEST_HEIGHT, 0.0, (0.0, 0.0));
+        let center = pixel(&frame, TEST_WIDTH / 2, TEST_HEIGHT / 2);
+        assert_color_close(center, [204, 51, 102, 128], "transparent wgsl pixel");
+    }
+
+    #[test]
+    fn batched_custom_shader_mesh_uniforms_stay_isolated() {
+        let Some(mut ctx) = WgpuContext::try_init() else {
+            return;
+        };
+        let mesh_wgsl = r#"
+struct WgslUniforms {
+    time: f32,
+    width: f32,
+    height: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+};
+
+@group(0) @binding(0)
+var<uniform> u: WgslUniforms;
+
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(in: VertexIn) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(in.position.x * 0.5 + u.u2, in.position.y * 0.5, 0.5, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(u.u0, u.u1, 0.1, 1.0);
+}
+"#;
+        let scene = Scene3D {
+            background: Color::rgb(0, 0, 0),
+            orbit_controls: false,
+            nodes: vec![
+                SceneObject::Mesh {
+                    geometry: Geometry3D::Plane {
+                        width: 1.6,
+                        height: 2.0,
+                    },
+                    material: Material3D::Shader {
+                        wgsl: mesh_wgsl.to_string(),
+                        uniforms: vec![
+                            ("r".to_string(), 0.9),
+                            ("g".to_string(), 0.1),
+                            ("x".to_string(), -0.5),
+                        ],
+                    },
+                    position: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.0, 0.0, 0.0],
+                },
+                SceneObject::Mesh {
+                    geometry: Geometry3D::Plane {
+                        width: 1.6,
+                        height: 2.0,
+                    },
+                    material: Material3D::Shader {
+                        wgsl: mesh_wgsl.to_string(),
+                        uniforms: vec![
+                            ("r".to_string(), 0.1),
+                            ("g".to_string(), 0.9),
+                            ("x".to_string(), 0.5),
+                        ],
+                    },
+                    position: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.0, 0.0, 0.0],
+                },
+            ],
+            ..Scene3D::default()
+        };
+        let frame = ctx.render_scene_3d(
+            &scene,
+            TEST_WIDTH,
+            TEST_HEIGHT,
+            0.0,
+            (0.0, 0.0),
+            OrbitState::default(),
+        );
+        assert_color_close(
+            pixel(&frame, TEST_WIDTH / 4, TEST_HEIGHT / 2),
+            [230, 26, 26, 255],
+            "left custom-shader mesh",
+        );
+        assert_color_close(
+            pixel(&frame, (TEST_WIDTH * 3) / 4, TEST_HEIGHT / 2),
+            [26, 230, 26, 255],
+            "right custom-shader mesh",
+        );
     }
 }

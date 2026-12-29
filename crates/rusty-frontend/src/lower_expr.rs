@@ -8,8 +8,8 @@ use oxc_ast::ast::{
 };
 use oxc_span::GetSpan;
 use rusty_ir::{
-    ArrowBody, AssignOp, BinaryOp, Diagnostic, ExprIR, ObjectFieldIR, ParamIR, SpreadItem, StmtIR,
-    TemplatePart, TypeIR, UnaryOp,
+    ArrowBody, AssignOp, BinaryOp, Diagnostic, ExprIR, ObjectFieldIR, OptionalChainOp, ParamIR,
+    SpreadItem, StmtIR, TemplatePart, TypeIR, UnaryOp,
 };
 
 use crate::lower_types::{
@@ -22,6 +22,7 @@ pub struct ExprLowerer<'a, 'b> {
     pub source_file: &'a SourceFile<'a>,
     pub diagnostics: &'b mut Vec<Diagnostic>,
     shader_imports: Option<&'b HashMap<String, String>>,
+    keydown_param: Option<String>,
 }
 
 impl<'a, 'b> ExprLowerer<'a, 'b> {
@@ -30,12 +31,19 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             source_file,
             diagnostics,
             shader_imports: None,
+            keydown_param: None,
         }
     }
 
     /// Attach imported WGSL shader identifier mappings (`local_ident -> SHADER_CONST`).
     pub fn with_shader_imports(mut self, imports: &'b HashMap<String, String>) -> Self {
         self.shader_imports = Some(imports);
+        self
+    }
+
+    /// Recognize `<param>.key` as `ExprIR::EventTargetValue` while lowering an `onKeyDown` handler.
+    pub fn with_keydown_param(mut self, param: Option<String>) -> Self {
+        self.keydown_param = param;
         self
     }
 
@@ -119,6 +127,9 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                             AssignmentOperator::Assign => AssignOp::Assign,
                             AssignmentOperator::Addition => AssignOp::AddAssign,
                             AssignmentOperator::Subtraction => AssignOp::SubAssign,
+                            AssignmentOperator::Multiplication => AssignOp::MulAssign,
+                            AssignmentOperator::Division => AssignOp::DivAssign,
+                            AssignmentOperator::Remainder => AssignOp::ModAssign,
                             _ => AssignOp::Assign,
                         };
                         let target = self.lower_assignment_target(&assign.left);
@@ -183,11 +194,21 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 out.push(StmtIR::Return(value));
             }
             Statement::ThrowStatement(throw_stmt) => {
-                let source = self.source_file.slice_span(throw_stmt.span).to_string();
-                out.push(StmtIR::Expr(ExprIR::Unsupported {
-                    source,
-                    reason: "JavaScript throw statement".to_string(),
-                }));
+                let arg = unwrap_expr(&throw_stmt.argument);
+                let lowered = if let Expression::NewExpression(new_expr) = arg
+                    && let Expression::Identifier(id) = unwrap_expr(&new_expr.callee)
+                    && id.name == "Error"
+                {
+                    new_expr
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .map(|e| self.lower_expr(e))
+                        .unwrap_or_else(|| ExprIR::StringLit("Error".to_string()))
+                } else {
+                    self.lower_expr(arg)
+                };
+                out.push(StmtIR::Throw(lowered));
             }
             Statement::EmptyStatement(_) => {}
             other => {
@@ -251,7 +272,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 ExprIR::Ident(id.name.to_string())
             }
             Expression::StaticMemberExpression(member) => {
-                if is_event_target_value(member) {
+                if is_event_target_value(member) || self.is_keydown_event_key(member) {
                     return ExprIR::EventTargetValue;
                 }
                 if let Some(api_name) = match_browser_api_expr(expr) {
@@ -446,6 +467,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 ExprIR::Await(Box::new(self.lower_expr(&await_expr.argument)))
             }
             Expression::CallExpression(call) => self.lower_call(call),
+            Expression::ChainExpression(chain) => self.lower_chain_element(&chain.expression),
             Expression::NewExpression(new_expr) => {
                 let callee = Box::new(self.lower_expr(&new_expr.callee));
                 let args = self.lower_arguments(&new_expr.arguments);
@@ -463,6 +485,92 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 reason: "unsupported expression".to_string(),
             },
         }
+    }
+
+    fn lower_chain_element(&mut self, element: &ChainElement<'a>) -> ExprIR {
+        match element {
+            ChainElement::StaticMemberExpression(member) => ExprIR::OptionalChain {
+                object: Box::new(self.lower_chain_expr(&member.object)),
+                op: OptionalChainOp::Member(member.property.name.to_string()),
+            },
+            ChainElement::ComputedMemberExpression(member) => ExprIR::OptionalChain {
+                object: Box::new(self.lower_chain_expr(&member.object)),
+                op: OptionalChainOp::Index(Box::new(self.lower_expr(&member.expression))),
+            },
+            ChainElement::PrivateFieldExpression(field) => ExprIR::OptionalChain {
+                object: Box::new(self.lower_chain_expr(&field.object)),
+                op: OptionalChainOp::Member(field.field.name.to_string()),
+            },
+            ChainElement::CallExpression(call) => self.lower_chain_call(call),
+            ChainElement::TSNonNullExpression(nn) => self.lower_chain_expr(&nn.expression),
+        }
+    }
+
+    fn lower_chain_expr(&mut self, expr: &Expression<'a>) -> ExprIR {
+        let expr = unwrap_expr(expr);
+        match expr {
+            Expression::ChainExpression(chain) => self.lower_chain_element(&chain.expression),
+            Expression::StaticMemberExpression(member)
+                if member.optional || chain_has_optional(&member.object) =>
+            {
+                ExprIR::OptionalChain {
+                    object: Box::new(self.lower_chain_expr(&member.object)),
+                    op: OptionalChainOp::Member(member.property.name.to_string()),
+                }
+            }
+            Expression::ComputedMemberExpression(member)
+                if member.optional || chain_has_optional(&member.object) =>
+            {
+                ExprIR::OptionalChain {
+                    object: Box::new(self.lower_chain_expr(&member.object)),
+                    op: OptionalChainOp::Index(Box::new(self.lower_expr(&member.expression))),
+                }
+            }
+            Expression::PrivateFieldExpression(field)
+                if field.optional || chain_has_optional(&field.object) =>
+            {
+                ExprIR::OptionalChain {
+                    object: Box::new(self.lower_chain_expr(&field.object)),
+                    op: OptionalChainOp::Member(field.field.name.to_string()),
+                }
+            }
+            Expression::CallExpression(call)
+                if call.optional || chain_has_optional(&call.callee) =>
+            {
+                self.lower_chain_call(call)
+            }
+            other => self.lower_expr(other),
+        }
+    }
+
+    fn lower_chain_call(&mut self, call: &CallExpression<'a>) -> ExprIR {
+        let callee = unwrap_expr(&call.callee);
+        let args = self.lower_arguments(&call.arguments);
+        if let Expression::StaticMemberExpression(member) = callee
+            && !call.optional
+        {
+            return ExprIR::OptionalChain {
+                object: Box::new(self.lower_chain_expr(&member.object)),
+                op: OptionalChainOp::MethodCall {
+                    method: member.property.name.to_string(),
+                    args,
+                },
+            };
+        }
+        ExprIR::OptionalChain {
+            object: Box::new(self.lower_chain_expr(callee)),
+            op: OptionalChainOp::Call(args),
+        }
+    }
+
+    fn is_keydown_event_key(&self, member: &oxc_ast::ast::StaticMemberExpression<'_>) -> bool {
+        let Some(param) = self.keydown_param.as_deref() else {
+            return false;
+        };
+        if member.property.name != "key" {
+            return false;
+        }
+        matches!(unwrap_expr(&member.object), Expression::Identifier(id) if id.name == param)
     }
 
     fn lower_call(&mut self, call: &CallExpression<'a>) -> ExprIR {
@@ -720,12 +828,24 @@ fn is_event_target_value(member: &oxc_ast::ast::StaticMemberExpression<'_>) -> b
         return false;
     }
     if let Expression::StaticMemberExpression(target) = unwrap_expr(&member.object)
-        && target.property.name == "target"
+        && matches!(target.property.name.as_str(), "target" | "currentTarget")
         && let Expression::Identifier(ev) = unwrap_expr(&target.object)
     {
         return matches!(ev.name.as_str(), "e" | "ev" | "event" | "evt");
     }
     false
+}
+
+fn chain_has_optional(expr: &Expression<'_>) -> bool {
+    let expr = unwrap_expr(expr);
+    match expr {
+        Expression::ChainExpression(_) => true,
+        Expression::StaticMemberExpression(m) => m.optional || chain_has_optional(&m.object),
+        Expression::ComputedMemberExpression(m) => m.optional || chain_has_optional(&m.object),
+        Expression::PrivateFieldExpression(f) => f.optional || chain_has_optional(&f.object),
+        Expression::CallExpression(c) => c.optional || chain_has_optional(&c.callee),
+        _ => false,
+    }
 }
 
 fn is_browser_api_root(ident: &str) -> bool {
@@ -822,7 +942,7 @@ fn stmt_contains_async(stmt: &StmtIR) -> bool {
             expr_contains_async(target) || expr_contains_async(value)
         }
         StmtIR::Expr(e) => expr_contains_async(e),
-        StmtIR::Return(Some(e)) => expr_contains_async(e),
+        StmtIR::Return(Some(e)) | StmtIR::Throw(e) => expr_contains_async(e),
         StmtIR::If {
             test,
             consequent,
@@ -878,6 +998,16 @@ pub fn expr_contains_async(expr: &ExprIR) -> bool {
         }
         ExprIR::MethodCall { receiver, args, .. } => {
             expr_contains_async(receiver) || args.iter().any(expr_contains_async)
+        }
+        ExprIR::OptionalChain { object, op } => {
+            expr_contains_async(object)
+                || match op {
+                    OptionalChainOp::Member(_) => false,
+                    OptionalChainOp::Index(idx) => expr_contains_async(idx),
+                    OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                        args.iter().any(expr_contains_async)
+                    }
+                }
         }
         ExprIR::ArrowFn { body, is_async, .. } => {
             *is_async

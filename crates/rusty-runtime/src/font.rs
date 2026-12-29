@@ -1,7 +1,19 @@
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use rusty_style::FontWeight;
+
+const MAX_FONT_CACHE_ENTRIES: usize = 4096;
+
+type GlyphCacheKey = (bool, char, u32);
+type CachedGlyph = (Metrics, Arc<[u8]>);
+
+#[derive(Default)]
+struct FontCaches {
+    glyphs: HashMap<GlyphCacheKey, CachedGlyph>,
+    advances: HashMap<GlyphCacheKey, f32>,
+}
 
 /// Cached system sans-serif fonts (normal + optional bold) with a built-in 5x7 ASCII bitmap
 /// fallback so headless CI environments always measure and render visible text.
@@ -9,6 +21,7 @@ use rusty_style::FontWeight;
 pub struct FontEngine {
     regular: Option<Arc<Font>>,
     bold: Option<Arc<Font>>,
+    caches: Arc<Mutex<FontCaches>>,
 }
 
 struct CachedFonts {
@@ -91,6 +104,7 @@ impl FontEngine {
         Self {
             regular: cached.regular.clone(),
             bold: cached.bold.clone(),
+            caches: Arc::new(Mutex::new(FontCaches::default())),
         }
     }
 
@@ -100,6 +114,7 @@ impl FontEngine {
         Self {
             regular: None,
             bold: None,
+            caches: Arc::new(Mutex::new(FontCaches::default())),
         }
     }
 
@@ -116,6 +131,15 @@ impl FontEngine {
         self.regular.as_deref()
     }
 
+    fn font_cache_key(&self, weight: FontWeight) -> Option<(&Font, bool)> {
+        if weight.numeric() >= 600
+            && let Some(ref b) = self.bold
+        {
+            return Some((b.as_ref(), true));
+        }
+        self.regular.as_deref().map(|f| (f, false))
+    }
+
     pub fn is_faux_bold(&self, weight: FontWeight) -> bool {
         weight.numeric() >= 600 && self.bold.is_none()
     }
@@ -127,6 +151,62 @@ impl FontEngine {
             Some(lh) if lh > 4.0 => lh,
             _ => (font_size * 1.35).ceil(),
         }
+    }
+
+    /// Rasterize each character in `text` through the bounded glyph cache, calling `f`
+    /// with `(ch, metrics, coverage_bitmap)`. Returns `false` if no system font is available
+    /// and the caller should fall back to the built-in 5x7 bitmap font.
+    pub(crate) fn with_rasterized_glyphs<F>(
+        &self,
+        text: &str,
+        scaled_size: f32,
+        weight: FontWeight,
+        mut f: F,
+    ) -> bool
+    where
+        F: FnMut(char, Metrics, &[u8]),
+    {
+        let Some((font, is_bold)) = self.font_cache_key(weight) else {
+            return false;
+        };
+        let size_key = (scaled_size.max(1.0) * 4.0).round() as u32;
+        let quantized_size = (size_key as f32 * 0.25).max(1.0);
+        let mut guard = self.caches.lock().expect("font cache mutex poisoned");
+        for ch in text.chars() {
+            let key = (is_bold, ch, size_key);
+            if !guard.glyphs.contains_key(&key) {
+                if guard.glyphs.len() >= MAX_FONT_CACHE_ENTRIES {
+                    guard.glyphs.clear();
+                }
+                let (metrics, bitmap) = font.rasterize(ch, quantized_size);
+                guard.glyphs.insert(key, (metrics, Arc::from(bitmap)));
+            }
+            if let Some((metrics, bitmap)) = guard.glyphs.get(&key) {
+                f(ch, *metrics, bitmap.as_ref());
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn cached_char_advance(
+        font: &Font,
+        is_bold: bool,
+        size_key: u32,
+        quantized_size: f32,
+        advances: &mut HashMap<(bool, char, u32), f32>,
+        ch: char,
+    ) -> f32 {
+        let key = (is_bold, ch, size_key);
+        if let Some(&adv) = advances.get(&key) {
+            return adv;
+        }
+        if advances.len() >= MAX_FONT_CACHE_ENTRIES {
+            advances.clear();
+        }
+        let adv = font.metrics(ch, quantized_size).advance_width;
+        advances.insert(key, adv);
+        adv
     }
 
     /// Measure the advance width of a single line of text in logical pixels.
@@ -141,11 +221,21 @@ impl FontEngine {
             return 0.0;
         }
         let font_size = font_size.max(1.0);
-        if let Some(font) = self.select_font(weight) {
+        if let Some((font, is_bold)) = self.font_cache_key(weight) {
+            let size_key = (font_size * 4.0).round() as u32;
+            let quantized_size = (size_key as f32 * 0.25).max(1.0);
+            let mut guard = self.caches.lock().expect("font cache mutex poisoned");
             let mut width = 0.0f32;
             let mut count = 0usize;
             for ch in text.chars() {
-                width += font.metrics(ch, font_size).advance_width;
+                width += Self::cached_char_advance(
+                    font,
+                    is_bold,
+                    size_key,
+                    quantized_size,
+                    &mut guard.advances,
+                    ch,
+                );
                 count += 1;
             }
             if count > 1 {
@@ -165,7 +255,8 @@ impl FontEngine {
         }
     }
 
-    /// Wrap `text` against an optional maximum width, preserving explicit `\n` breaks.
+    /// Wrap `text` against an optional maximum width in O(n), preserving explicit `\n` breaks
+    /// and breaking overly long words at character boundaries.
     pub fn wrap_text(
         &self,
         text: &str,
@@ -181,7 +272,32 @@ impl FontEngine {
             return text.split('\n').map(str::to_string).collect();
         };
         let limit = limit.max(1.0);
+        let font_size = font_size.max(1.0);
 
+        let font_info = self.font_cache_key(weight);
+        let size_key = (font_size * 4.0).round() as u32;
+        let quantized_size = (size_key as f32 * 0.25).max(1.0);
+        let bitmap_adv = 6.0 * bitmap_cell_scale(font_size);
+        let mut guard = font_info
+            .is_some()
+            .then(|| self.caches.lock().expect("font cache mutex poisoned"));
+
+        let mut char_adv = |ch: char| -> f32 {
+            if let (Some((font, is_bold)), Some(caches)) = (font_info, guard.as_deref_mut()) {
+                Self::cached_char_advance(
+                    font,
+                    is_bold,
+                    size_key,
+                    quantized_size,
+                    &mut caches.advances,
+                    ch,
+                )
+            } else {
+                bitmap_adv
+            }
+        };
+
+        let space_w = char_adv(' ');
         let mut lines = Vec::new();
         for paragraph in text.split('\n') {
             if paragraph.is_empty() {
@@ -190,25 +306,200 @@ impl FontEngine {
             }
 
             let mut current = String::new();
+            let mut current_w = 0.0f32;
+            let mut saw_word = false;
+
             for word in paragraph.split_whitespace() {
+                saw_word = true;
+                let mut word_w = 0.0f32;
+                for (word_chars, ch) in word.chars().enumerate() {
+                    if word_chars > 0 {
+                        word_w += letter_spacing;
+                    }
+                    word_w += char_adv(ch);
+                }
+
                 if current.is_empty() {
-                    current.push_str(word);
+                    if word_w <= limit {
+                        current.push_str(word);
+                        current_w = word_w;
+                    } else {
+                        push_broken_word(
+                            word,
+                            limit,
+                            letter_spacing,
+                            &mut char_adv,
+                            &mut lines,
+                            &mut current,
+                            &mut current_w,
+                        );
+                    }
                 } else {
-                    let candidate = format!("{current} {word}");
-                    if self.measure_line(&candidate, font_size, weight, letter_spacing) <= limit {
-                        current = candidate;
+                    let candidate_w =
+                        current_w + letter_spacing + space_w + letter_spacing + word_w;
+                    if candidate_w <= limit {
+                        current.push(' ');
+                        current.push_str(word);
+                        current_w = candidate_w;
                     } else {
                         lines.push(std::mem::take(&mut current));
-                        current.push_str(word);
+                        current_w = 0.0;
+                        if word_w <= limit {
+                            current.push_str(word);
+                            current_w = word_w;
+                        } else {
+                            push_broken_word(
+                                word,
+                                limit,
+                                letter_spacing,
+                                &mut char_adv,
+                                &mut lines,
+                                &mut current,
+                                &mut current_w,
+                            );
+                        }
                     }
                 }
             }
             if !current.is_empty() {
                 lines.push(current);
-            } else if paragraph.chars().all(char::is_whitespace) {
+            } else if !saw_word {
                 lines.push(String::new());
             }
         }
+        lines
+    }
+
+    /// Wrap text for editable controls (`<textarea>`), preserving explicit `\n` breaks,
+    /// whitespace, and returning `(start_char_index, line_text)` pairs so caret indices map
+    /// accurately across wrapped lines.
+    pub(crate) fn wrap_preserved_lines(
+        &self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        letter_spacing: f32,
+        max_width: f32,
+    ) -> Vec<(usize, String)> {
+        if text.is_empty() {
+            return vec![(0, String::new())];
+        }
+        let limit = max_width.max(1.0);
+        let font_size = font_size.max(1.0);
+
+        let font_info = self.font_cache_key(weight);
+        let size_key = (font_size * 4.0).round() as u32;
+        let quantized_size = (size_key as f32 * 0.25).max(1.0);
+        let bitmap_adv = 6.0 * bitmap_cell_scale(font_size);
+        let mut guard = font_info
+            .is_some()
+            .then(|| self.caches.lock().expect("font cache mutex poisoned"));
+
+        let mut char_adv = |ch: char| -> f32 {
+            if let (Some((font, is_bold)), Some(caches)) = (font_info, guard.as_deref_mut()) {
+                Self::cached_char_advance(
+                    font,
+                    is_bold,
+                    size_key,
+                    quantized_size,
+                    &mut caches.advances,
+                    ch,
+                )
+            } else {
+                bitmap_adv
+            }
+        };
+
+        let mut lines = Vec::new();
+        let mut char_offset = 0usize;
+
+        for paragraph in text.split('\n') {
+            if paragraph.is_empty() {
+                lines.push((char_offset, String::new()));
+                char_offset += 1;
+                continue;
+            }
+
+            let mut current = String::new();
+            let mut current_start = char_offset;
+            let mut current_w = 0.0f32;
+            let mut current_len = 0usize;
+
+            let mut idx = 0usize;
+            let bytes = paragraph;
+            let mut chars = bytes.char_indices().peekable();
+            while let Some((start_b, first_ch)) = chars.next() {
+                let is_ws = first_ch.is_whitespace();
+                let mut end_b = start_b + first_ch.len_utf8();
+                let mut tok_chars = 1usize;
+                let mut tok_w = char_adv(first_ch);
+
+                while let Some(&(_, next_ch)) = chars.peek() {
+                    if next_ch.is_whitespace() != is_ws {
+                        break;
+                    }
+                    let (nb, ch) = chars.next().expect("peeked char must exist");
+                    end_b = nb + ch.len_utf8();
+                    tok_w += letter_spacing + char_adv(ch);
+                    tok_chars += 1;
+                }
+
+                let token = &paragraph[start_b..end_b];
+                let tok_start = char_offset + idx;
+                idx += tok_chars;
+
+                let added_w = if current.is_empty() {
+                    tok_w
+                } else {
+                    current_w + letter_spacing + tok_w
+                };
+
+                if added_w <= limit {
+                    current.push_str(token);
+                    current_w = added_w;
+                    current_len += tok_chars;
+                } else {
+                    if !current.is_empty() {
+                        lines.push((current_start, std::mem::take(&mut current)));
+                        current_start = tok_start;
+                        current_w = 0.0;
+                        current_len = 0;
+                    }
+                    if tok_w <= limit {
+                        current.push_str(token);
+                        current_w = tok_w;
+                        current_len = tok_chars;
+                    } else {
+                        for ch in token.chars() {
+                            let cw = char_adv(ch);
+                            let next_w = if current.is_empty() {
+                                cw
+                            } else {
+                                current_w + letter_spacing + cw
+                            };
+                            if !current.is_empty() && next_w > limit {
+                                let next_start = current_start + current_len;
+                                lines.push((current_start, std::mem::take(&mut current)));
+                                current_start = next_start;
+                                current_w = 0.0;
+                                current_len = 0;
+                            }
+                            if current.is_empty() {
+                                current_w = cw;
+                            } else {
+                                current_w += letter_spacing + cw;
+                            }
+                            current.push(ch);
+                            current_len += 1;
+                        }
+                    }
+                }
+            }
+
+            lines.push((current_start, current));
+            char_offset += idx + 1;
+        }
+
         lines
     }
 
@@ -254,6 +545,35 @@ impl FontEngine {
 
 pub(crate) fn bitmap_cell_scale(font_size: f32) -> f32 {
     (font_size / 8.0).max(1.0)
+}
+
+fn push_broken_word(
+    word: &str,
+    limit: f32,
+    letter_spacing: f32,
+    char_adv: &mut impl FnMut(char) -> f32,
+    lines: &mut Vec<String>,
+    current: &mut String,
+    current_w: &mut f32,
+) {
+    for ch in word.chars() {
+        let cw = char_adv(ch);
+        let next_w = if current.is_empty() {
+            cw
+        } else {
+            *current_w + letter_spacing + cw
+        };
+        if !current.is_empty() && next_w > limit {
+            lines.push(std::mem::take(current));
+            *current_w = 0.0;
+        }
+        if current.is_empty() {
+            *current_w = cw;
+        } else {
+            *current_w += letter_spacing + cw;
+        }
+        current.push(ch);
+    }
 }
 
 /// 5x7 monochrome bitmap glyph (7 rows, bits 4..0 represent columns 0..4 left-to-right).
@@ -355,5 +675,70 @@ pub(crate) fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
         '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
         '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
         _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_text_preserves_newlines_and_breaks_long_words() {
+        let engine = FontEngine::bitmap_only();
+        // Bitmap font at size 8 has cell=1 -> 6px per char.
+        // max_width = 24.0 fits 4 chars per line.
+        let lines = engine.wrap_text("abcdefghij\n\nxy", 8.0, FontWeight::Normal, 0.0, Some(24.0));
+        assert_eq!(lines, vec!["abcd", "efgh", "ij", "", "xy"]);
+    }
+
+    #[test]
+    fn wrap_text_matches_incremental_letter_spacing() {
+        let engine = FontEngine::bitmap_only();
+        // With font_size=8, char_adv=6.0, letter_spacing=2.0:
+        // "ab cd" = 5*6 + 4*2 = 38.0 -> fits in 38, wraps at 37.
+        assert_eq!(
+            engine.wrap_text("ab cd", 8.0, FontWeight::Normal, 2.0, Some(38.0)),
+            vec!["ab cd"]
+        );
+        assert_eq!(
+            engine.wrap_text("ab cd", 8.0, FontWeight::Normal, 2.0, Some(37.0)),
+            vec!["ab", "cd"]
+        );
+    }
+
+    #[test]
+    fn wrap_preserved_lines_tracks_char_offsets() {
+        let engine = FontEngine::bitmap_only();
+        // max_width=24 -> 4 chars per line.
+        let lines =
+            engine.wrap_preserved_lines("hi there\n\nabcdef", 8.0, FontWeight::Normal, 0.0, 24.0);
+        assert_eq!(
+            lines,
+            vec![
+                (0, "hi ".to_string()),
+                (3, "ther".to_string()),
+                (7, "e".to_string()),
+                (9, String::new()),
+                (10, "abcd".to_string()),
+                (14, "ef".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn glyph_cache_is_populated_and_reused() {
+        let engine = FontEngine::new();
+        if !engine.has_system_font() {
+            return;
+        }
+        let mut count = 0usize;
+        assert!(
+            engine.with_rasterized_glyphs("aba", 16.0, FontWeight::Normal, |_, _, _| {
+                count += 1;
+            })
+        );
+        assert_eq!(count, 3);
+        let cache_len = engine.caches.lock().unwrap().glyphs.len();
+        assert_eq!(cache_len, 2);
     }
 }

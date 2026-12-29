@@ -649,9 +649,9 @@ fn lower_component_var<'a>(
 
     // Check hook calls: useState, useMemo, useCallback, useRef, useNavigate, useParams, useLocation
     if let Expression::CallExpression(call) = unwrapped
-        && let Expression::Identifier(callee_id) = unwrap_expr(&call.callee)
+        && let Some((hook_name, is_react_ns)) = extract_hook_name(&call.callee)
     {
-        match callee_id.name.as_str() {
+        match hook_name {
             "useState" => {
                 if let BindingPatternKind::ArrayPattern(arr) = &declarator.id.kind {
                     let (state_var, setter_var) = extract_state_pair(arr);
@@ -669,7 +669,7 @@ fn lower_component_var<'a>(
                         .map(|e| expr_lowerer.lower_expr(e))
                         .unwrap_or(ExprIR::NullLit);
                     let value_type =
-                        explicit_ty.unwrap_or_else(|| infer_type_from_expr(&initial, type_env));
+                        explicit_ty.unwrap_or_else(|| infer_hook_state_type(&initial, type_env));
                     type_env.insert(state_var.clone(), value_type.clone());
                     hooks.push(HookIR::UseState {
                         state_var,
@@ -696,7 +696,7 @@ fn lower_component_var<'a>(
                         .map(|e| expr_lowerer.lower_expr(e))
                         .unwrap_or(ExprIR::NullLit);
                     let value_type =
-                        explicit_ty.unwrap_or_else(|| infer_type_from_expr(&initial, type_env));
+                        explicit_ty.unwrap_or_else(|| infer_hook_state_type(&initial, type_env));
                     type_env.insert(var_name.clone(), value_type.clone());
                     hooks.push(HookIR::UseRef {
                         var_name,
@@ -760,19 +760,19 @@ fn lower_component_var<'a>(
                     return;
                 }
             }
-            "useNavigate" => {
+            "useNavigate" if !is_react_ns => {
                 if let Some(var_name) = binding_ident_name(&declarator.id) {
                     hooks.push(HookIR::UseNavigate { var_name });
                     return;
                 }
             }
-            "useParams" => {
+            "useParams" if !is_react_ns => {
                 if let Some(var_name) = binding_ident_name(&declarator.id) {
                     hooks.push(HookIR::UseParams { var_name });
                     return;
                 }
             }
-            "useLocation" => {
+            "useLocation" if !is_react_ns => {
                 if let Some(var_name) = binding_ident_name(&declarator.id) {
                     hooks.push(HookIR::UseLocation { var_name });
                     return;
@@ -845,11 +845,9 @@ fn try_lower_standalone_hook<'a>(
     let Expression::CallExpression(call) = unwrap_expr(expr) else {
         return None;
     };
-    let Expression::Identifier(id) = unwrap_expr(&call.callee) else {
-        return None;
-    };
+    let (hook_name, is_react_ns) = extract_hook_name(&call.callee)?;
 
-    match id.name.as_str() {
+    match hook_name {
         "useEffect" => {
             let cb = call.arguments.first()?.as_expression()?;
             let mut expr_lowerer =
@@ -879,7 +877,7 @@ fn try_lower_standalone_hook<'a>(
                 is_async,
             })
         }
-        "useFrame" => {
+        "useFrame" if !is_react_ns => {
             let cb = call.arguments.first()?.as_expression()?;
             let mut expr_lowerer =
                 ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
@@ -914,6 +912,31 @@ fn try_lower_standalone_hook<'a>(
             })
         }
         _ => None,
+    }
+}
+
+fn extract_hook_name<'e, 'a>(expr: &'e Expression<'a>) -> Option<(&'e str, bool)> {
+    match unwrap_expr(expr) {
+        Expression::Identifier(id) => Some((id.name.as_str(), false)),
+        Expression::StaticMemberExpression(member) => {
+            if let Expression::Identifier(obj) = unwrap_expr(&member.object)
+                && obj.name == "React"
+            {
+                Some((member.property.name.as_str(), true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn infer_hook_state_type(initial: &ExprIR, type_env: &HashMap<String, TypeIR>) -> TypeIR {
+    let inferred = infer_type_from_expr(initial, type_env);
+    if inferred == TypeIR::Null {
+        TypeIR::Option(Box::new(TypeIR::JsonValue))
+    } else {
+        inferred
     }
 }
 

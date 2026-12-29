@@ -198,8 +198,41 @@ pub fn dynamic_style_field(prop: &str, expr: &str) -> Option<String> {
         "maxHeight" | "max-height" => {
             Some(format!("max_height: Some(Dimension::Px(({expr}) as f32))"))
         }
+        "color" => Some(format!("color: parse_color(&format!(\"{{}}\", {expr}))")),
+        "backgroundColor" | "background-color" => Some(format!(
+            "background_color: parse_color(&format!(\"{{}}\", {expr}))"
+        )),
+        "borderColor" | "border-color" => Some(format!(
+            "border_color: parse_color(&format!(\"{{}}\", {expr}))"
+        )),
+        "fontWeight" | "font-weight" => Some(format!(
+            "font_weight: match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"normal\" | \"400\" => Some(FontWeight::Normal), \"medium\" | \"500\" => Some(FontWeight::Medium), \"semibold\" | \"600\" => Some(FontWeight::SemiBold), \"bold\" | \"700\" => Some(FontWeight::Bold), other => other.parse::<u16>().ok().map(FontWeight::Custom) }}"
+        )),
+        "display" => Some(format!(
+            "display: match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"flex\" => Some(Display::Flex), \"grid\" => Some(Display::Grid), \"block\" => Some(Display::Block), \"inline\" => Some(Display::Inline), \"none\" => Some(Display::None), _ => None }}"
+        )),
+        "cursor" => Some(format!(
+            "cursor: match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"default\" => Some(Cursor::Default), \"pointer\" => Some(Cursor::Pointer), \"text\" => Some(Cursor::Text), \"not-allowed\" => Some(Cursor::NotAllowed), _ => None }}"
+        )),
+        "overflow" => {
+            let overflow_expr = overflow_match_expr(expr);
+            Some(format!(
+                "overflow_x: {overflow_expr}, overflow_y: {overflow_expr}"
+            ))
+        }
+        "overflowX" | "overflow-x" => Some(format!("overflow_x: {}", overflow_match_expr(expr))),
+        "overflowY" | "overflow-y" => Some(format!("overflow_y: {}", overflow_match_expr(expr))),
+        "textDecoration" | "text-decoration" => Some(format!(
+            "text_decoration_line_through: Some(format!(\"{{}}\", {expr}).contains(\"line-through\")), text_decoration_underline: Some(format!(\"{{}}\", {expr}).contains(\"underline\"))"
+        )),
         _ => None,
     }
+}
+
+fn overflow_match_expr(expr: &str) -> String {
+    format!(
+        "match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"visible\" => Some(Overflow::Visible), \"hidden\" => Some(Overflow::Hidden), \"scroll\" | \"auto\" => Some(Overflow::Scroll), _ => None }}"
+    )
 }
 
 pub(crate) fn emit_color(c: Color) -> String {

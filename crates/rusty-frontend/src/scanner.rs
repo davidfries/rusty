@@ -56,7 +56,9 @@ pub fn scan_project(project_dir: &Path) -> Result<ScannedProject> {
             css_files.push((rel, path.to_path_buf()));
         } else if ext_lower == "wgsl" {
             wgsl_paths.push((rel, path.to_path_buf()));
-        } else if SOURCE_EXTS.contains(&ext_lower.as_str()) {
+        } else if SOURCE_EXTS.contains(&ext_lower.as_str())
+            && !rel.to_ascii_lowercase().ends_with(".d.ts")
+        {
             source_files.push((rel, path.to_path_buf()));
         }
     }

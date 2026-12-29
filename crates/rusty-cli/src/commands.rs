@@ -7,7 +7,9 @@ use rusty_codegen::{CodegenOptions, generate_project};
 use rusty_frontend::parse_project;
 use rusty_ir::PortabilityReport;
 
-use crate::format::{Palette, format_init_summary, format_port_summary, format_portability_report};
+use crate::format::{
+    Palette, format_init_summary, format_port_summary_inner, format_portability_report,
+};
 use crate::scaffold::scaffold_project;
 
 /// Options for `rusty check`.
@@ -146,15 +148,20 @@ pub fn run_port(opts: &PortOptions) -> Result<PortOutcome> {
 
 /// Execute `rusty port` and print a summary to stdout.
 pub fn exec_port(opts: &PortOptions) -> Result<()> {
+    exec_port_with_footer(opts, true)
+}
+
+fn exec_port_with_footer(opts: &PortOptions, show_next_steps: bool) -> Result<()> {
     let outcome = run_port(opts)?;
     println!(
         "{}",
-        format_port_summary(
+        format_port_summary_inner(
             &outcome.report,
             outcome.generated_files.len(),
             &opts.output,
             opts.dump_ir.as_deref(),
             Palette::auto_enabled(),
+            show_next_steps,
         )
     );
     Ok(())
@@ -171,7 +178,7 @@ pub fn exec_cargo(subcommand: &str, opts: &CargoOptions) -> Result<()> {
         height: defaults.window_height,
         dump_ir: None,
     };
-    exec_port(&port_opts)?;
+    exec_port_with_footer(&port_opts, false)?;
 
     let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo_bin);

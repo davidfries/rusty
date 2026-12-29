@@ -10,11 +10,11 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::AppConfig;
-use crate::gpu::{GpuSurface, GpuWindowPresenter};
+use crate::gpu::{GpuSurface, GpuWindowPresenter, OrbitState};
 use crate::hooks::{Cx, HookStore};
 use crate::layout::{LayoutTree, compute_layout};
 use crate::renderer::{GpuViewportLayer, InteractionState, Renderer, SkiaSoftwareRenderer};
@@ -47,6 +47,8 @@ enum DesktopBackend {
 /// Softbuffer does not block on vsync, so its animation loop is paced at 60 Hz
 /// with a drift-free deadline schedule.
 const SOFTBUFFER_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+const MAX_RENDER_SETTLE_PASSES: usize = 16;
+const MAX_CONSECUTIVE_PRESENT_ERRORS: u32 = 5;
 
 /// Desktop windowing and event-dispatch backend powered by `winit` 0.30,
 /// native `wgpu::Surface` presentation, and `softbuffer` 0.4 fallback.
@@ -63,14 +65,18 @@ pub struct DesktopPlatform<F> {
     interaction: InteractionState,
     cursor_logical: (f32, f32),
     scale_factor: f32,
+    modifiers: ModifiersState,
     last_frame: Instant,
     softbuffer_next_tick: Instant,
     redraw_pending: bool,
     occluded: bool,
     minimized: bool,
     dragging_orbit: bool,
+    active_orbit_node: Option<usize>,
     last_drag_pos: (f32, f32),
     uncontrolled_values: HashMap<String, String>,
+    cursor_positions: HashMap<String, usize>,
+    consecutive_present_errors: u32,
     event_loop: Option<EventLoop<UserEvent>>,
     proxy: Option<EventLoopProxy<UserEvent>>,
     fatal_error: Option<anyhow::Error>,
@@ -106,14 +112,18 @@ where
             interaction: InteractionState::default(),
             cursor_logical: (0.0, 0.0),
             scale_factor: 1.0,
+            modifiers: ModifiersState::empty(),
             last_frame: Instant::now(),
             softbuffer_next_tick: Instant::now() + SOFTBUFFER_FRAME_INTERVAL,
             redraw_pending: false,
             occluded: false,
             minimized: false,
             dragging_orbit: false,
+            active_orbit_node: None,
             last_drag_pos: (0.0, 0.0),
             uncontrolled_values: HashMap::new(),
+            cursor_positions: HashMap::new(),
+            consecutive_present_errors: 0,
             event_loop: Some(event_loop),
             proxy: Some(proxy),
             fatal_error: None,
@@ -134,7 +144,9 @@ where
     }
 
     fn should_animate(&self) -> bool {
-        self.is_animated() && !self.is_suspended()
+        self.is_animated()
+            && !self.is_suspended()
+            && self.consecutive_present_errors < MAX_CONSECUTIVE_PRESENT_ERRORS
     }
 
     fn request_redraw(&mut self) {
@@ -178,32 +190,70 @@ where
         self.interaction.elapsed_time = self.store.elapsed_time();
     }
 
-    fn is_over_orbit_canvas(&self, x: f32, y: f32) -> bool {
-        let Some(ref tree) = self.tree else {
-            return false;
-        };
+    fn orbit_canvas_at(&self, x: f32, y: f32) -> Option<usize> {
+        let tree = self.tree.as_ref()?;
         let mut cur = tree.hit_test(x, y, self.interaction.scroll_y);
         while let Some(id) = cur {
             let node = &tree.nodes[id];
             if let Some(GpuSurface::Scene3D(ref scene)) = node.gpu_surface {
-                return scene.orbit_controls;
+                return scene.orbit_controls.then_some(id);
             }
             cur = node.parent;
         }
-        false
+        None
     }
 
     fn rebuild_layout(&mut self) {
         let logical_w = (self.renderer.width() as f32 / self.scale_factor).max(1.0);
         let logical_h = (self.renderer.height() as f32 / self.scale_factor).max(1.0);
 
-        self.store.take_dirty();
-        let vnode = self.store.render_and_flush(&self.root);
+        let mut vnode = VNode::Empty;
+        for _ in 0..MAX_RENDER_SETTLE_PASSES {
+            self.store.take_dirty();
+            vnode = self.store.render_and_flush(&self.root);
+            if !self.store.is_dirty() {
+                break;
+            }
+        }
         let tree = compute_layout(&vnode, logical_w, logical_h, self.renderer.font_engine());
+
+        self.uncontrolled_values.retain(|fk, _| {
+            tree.nodes
+                .iter()
+                .any(|n| n.is_input() && n.input_value.is_none() && &n.focus_key == fk)
+        });
+        self.cursor_positions.retain(|fk, pos| {
+            let Some(node) = tree
+                .nodes
+                .iter()
+                .find(|n| n.is_input() && &n.focus_key == fk)
+            else {
+                return false;
+            };
+            if let Some(ref val) = node.input_value {
+                *pos = (*pos).min(val.chars().count());
+            } else if let Some(val) = self.uncontrolled_values.get(fk) {
+                *pos = (*pos).min(val.chars().count());
+            } else {
+                *pos = 0;
+            }
+            true
+        });
+        if let Some(ref fk) = self.interaction.focused_key {
+            self.interaction.caret_pos = self.cursor_positions.get(fk).copied();
+        } else {
+            self.interaction.caret_pos = None;
+            self.interaction.selection_all = false;
+        }
+
+        let prev_scroll = self.interaction.scroll_y;
         self.interaction.scroll_y = self.interaction.scroll_y.clamp(0.0, tree.max_scroll_y());
         self.interaction.elapsed_time = self.store.elapsed_time();
         self.tree = Some(tree);
         self.ui_dirty = true;
+        if (self.interaction.scroll_y - prev_scroll).abs() > 0.01 {
+            self.update_hover();
+        }
     }
 
     fn paint_and_present(&mut self) {
@@ -215,6 +265,7 @@ where
             return;
         };
 
+        let should_animate = self.should_animate();
         let w = self.renderer.width();
         let h = self.renderer.height();
         match self.backend.as_mut() {
@@ -226,7 +277,7 @@ where
                 } else {
                     None
                 };
-                if let Err(err) = presenter.present_frame(
+                match presenter.present_frame(
                     tree.background_color,
                     ui_upload,
                     w,
@@ -236,12 +287,29 @@ where
                     tree,
                     &self.interaction,
                 ) {
-                    eprintln!("[rusty-gpu] present_frame error: {err}");
+                    Ok(()) => {
+                        self.consecutive_present_errors = 0;
+                    }
+                    Err(err) => {
+                        self.consecutive_present_errors =
+                            self.consecutive_present_errors.saturating_add(1);
+                        if self.consecutive_present_errors <= MAX_CONSECUTIVE_PRESENT_ERRORS {
+                            eprintln!("[rusty-gpu] present_frame error: {err}");
+                        }
+                        if self.consecutive_present_errors == MAX_CONSECUTIVE_PRESENT_ERRORS {
+                            eprintln!(
+                                "[rusty-gpu] pausing automatic redraws after {} consecutive surface errors",
+                                self.consecutive_present_errors
+                            );
+                        }
+                    }
                 }
             }
             Some(DesktopBackend::Softbuffer { surface, last_size }) => {
-                self.renderer.render_frame(tree, &self.interaction);
-                self.ui_dirty = false;
+                if self.ui_dirty || should_animate {
+                    self.renderer.render_frame(tree, &self.interaction);
+                    self.ui_dirty = false;
+                }
                 if let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) {
                     let resized_ok = if *last_size != (w, h) {
                         if surface.resize(nw, nh).is_ok() {
@@ -254,9 +322,7 @@ where
                         true
                     };
                     if resized_ok && let Ok(mut buffer) = surface.buffer_mut() {
-                        let xrgb = self.renderer.pixels_xrgb_u32();
-                        let copy_len = buffer.len().min(xrgb.len());
-                        buffer[..copy_len].copy_from_slice(&xrgb[..copy_len]);
+                        self.renderer.write_pixels_xrgb_u32(&mut buffer);
                         let _ = buffer.present();
                     }
                 }
@@ -264,15 +330,13 @@ where
             None => {}
         }
 
-        if self.is_wgpu() && !self.is_suspended() {
+        if self.is_wgpu() && self.should_animate() {
             // Vsync-paced loop: one clock advance and one redraw request per
             // presented frame. The surface's FIFO/AutoVsync present blocks until
             // the next vblank, so this adapts to 60/120 Hz displays.
             self.advance_animation_clock();
-            if self.should_animate() {
-                self.request_redraw();
-                return;
-            }
+            self.request_redraw();
+            return;
         }
         if self.store.is_dirty() {
             self.request_redraw();
@@ -286,14 +350,7 @@ where
         let (x, y) = self.cursor_logical;
         let hit = tree.hit_test(x, y, self.interaction.scroll_y);
         let cursor = hit
-            .and_then(|id| tree.nodes.get(id))
-            .map(|n| {
-                if n.disabled {
-                    Cursor::NotAllowed
-                } else {
-                    n.inherited.cursor
-                }
-            })
+            .map(|id| resolved_cursor(tree, id))
             .unwrap_or(Cursor::Default);
 
         if let Some(ref window) = self.window {
@@ -313,6 +370,25 @@ where
         }
     }
 
+    fn input_char_len(&self, focus_key: &str) -> usize {
+        self.tree
+            .as_ref()
+            .and_then(|tree| {
+                tree.nodes
+                    .iter()
+                    .find(|n| !n.hidden && n.focus_key == focus_key)
+            })
+            .map(|node| {
+                node.input_value
+                    .as_deref()
+                    .or_else(|| self.uncontrolled_values.get(focus_key).map(String::as_str))
+                    .unwrap_or("")
+                    .chars()
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     fn handle_click(&mut self) {
         let (x, y) = self.cursor_logical;
         let (on_click, on_submit, next_focus) = {
@@ -324,6 +400,8 @@ where
             let Some(id) = interactive else {
                 let changed = self.interaction.focused_key.take().is_some();
                 if changed {
+                    self.interaction.caret_pos = None;
+                    self.interaction.selection_all = false;
                     self.ui_dirty = true;
                     self.request_redraw();
                 }
@@ -345,8 +423,16 @@ where
         };
 
         let focus_changed = self.interaction.focused_key != next_focus;
-        self.interaction.focused_key = next_focus;
+        self.interaction.focused_key = next_focus.clone();
         if focus_changed {
+            self.interaction.selection_all = false;
+            if let Some(ref fk) = next_focus {
+                let end = self.input_char_len(fk);
+                self.cursor_positions.insert(fk.clone(), end);
+                self.interaction.caret_pos = Some(end);
+            } else {
+                self.interaction.caret_pos = None;
+            }
             self.ui_dirty = true;
         }
 
@@ -361,25 +447,81 @@ where
         }
     }
 
+    fn cycle_focus(&mut self, reverse: bool) {
+        let focusables = match self.tree.as_ref() {
+            Some(tree) => collect_focusable_keys(tree),
+            None => return,
+        };
+        if focusables.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .interaction
+            .focused_key
+            .as_deref()
+            .and_then(|fk| focusables.iter().position(|k| k == fk))
+        {
+            Some(idx) if reverse => (idx + focusables.len() - 1) % focusables.len(),
+            Some(idx) => (idx + 1) % focusables.len(),
+            None if reverse => focusables.len() - 1,
+            None => 0,
+        };
+        let next_key = focusables[next_idx].clone();
+        let is_input = self
+            .tree
+            .as_ref()
+            .and_then(|tree| {
+                tree.nodes
+                    .iter()
+                    .find(|n| !n.hidden && n.focus_key == next_key)
+            })
+            .is_some_and(|n| n.is_input());
+        self.interaction.focused_key = Some(next_key.clone());
+        self.interaction.selection_all = false;
+        if is_input {
+            let end = self.input_char_len(&next_key);
+            self.cursor_positions.insert(next_key, end);
+            self.interaction.caret_pos = Some(end);
+        } else {
+            self.interaction.caret_pos = None;
+        }
+        self.ui_dirty = true;
+        self.request_redraw();
+    }
+
     fn handle_keyboard(&mut self, event: &winit::event::KeyEvent) {
         if event.state != ElementState::Pressed {
             return;
         }
 
+        let key_name = match &event.logical_key {
+            Key::Named(NamedKey::Enter) => "Enter".to_string(),
+            Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
+            Key::Named(NamedKey::Delete) => "Delete".to_string(),
+            Key::Named(NamedKey::Escape) => "Escape".to_string(),
+            Key::Named(NamedKey::Tab) => "Tab".to_string(),
+            Key::Named(NamedKey::Space) => " ".to_string(),
+            Key::Named(NamedKey::ArrowLeft) => "ArrowLeft".to_string(),
+            Key::Named(NamedKey::ArrowRight) => "ArrowRight".to_string(),
+            Key::Named(NamedKey::ArrowUp) => "ArrowUp".to_string(),
+            Key::Named(NamedKey::ArrowDown) => "ArrowDown".to_string(),
+            Key::Named(NamedKey::Home) => "Home".to_string(),
+            Key::Named(NamedKey::End) => "End".to_string(),
+            Key::Character(s) => s.to_string(),
+            other => format!("{other:?}"),
+        };
+
         let focused_key = self.interaction.focused_key.clone();
-        let (key_down_cb, on_change_cb, current_val, on_submit_cb, is_input, is_textarea) = {
-            let Some(ref tree) = self.tree else {
-                return;
-            };
-            let Some(ref fk) = focused_key else {
-                return;
-            };
-            let Some(node) = tree.nodes.iter().find(|n| !n.hidden && &n.focus_key == fk) else {
-                return;
-            };
+        let focused_info = focused_key.as_ref().and_then(|fk| {
+            let tree = self.tree.as_ref()?;
+            let node = tree
+                .nodes
+                .iter()
+                .find(|n| !n.hidden && &n.focus_key == fk)?;
             if node.disabled {
-                return;
+                return None;
             }
+            let is_uncontrolled = node.input_value.is_none();
             let val = node
                 .input_value
                 .clone()
@@ -388,46 +530,129 @@ where
             let submit = tree
                 .find_enclosing_form(node.id)
                 .and_then(|fid| tree.nodes[fid].on_submit.clone());
-            (
+            Some((
                 node.on_key_down.clone(),
                 node.on_change.clone(),
                 val,
+                is_uncontrolled,
                 submit,
                 node.is_input(),
                 node.tag() == Some("textarea"),
-            )
-        };
+            ))
+        });
 
-        let key_name = match &event.logical_key {
-            Key::Named(NamedKey::Enter) => "Enter".to_string(),
-            Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
-            Key::Named(NamedKey::Escape) => "Escape".to_string(),
-            Key::Named(NamedKey::Tab) => "Tab".to_string(),
-            Key::Named(NamedKey::Space) => " ".to_string(),
-            Key::Character(s) => s.to_string(),
-            other => format!("{other:?}"),
-        };
-
-        if let Some(cb) = key_down_cb {
+        if let Some((Some(cb), ..)) = &focused_info {
             cb(key_name);
         }
 
+        if matches!(event.logical_key, Key::Named(NamedKey::Tab)) {
+            self.cycle_focus(self.modifiers.shift_key());
+            return;
+        }
+
+        let Some(fk) = focused_key else {
+            return;
+        };
+        let Some((
+            _,
+            on_change_cb,
+            current_val,
+            is_uncontrolled,
+            on_submit_cb,
+            is_input,
+            is_textarea,
+        )) = focused_info
+        else {
+            return;
+        };
+
         if !is_input {
+            return;
+        }
+
+        let char_len = current_val.chars().count();
+        let mut caret = self
+            .cursor_positions
+            .get(&fk)
+            .copied()
+            .unwrap_or(char_len)
+            .min(char_len);
+        let cmd_or_ctrl = self.modifiers.super_key() || self.modifiers.control_key();
+
+        if cmd_or_ctrl {
+            if let Key::Character(ref s) = event.logical_key
+                && s.eq_ignore_ascii_case("a")
+            {
+                self.interaction.selection_all = true;
+                self.ui_dirty = true;
+                self.request_redraw();
+            }
             return;
         }
 
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.interaction.focused_key = None;
+                self.interaction.caret_pos = None;
+                self.interaction.selection_all = false;
+                self.ui_dirty = true;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if self.interaction.selection_all {
+                    caret = 0;
+                    self.interaction.selection_all = false;
+                } else {
+                    caret = caret.saturating_sub(1);
+                }
+                self.cursor_positions.insert(fk, caret);
+                self.interaction.caret_pos = Some(caret);
+                self.ui_dirty = true;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if self.interaction.selection_all {
+                    caret = char_len;
+                    self.interaction.selection_all = false;
+                } else {
+                    caret = (caret + 1).min(char_len);
+                }
+                self.cursor_positions.insert(fk, caret);
+                self.interaction.caret_pos = Some(caret);
+                self.ui_dirty = true;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::Home) => {
+                self.cursor_positions.insert(fk, 0);
+                self.interaction.caret_pos = Some(0);
+                self.interaction.selection_all = false;
+                self.ui_dirty = true;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::End) => {
+                self.cursor_positions.insert(fk, char_len);
+                self.interaction.caret_pos = Some(char_len);
+                self.interaction.selection_all = false;
                 self.ui_dirty = true;
                 self.request_redraw();
             }
             Key::Named(NamedKey::Enter) => {
                 if is_textarea {
                     let mut next = current_val;
-                    next.push('\n');
-                    if let Some(ref fk) = focused_key {
-                        self.uncontrolled_values.insert(fk.clone(), next.clone());
+                    if self.interaction.selection_all {
+                        next.clear();
+                        next.push('\n');
+                        caret = 1;
+                        self.interaction.selection_all = false;
+                    } else {
+                        let byte_idx = char_to_byte_idx(&next, caret);
+                        next.insert(byte_idx, '\n');
+                        caret += 1;
+                    }
+                    self.cursor_positions.insert(fk.clone(), caret);
+                    self.interaction.caret_pos = Some(caret);
+                    if is_uncontrolled {
+                        self.uncontrolled_values.insert(fk, next.clone());
                     }
                     if let Some(cb) = on_change_cb {
                         cb(next);
@@ -440,12 +665,59 @@ where
             }
             Key::Named(NamedKey::Backspace) => {
                 let mut next = current_val;
-                next.pop();
-                if let Some(ref fk) = focused_key {
-                    self.uncontrolled_values.insert(fk.clone(), next.clone());
+                let mut changed = false;
+                if self.interaction.selection_all {
+                    if !next.is_empty() {
+                        next.clear();
+                        changed = true;
+                    }
+                    caret = 0;
+                    self.interaction.selection_all = false;
+                } else if caret > 0 {
+                    let start = char_to_byte_idx(&next, caret - 1);
+                    let end = char_to_byte_idx(&next, caret);
+                    next.replace_range(start..end, "");
+                    caret -= 1;
+                    changed = true;
                 }
-                if let Some(cb) = on_change_cb {
-                    cb(next);
+                self.cursor_positions.insert(fk.clone(), caret);
+                self.interaction.caret_pos = Some(caret);
+                if changed {
+                    if is_uncontrolled {
+                        self.uncontrolled_values.insert(fk, next.clone());
+                    }
+                    if let Some(cb) = on_change_cb {
+                        cb(next);
+                    }
+                }
+                self.ui_dirty = true;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::Delete) => {
+                let mut next = current_val;
+                let mut changed = false;
+                if self.interaction.selection_all {
+                    if !next.is_empty() {
+                        next.clear();
+                        changed = true;
+                    }
+                    caret = 0;
+                    self.interaction.selection_all = false;
+                } else if caret < char_len {
+                    let start = char_to_byte_idx(&next, caret);
+                    let end = char_to_byte_idx(&next, caret + 1);
+                    next.replace_range(start..end, "");
+                    changed = true;
+                }
+                self.cursor_positions.insert(fk.clone(), caret);
+                self.interaction.caret_pos = Some(caret);
+                if changed {
+                    if is_uncontrolled {
+                        self.uncontrolled_values.insert(fk, next.clone());
+                    }
+                    if let Some(cb) = on_change_cb {
+                        cb(next);
+                    }
                 }
                 self.ui_dirty = true;
                 self.request_redraw();
@@ -459,10 +731,21 @@ where
                     String::new()
                 };
                 if !inserted.is_empty() {
+                    let inserted_chars = inserted.chars().count();
                     let mut next = current_val;
-                    next.push_str(&inserted);
-                    if let Some(ref fk) = focused_key {
-                        self.uncontrolled_values.insert(fk.clone(), next.clone());
+                    if self.interaction.selection_all {
+                        next = inserted;
+                        caret = inserted_chars;
+                        self.interaction.selection_all = false;
+                    } else {
+                        let byte_idx = char_to_byte_idx(&next, caret);
+                        next.insert_str(byte_idx, &inserted);
+                        caret += inserted_chars;
+                    }
+                    self.cursor_positions.insert(fk.clone(), caret);
+                    self.interaction.caret_pos = Some(caret);
+                    if is_uncontrolled {
+                        self.uncontrolled_values.insert(fk, next.clone());
                     }
                     if let Some(cb) = on_change_cb {
                         cb(next);
@@ -472,6 +755,68 @@ where
                 }
             }
         }
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(s.len())
+}
+
+fn resolved_cursor(tree: &LayoutTree, hit_id: usize) -> Cursor {
+    let Some(node) = tree.nodes.get(hit_id) else {
+        return Cursor::Default;
+    };
+    if node.disabled {
+        return Cursor::NotAllowed;
+    }
+    let mut chain = Vec::new();
+    let mut cur = Some(hit_id);
+    while let Some(id) = cur {
+        if let Some(n) = tree.nodes.get(id) {
+            chain.push(n);
+            cur = n.parent;
+        } else {
+            break;
+        }
+    }
+    let mut cursor = Cursor::Default;
+    for n in chain.into_iter().rev() {
+        if let Some(c) = n.style.cursor {
+            cursor = c;
+        }
+        if !n.disabled
+            && let Some(ref hover) = n.style.hover
+            && let Some(c) = hover.cursor
+        {
+            cursor = c;
+        }
+    }
+    cursor
+}
+
+fn collect_focusable_keys(tree: &LayoutTree) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(root) = tree.root {
+        collect_focusable_dfs(tree, root, &mut keys);
+    }
+    keys
+}
+
+fn collect_focusable_dfs(tree: &LayoutTree, node_id: usize, out: &mut Vec<String>) {
+    let Some(node) = tree.nodes.get(node_id) else {
+        return;
+    };
+    if node.hidden || node.style.opacity.unwrap_or(1.0) <= 0.001 {
+        return;
+    }
+    if !node.disabled && (node.is_input() || node.tag() == Some("button")) {
+        out.push(node.focus_key.clone());
+    }
+    for &child in &node.children {
+        collect_focusable_dfs(tree, child, out);
     }
 }
 
@@ -569,9 +914,15 @@ where
             WindowEvent::Resized(size) => {
                 let was_suspended = self.is_suspended();
                 self.minimized = size.width == 0 || size.height == 0;
+                if self.minimized {
+                    self.dragging_orbit = false;
+                    self.active_orbit_node = None;
+                    return;
+                }
                 let w = size.width.max(1);
                 let h = size.height.max(1);
                 self.renderer.resize(w, h);
+                self.consecutive_present_errors = 0;
                 if let Some(DesktopBackend::Wgpu(presenter)) = self.backend.as_mut() {
                     presenter.resize(w, h);
                 }
@@ -588,7 +939,9 @@ where
                     self.occluded = occluded;
                     if occluded {
                         self.dragging_orbit = false;
+                        self.active_orbit_node = None;
                     } else if !self.is_suspended() {
+                        self.consecutive_present_errors = 0;
                         self.resume_after_suspend();
                     }
                 }
@@ -596,6 +949,7 @@ where
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor as f32;
                 self.renderer.set_scale_factor(self.scale_factor);
+                self.consecutive_present_errors = 0;
                 if let Some(ref window) = self.window {
                     let phys = window.inner_size();
                     let w = phys.width.max(1);
@@ -609,19 +963,31 @@ where
                 }
                 self.request_redraw();
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_logical = (
                     position.x as f32 / self.scale_factor,
                     position.y as f32 / self.scale_factor,
                 );
                 self.interaction.mouse_pos = self.cursor_logical;
-                if self.dragging_orbit {
+                if self.dragging_orbit
+                    && let Some(node_id) = self.active_orbit_node
+                {
                     let dx = self.cursor_logical.0 - self.last_drag_pos.0;
                     let dy = self.cursor_logical.1 - self.last_drag_pos.1;
                     self.last_drag_pos = self.cursor_logical;
-                    self.interaction.orbit_yaw -= dx * 0.008;
-                    self.interaction.orbit_pitch =
-                        (self.interaction.orbit_pitch + dy * 0.008).clamp(-1.45, 1.45);
+                    let current = self.interaction.orbit_for(node_id);
+                    let next = OrbitState {
+                        yaw: current.yaw - dx * 0.008,
+                        pitch: (current.pitch + dy * 0.008).clamp(-1.45, 1.45),
+                        zoom: current.zoom,
+                    };
+                    self.interaction.per_node_orbit.insert(node_id, next);
+                    self.interaction.orbit_yaw = next.yaw;
+                    self.interaction.orbit_pitch = next.pitch;
+                    self.interaction.orbit_zoom = next.zoom;
                     self.request_redraw();
                 }
                 self.update_hover();
@@ -631,8 +997,11 @@ where
                 button: MouseButton::Left,
                 ..
             } => {
-                if self.is_over_orbit_canvas(self.cursor_logical.0, self.cursor_logical.1) {
+                if let Some(node_id) =
+                    self.orbit_canvas_at(self.cursor_logical.0, self.cursor_logical.1)
+                {
                     self.dragging_orbit = true;
+                    self.active_orbit_node = Some(node_id);
                     self.last_drag_pos = self.cursor_logical;
                 }
                 self.handle_click();
@@ -643,17 +1012,27 @@ where
                 ..
             } => {
                 self.dragging_orbit = false;
+                self.active_orbit_node = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y * 40.0,
                     MouseScrollDelta::PixelDelta(pos) => -(pos.y as f32) / self.scale_factor,
                 };
-                if self.is_over_orbit_canvas(self.cursor_logical.0, self.cursor_logical.1) {
-                    let next_zoom =
-                        (self.interaction.orbit_zoom * (1.0 + dy * 0.002)).clamp(0.2, 5.0);
-                    if (next_zoom - self.interaction.orbit_zoom).abs() > 0.0005 {
-                        self.interaction.orbit_zoom = next_zoom;
+                if let Some(node_id) =
+                    self.orbit_canvas_at(self.cursor_logical.0, self.cursor_logical.1)
+                {
+                    let current = self.interaction.orbit_for(node_id);
+                    let next_zoom = (current.zoom * (1.0 + dy * 0.002)).clamp(0.2, 5.0);
+                    if (next_zoom - current.zoom).abs() > 0.0005 {
+                        let next = OrbitState {
+                            zoom: next_zoom,
+                            ..current
+                        };
+                        self.interaction.per_node_orbit.insert(node_id, next);
+                        self.interaction.orbit_yaw = next.yaw;
+                        self.interaction.orbit_pitch = next.pitch;
+                        self.interaction.orbit_zoom = next.zoom;
                         self.request_redraw();
                     }
                 } else if let Some(ref tree) = self.tree {
@@ -662,6 +1041,7 @@ where
                     if (next - self.interaction.scroll_y).abs() > 0.1 {
                         self.interaction.scroll_y = next;
                         self.ui_dirty = true;
+                        self.update_hover();
                         self.request_redraw();
                     }
                 }

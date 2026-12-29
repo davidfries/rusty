@@ -4,7 +4,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusty_cli::commands::{CheckOptions, run_check};
-use rusty_cli::format::format_portability_report;
+use rusty_cli::format::{
+    format_port_summary, format_port_summary_inner, format_portability_report,
+};
 use rusty_ir::{AppIR, Diagnostic, PortabilityReport, Severity, SourceSpan};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -261,4 +263,51 @@ fn format_portability_report_handles_plain_and_color_modes() {
     let colored = format_portability_report(&report, true);
     assert!(colored.contains("\x1b["));
     assert!(colored.contains("error[E001]"));
+}
+
+#[test]
+fn port_summary_quotes_shell_metacharacters_and_can_omit_next_steps() {
+    let report = PortabilityReport {
+        app_name: "demo".to_string(),
+        total_files: 1,
+        total_components: 1,
+        total_routes: 0,
+        total_hooks: 0,
+        escape_hatches: 0,
+        error_count: 0,
+        warning_count: 0,
+        info_count: 0,
+        portability_score: 100.0,
+        diagnostics: vec![],
+    };
+
+    for nasty in [
+        "/tmp/a;b",
+        "/tmp/a&b",
+        "/tmp/a|b",
+        "/tmp/a*b",
+        "/tmp/a?b",
+        "/tmp/a<b>c",
+        "/tmp/a#b",
+        "/tmp/a!b",
+        "/tmp/a[0]",
+        "/tmp/a{1}",
+        "/tmp/~dir",
+        "/tmp/a b's",
+    ] {
+        let out = format_port_summary(&report, 3, Path::new(nasty), None, false);
+        let expected_quoted = format!("'{}'", nasty.replace('\'', "'\\''"));
+        assert!(
+            out.contains(&format!("cd {expected_quoted} && cargo run")),
+            "expected quoted path {expected_quoted} in:\n{out}"
+        );
+    }
+
+    let plain = format_port_summary(&report, 3, Path::new("/tmp/safe-dir"), None, false);
+    assert!(plain.contains("cd /tmp/safe-dir && cargo run"));
+
+    let no_footer =
+        format_port_summary_inner(&report, 3, Path::new("/tmp/safe-dir"), None, false, false);
+    assert!(!no_footer.contains("Next steps:"));
+    assert!(!no_footer.contains("cargo run"));
 }

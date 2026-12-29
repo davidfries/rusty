@@ -501,3 +501,46 @@ fn benchmark_multi_viewport_frame_pacing() {
     assert!(p50.is_finite() && p95.is_finite());
     assert!(app.pixels().len() == (FRAME_W * FRAME_H * 4) as usize);
 }
+
+#[test]
+fn offscreen_multi_size_viewports_render_cleanly_across_frames() {
+    let mut engine = GpuEngine::global().lock().unwrap();
+    let red_scene = three_d_scene(
+        "#450a0a",
+        "#ef4444",
+        Geometry3D::Box {
+            width: 1.5,
+            height: 1.5,
+            depth: 1.5,
+        },
+        [0.0, 0.0, 0.0],
+    );
+    let blue_scene = three_d_scene(
+        "#082f49",
+        "#38bdf8",
+        Geometry3D::Sphere {
+            radius: 1.0,
+            width_segments: 16,
+            height_segments: 12,
+        },
+        [0.0, 0.0, 0.0],
+    );
+    let sizes = [(120u32, 80u32), (160, 96), (96, 128), (120, 80), (160, 96)];
+    for (i, &(w, h)) in sizes.iter().enumerate() {
+        let scene = if i % 2 == 0 { &red_scene } else { &blue_scene };
+        let frame = engine.render_scene_3d(scene, w, h, 0.0, (0.0, 0.0), OrbitState::default());
+        assert_eq!(frame.len(), (w * h * 4) as usize);
+        let corner = rgb_at(&frame, w, 2, 2);
+        if i % 2 == 0 {
+            assert!(
+                corner.0 > corner.2,
+                "size ({w}, {h}) red scene corner should stay red-tinted, got {corner:?}"
+            );
+        } else {
+            assert!(
+                corner.2 > corner.0,
+                "size ({w}, {h}) blue scene corner should stay blue-tinted, got {corner:?}"
+            );
+        }
+    }
+}

@@ -232,6 +232,9 @@ impl HookStore {
         let (elapsed, callbacks) = {
             let mut guard = self.inner.lock().expect("hook store mutex poisoned");
             guard.elapsed_time += dt;
+            if guard.frame_callbacks.is_empty() {
+                return;
+            }
             (guard.elapsed_time, guard.frame_callbacks.clone())
         };
         for cb in callbacks {

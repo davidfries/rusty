@@ -1,6 +1,9 @@
+use std::fs;
 use std::path::PathBuf;
 
-use rusty_codegen::{CodegenOptions, GeneratedProject, emit_style_expr, generate_project};
+use rusty_codegen::{
+    CodegenOptions, GeneratedFile, GeneratedProject, emit_style_expr, generate_project,
+};
 use rusty_ir::*;
 use rusty_style::{
     AlignItems, BoxShadow, Color, CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection,
@@ -1525,7 +1528,10 @@ fn emits_gpu_shaders_canvas_3d_wgsl_canvas_and_use_frame() {
 
     // 5. canvas_3d style merge, camera, background, lights, group, geometries, materials.
     assert!(scene.contains("canvas_3d("));
-    assert!(scene.contains(".merge(&cx.style_classes(\"canvas\", viewport_class.as_str()))"));
+    assert!(
+        scene
+            .contains("cx.style_classes(\"canvas\", viewport_class.as_str()).merge(&NativeStyle {")
+    );
     assert!(scene.contains(
         "camera: Camera3D { fov_deg: ((60.0_f64) as f32), position: [((0.0_f64) as f32), ((2.0_f64) as f32), ((6.0_f64) as f32)], target: [0.0_f32, 0.0_f32, 0.0_f32] }"
     ));
@@ -1592,4 +1598,694 @@ fn emits_gpu_shaders_canvas_3d_wgsl_canvas_and_use_frame() {
     );
     assert!(!find_file(&plain, "src/lib.rs").contains("pub mod shaders;"));
     assert!(!find_file(&plain, "PORTING_REPORT.md").contains("GPU Shaders"));
+}
+
+#[test]
+fn emits_react_types_setters_assignments_throw_and_try_closures() {
+    let user_struct = TypeDef::Struct {
+        name: "User".to_string(),
+        exported: true,
+        fields: vec![
+            FieldDef {
+                name: "name".to_string(),
+                rust_name: "name".to_string(),
+                ty: TypeIR::String,
+                optional: false,
+            },
+            FieldDef {
+                name: "nickname".to_string(),
+                rust_name: "nickname".to_string(),
+                ty: TypeIR::String,
+                optional: true,
+            },
+        ],
+    };
+
+    let form_props = TypeDef::Struct {
+        name: "FormProps".to_string(),
+        exported: true,
+        fields: vec![
+            FieldDef {
+                name: "child".to_string(),
+                rust_name: "child".to_string(),
+                ty: TypeIR::Named("React.ReactNode".to_string()),
+                optional: false,
+            },
+            FieldDef {
+                name: "elem".to_string(),
+                rust_name: "elem".to_string(),
+                ty: TypeIR::Named("React.JSX.Element".to_string()),
+                optional: false,
+            },
+            FieldDef {
+                name: "styleObj".to_string(),
+                rust_name: "style_obj".to_string(),
+                ty: TypeIR::Named("React.CSSProperties".to_string()),
+                optional: false,
+            },
+            FieldDef {
+                name: "onEv".to_string(),
+                rust_name: "on_ev".to_string(),
+                ty: TypeIR::Callback {
+                    params: vec![TypeIR::Named("React.FormEvent".to_string())],
+                    ret: Box::new(TypeIR::Void),
+                },
+                optional: false,
+            },
+        ],
+    };
+
+    let comp = ComponentIR {
+        name: "EdgeCases".to_string(),
+        source_file: "src/EdgeCases.tsx".to_string(),
+        exported: true,
+        is_default_export: true,
+        props: vec![],
+        hooks: vec![
+            HookIR::UseState {
+                state_var: "count".to_string(),
+                setter_var: "setCount".to_string(),
+                value_type: TypeIR::Number,
+                initial: ExprIR::NumberLit(0.0),
+            },
+            HookIR::UseState {
+                state_var: "name".to_string(),
+                setter_var: "setName".to_string(),
+                value_type: TypeIR::String,
+                initial: ExprIR::StringLit(String::new()),
+            },
+            HookIR::UseState {
+                state_var: "selected".to_string(),
+                setter_var: "setSelected".to_string(),
+                value_type: TypeIR::Null,
+                initial: ExprIR::NullLit,
+            },
+            HookIR::UseRef {
+                var_name: "nodeRef".to_string(),
+                value_type: TypeIR::Null,
+                initial: ExprIR::NullLit,
+            },
+            HookIR::UseRef {
+                var_name: "factor".to_string(),
+                value_type: TypeIR::Number,
+                initial: ExprIR::NumberLit(2.0),
+            },
+            HookIR::UseState {
+                state_var: "user".to_string(),
+                setter_var: "setUser".to_string(),
+                value_type: TypeIR::Named("User".to_string()),
+                initial: ExprIR::ObjectLit {
+                    type_hint: Some("User".to_string()),
+                    spread: None,
+                    fields: vec![],
+                },
+            },
+            HookIR::UseState {
+                state_var: "maybeUser".to_string(),
+                setter_var: "setMaybeUser".to_string(),
+                value_type: TypeIR::Option(Box::new(TypeIR::Named("User".to_string()))),
+                initial: ExprIR::NullLit,
+            },
+        ],
+        locals: vec![
+            LocalBindingIR {
+                name: "dupA".to_string(),
+                ty: Some(TypeIR::String),
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("user".to_string())),
+                    property: "name".to_string(),
+                },
+            },
+            LocalBindingIR {
+                name: "optName".to_string(),
+                ty: None,
+                init: ExprIR::OptionalChain {
+                    object: Box::new(ExprIR::Ident("maybeUser".to_string())),
+                    op: OptionalChainOp::Member("name".to_string()),
+                },
+            },
+            LocalBindingIR {
+                name: "optNick".to_string(),
+                ty: None,
+                init: ExprIR::OptionalChain {
+                    object: Box::new(ExprIR::Ident("maybeUser".to_string())),
+                    op: OptionalChainOp::Member("nickname".to_string()),
+                },
+            },
+            LocalBindingIR {
+                name: "optFallback".to_string(),
+                ty: None,
+                init: ExprIR::Binary {
+                    op: BinaryOp::NullishCoalesce,
+                    left: Box::new(ExprIR::OptionalChain {
+                        object: Box::new(ExprIR::Ident("maybeUser".to_string())),
+                        op: OptionalChainOp::Member("name".to_string()),
+                    }),
+                    right: Box::new(ExprIR::StringLit("Anon".to_string())),
+                },
+            },
+        ],
+        handlers: vec![HandlerIR {
+            name: "handleSubmit".to_string(),
+            params: vec![ParamIR {
+                name: "e".to_string(),
+                ty: Some(TypeIR::Named("React.FormEvent".to_string())),
+            }],
+            body: vec![
+                StmtIR::PreventDefault,
+                StmtIR::Expr(ExprIR::Call {
+                    callee: Box::new(ExprIR::Ident("setCount".to_string())),
+                    args: vec![ExprIR::ArrowFn {
+                        params: vec![ParamIR {
+                            name: "prev".to_string(),
+                            ty: None,
+                        }],
+                        body: ArrowBody::Expr(Box::new(ExprIR::Binary {
+                            op: BinaryOp::Add,
+                            left: Box::new(ExprIR::Ident("prev".to_string())),
+                            right: Box::new(ExprIR::NumberLit(1.0)),
+                        })),
+                        is_async: false,
+                    }],
+                }),
+                StmtIR::Let {
+                    name: "arr".to_string(),
+                    ty: Some(TypeIR::Array(Box::new(TypeIR::Number))),
+                    init: ExprIR::ArrayLit(vec![SpreadItem::Item(ExprIR::NumberLit(1.0))]),
+                    mutable: false,
+                },
+                StmtIR::Assign {
+                    target: ExprIR::Index {
+                        object: Box::new(ExprIR::Ident("arr".to_string())),
+                        index: Box::new(ExprIR::NumberLit(0.0)),
+                    },
+                    op: AssignOp::Assign,
+                    value: ExprIR::NumberLit(9.0),
+                },
+                StmtIR::Expr(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("arr".to_string())),
+                    method: "push".to_string(),
+                    args: vec![ExprIR::NumberLit(2.0)],
+                }),
+                StmtIR::Let {
+                    name: "obj".to_string(),
+                    ty: Some(TypeIR::Named("User".to_string())),
+                    init: ExprIR::ObjectLit {
+                        type_hint: Some("User".to_string()),
+                        spread: None,
+                        fields: vec![],
+                    },
+                    mutable: false,
+                },
+                StmtIR::Assign {
+                    target: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("obj".to_string())),
+                        property: "name".to_string(),
+                    },
+                    op: AssignOp::Assign,
+                    value: ExprIR::StringLit("Ada".to_string()),
+                },
+                StmtIR::Assign {
+                    target: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("factor".to_string())),
+                        property: "current".to_string(),
+                    },
+                    op: AssignOp::MulAssign,
+                    value: ExprIR::NumberLit(3.0),
+                },
+                StmtIR::Assign {
+                    target: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("factor".to_string())),
+                        property: "current".to_string(),
+                    },
+                    op: AssignOp::DivAssign,
+                    value: ExprIR::NumberLit(2.0),
+                },
+                StmtIR::Assign {
+                    target: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("factor".to_string())),
+                        property: "current".to_string(),
+                    },
+                    op: AssignOp::ModAssign,
+                    value: ExprIR::NumberLit(5.0),
+                },
+                StmtIR::Throw(ExprIR::StringLit("outside".to_string())),
+                StmtIR::TryCatch {
+                    try_body: vec![
+                        StmtIR::Throw(ExprIR::StringLit("inside".to_string())),
+                        StmtIR::Let {
+                            name: "inner".to_string(),
+                            ty: None,
+                            init: ExprIR::ArrowFn {
+                                params: vec![],
+                                body: ArrowBody::Block(vec![
+                                    StmtIR::Let {
+                                        name: "data".to_string(),
+                                        ty: None,
+                                        init: ExprIR::MethodCall {
+                                            receiver: Box::new(ExprIR::Ident("res".to_string())),
+                                            method: "json".to_string(),
+                                            args: vec![],
+                                        },
+                                        mutable: false,
+                                    },
+                                    StmtIR::Return(Some(ExprIR::Ident("data".to_string()))),
+                                ]),
+                                is_async: false,
+                            },
+                            mutable: false,
+                        },
+                    ],
+                    catch_param: Some("err".to_string()),
+                    catch_body: vec![],
+                },
+            ],
+            is_async: false,
+        }],
+        native_directives: vec![],
+        body: ViewNodeIR::Element(ElementNode {
+            tag: "form".to_string(),
+            style: NativeStyle {
+                color: Some(Color::rgb(56, 189, 248)),
+                ..NativeStyle::default()
+            },
+            dynamic_class: Some(ExprIR::StringLit("cls".to_string())),
+            dynamic_style: vec![
+                ("color".to_string(), ExprIR::Ident("name".to_string())),
+                (
+                    "backgroundColor".to_string(),
+                    ExprIR::StringLit("#000".to_string()),
+                ),
+                (
+                    "borderColor".to_string(),
+                    ExprIR::StringLit("#fff".to_string()),
+                ),
+                ("fontWeight".to_string(), ExprIR::NumberLit(700.0)),
+                ("display".to_string(), ExprIR::StringLit("flex".to_string())),
+                (
+                    "cursor".to_string(),
+                    ExprIR::StringLit("pointer".to_string()),
+                ),
+                (
+                    "overflow".to_string(),
+                    ExprIR::StringLit("hidden".to_string()),
+                ),
+                (
+                    "textDecoration".to_string(),
+                    ExprIR::StringLit("line-through".to_string()),
+                ),
+            ],
+            key: None,
+            attrs: vec![],
+            events: vec![EventBinding {
+                event: EventKind::Submit,
+                handler: ExprIR::Ident("handleSubmit".to_string()),
+            }],
+            children: vec![ViewNodeIR::Element(ElementNode {
+                tag: "input".to_string(),
+                style: NativeStyle::default(),
+                dynamic_class: None,
+                dynamic_style: vec![],
+                key: None,
+                attrs: vec![],
+                events: vec![EventBinding {
+                    event: EventKind::Change,
+                    handler: ExprIR::Ident("setName".to_string()),
+                }],
+                children: vec![],
+            })],
+        }),
+    };
+
+    let app = AppIR {
+        name: "edge-cases".to_string(),
+        title: "Edge Cases".to_string(),
+        entry_file: "src/App.tsx".to_string(),
+        root_component: "EdgeCases".to_string(),
+        source_files: vec!["src/EdgeCases.tsx".to_string()],
+        types: vec![user_struct, form_props],
+        constants: vec![],
+        shaders: vec![],
+        components: vec![comp],
+        routes: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate");
+    let types_rs = find_file(&proj, "src/types.rs");
+    assert!(types_rs.contains("pub child: VNode,"));
+    assert!(types_rs.contains("pub elem: VNode,"));
+    assert!(types_rs.contains("pub style_obj: NativeStyle,"));
+    assert!(types_rs.contains("pub on_ev: Callback<()>,"));
+
+    let rs = find_file(&proj, "src/components/edge_cases.rs");
+    assert!(rs.contains("Option<serde_json::Value>"));
+    assert!(rs.contains("let dup_a: String = user.name.clone();"));
+    assert!(rs.contains("let opt_name = maybe_user.as_ref().map(|__opt| __opt.name.clone());"));
+    assert!(
+        rs.contains("let opt_nick = maybe_user.as_ref().and_then(|__opt| __opt.nickname.clone());")
+    );
+    assert!(rs.contains(
+        "maybe_user.as_ref().map(|__opt| __opt.name.clone()).unwrap_or_else(|| \"Anon\".to_string())"
+    ));
+    assert!(rs.contains("let handle_submit: Callback<()> = Callback::new({"));
+    assert!(rs.contains(
+        "set_count.update(move |__prev| { let prev = __prev.clone(); (prev + 1.0_f64) });"
+    ));
+    assert!(rs.contains("let mut arr: Vec<f64> = vec![1.0_f64];"));
+    assert!(rs.contains("arr[0.0_f64 as usize] = 9.0_f64;"));
+    assert!(rs.contains("let mut obj: User ="));
+    assert!(rs.contains("obj.name = \"Ada\".to_string();"));
+    assert!(rs.contains("factor.update(|v| *v *= 3.0_f64);"));
+    assert!(rs.contains("factor.update(|v| *v /= 2.0_f64);"));
+    assert!(rs.contains("factor.update(|v| *v %= 5.0_f64);"));
+    assert!(rs.contains("// uncaught throw: \"outside\".to_string()"));
+    assert!(rs.contains("return Err(anyhow::anyhow!(\"{}\", \"inside\".to_string()));"));
+    assert!(rs.contains("res.json::<serde_json::Value>().unwrap_or_default()"));
+    assert!(rs.contains("return data.clone();"));
+    assert!(rs.contains("set_name.set(__val);"));
+
+    // Dynamic class applied BEFORE static inline style and dynamic style.
+    let style_pos = rs
+        .find(".style(cx.style_classes(\"form\", \"cls\"))")
+        .unwrap();
+    let inline_pos = rs
+        .find(".merge_style(NativeStyle { color: Some(Color::rgb(56, 189, 248))")
+        .unwrap();
+    let dyn_pos = rs
+        .find("background_color: parse_color(&format!(\"{}\", \"#000\".to_string()))")
+        .unwrap();
+    assert!(style_pos < inline_pos && inline_pos < dyn_pos);
+    assert!(rs.contains("border_color: parse_color(&format!(\"{}\", \"#fff\".to_string()))"));
+    assert!(rs.contains("font_weight: match format!(\"{}\", 700.0_f64)"));
+    assert!(rs.contains("display: match format!(\"{}\", \"flex\".to_string())"));
+    assert!(rs.contains("cursor: match format!(\"{}\", \"pointer\".to_string())"));
+    assert!(rs.contains("overflow_x: match format!(\"{}\", \"hidden\".to_string())"));
+    assert!(rs.contains("overflow_y: match format!(\"{}\", \"hidden\".to_string())"));
+    assert!(rs.contains("text_decoration_line_through: Some(format!(\"{}\", \"line-through\".to_string()).contains(\"line-through\"))"));
+    assert!(rs.contains("text_decoration_underline: Some(format!(\"{}\", \"line-through\".to_string()).contains(\"underline\"))"));
+}
+
+#[test]
+fn emits_js_builtins_and_string_array_methods() {
+    let comp = ComponentIR {
+        name: "Builtins".to_string(),
+        source_file: "src/Builtins.tsx".to_string(),
+        exported: true,
+        is_default_export: true,
+        props: vec![],
+        hooks: vec![],
+        locals: vec![
+            LocalBindingIR {
+                name: "s".to_string(),
+                ty: Some(TypeIR::String),
+                init: ExprIR::StringLit("hello world".to_string()),
+            },
+            LocalBindingIR {
+                name: "arr".to_string(),
+                ty: Some(TypeIR::Array(Box::new(TypeIR::String))),
+                init: ExprIR::ArrayLit(vec![SpreadItem::Item(ExprIR::StringLit("a".to_string()))]),
+            },
+            LocalBindingIR {
+                name: "pi".to_string(),
+                ty: Some(TypeIR::Number),
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("Math".to_string())),
+                    property: "PI".to_string(),
+                },
+            },
+            LocalBindingIR {
+                name: "m1".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("Math".to_string())),
+                    method: "pow".to_string(),
+                    args: vec![ExprIR::NumberLit(2.0), ExprIR::NumberLit(3.0)],
+                },
+            },
+            LocalBindingIR {
+                name: "m2".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("Math".to_string())),
+                    method: "max".to_string(),
+                    args: vec![
+                        ExprIR::NumberLit(1.0),
+                        ExprIR::NumberLit(5.0),
+                        ExprIR::NumberLit(3.0),
+                    ],
+                },
+            },
+            LocalBindingIR {
+                name: "j1".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("JSON".to_string())),
+                    method: "stringify".to_string(),
+                    args: vec![ExprIR::Ident("arr".to_string())],
+                },
+            },
+            LocalBindingIR {
+                name: "j2".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("JSON".to_string())),
+                    method: "parse".to_string(),
+                    args: vec![ExprIR::Ident("s".to_string())],
+                },
+            },
+            LocalBindingIR {
+                name: "r1".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "replace".to_string(),
+                    args: vec![
+                        ExprIR::StringLit("l".to_string()),
+                        ExprIR::StringLit("L".to_string()),
+                    ],
+                },
+            },
+            LocalBindingIR {
+                name: "r2".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "replaceAll".to_string(),
+                    args: vec![
+                        ExprIR::StringLit("l".to_string()),
+                        ExprIR::StringLit("L".to_string()),
+                    ],
+                },
+            },
+            LocalBindingIR {
+                name: "idxS".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "indexOf".to_string(),
+                    args: vec![ExprIR::StringLit("w".to_string())],
+                },
+            },
+            LocalBindingIR {
+                name: "idxA".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("arr".to_string())),
+                    method: "indexOf".to_string(),
+                    args: vec![ExprIR::StringLit("a".to_string())],
+                },
+            },
+            LocalBindingIR {
+                name: "fi".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("arr".to_string())),
+                    method: "findIndex".to_string(),
+                    args: vec![ExprIR::ArrowFn {
+                        params: vec![ParamIR {
+                            name: "x".to_string(),
+                            ty: None,
+                        }],
+                        body: ArrowBody::Expr(Box::new(ExprIR::Binary {
+                            op: BinaryOp::Eq,
+                            left: Box::new(ExprIR::Ident("x".to_string())),
+                            right: Box::new(ExprIR::StringLit("a".to_string())),
+                        })),
+                        is_async: false,
+                    }],
+                },
+            },
+            LocalBindingIR {
+                name: "slS".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "slice".to_string(),
+                    args: vec![ExprIR::NumberLit(0.0), ExprIR::NumberLit(5.0)],
+                },
+            },
+            LocalBindingIR {
+                name: "slA".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("arr".to_string())),
+                    method: "slice".to_string(),
+                    args: vec![ExprIR::NumberLit(1.0)],
+                },
+            },
+        ],
+        handlers: vec![HandlerIR {
+            name: "logIt".to_string(),
+            params: vec![],
+            body: vec![
+                StmtIR::Expr(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("console".to_string())),
+                    method: "log".to_string(),
+                    args: vec![ExprIR::StringLit("hi".to_string()), ExprIR::NumberLit(1.0)],
+                }),
+                StmtIR::Expr(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("console".to_string())),
+                    method: "warn".to_string(),
+                    args: vec![ExprIR::StringLit("w".to_string())],
+                }),
+                StmtIR::Expr(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("console".to_string())),
+                    method: "error".to_string(),
+                    args: vec![ExprIR::StringLit("e".to_string())],
+                }),
+                StmtIR::Expr(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("console".to_string())),
+                    method: "log".to_string(),
+                    args: vec![
+                        ExprIR::StringLit("arr".to_string()),
+                        ExprIR::Ident("arr".to_string()),
+                    ],
+                }),
+            ],
+            is_async: false,
+        }],
+        native_directives: vec![],
+        body: ViewNodeIR::Empty,
+    };
+
+    let app = AppIR {
+        name: "builtins".to_string(),
+        title: "Builtins".to_string(),
+        entry_file: "src/App.tsx".to_string(),
+        root_component: "Builtins".to_string(),
+        source_files: vec!["src/Builtins.tsx".to_string()],
+        types: vec![],
+        constants: vec![],
+        shaders: vec![],
+        components: vec![comp],
+        routes: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate");
+    let rs = find_file(&proj, "src/components/builtins.rs");
+    assert!(rs.contains("std::f64::consts::PI"));
+    assert!(rs.contains("(2.0_f64).powf(3.0_f64)"));
+    assert!(rs.contains("(1.0_f64).max(5.0_f64).max(3.0_f64)"));
+    assert!(rs.contains("serde_json::to_string(&arr).unwrap_or_default()"));
+    assert!(rs.contains(
+        "serde_json::from_str::<serde_json::Value>(s.as_str()).unwrap_or(serde_json::Value::Null)"
+    ));
+    assert!(rs.contains("s.replacen(\"l\", \"L\", 1)"));
+    assert!(rs.contains("s.replace(\"l\", \"L\")"));
+    assert!(rs.contains("s.find(\"w\").map(|i| i as f64).unwrap_or(-1.0_f64)"));
+    assert!(rs.contains("arr.iter().position(|__item| __item == &\"a\".to_string())"));
+    assert!(
+        rs.contains("arr.iter().position(|__x| { let x = (*__x).clone(); (x.as_str() == \"a\") })")
+    );
+    assert!(rs.contains(
+        "__s.chars().skip(__start).take(__end.saturating_sub(__start)).collect::<String>()"
+    ));
+    assert!(rs.contains("__slice_src[__start..].to_vec()"));
+    assert!(rs.contains("println!(\"{} {}\", \"hi\".to_string(), 1.0_f64);"));
+    assert!(rs.contains("eprintln!(\"{}\", \"w\".to_string());"));
+    assert!(rs.contains("eprintln!(\"{}\", \"e\".to_string());"));
+    assert!(rs.contains("println!(\"{} {:?}\", \"arr\".to_string(), arr);"));
+}
+
+#[test]
+fn write_to_dir_skips_unchanged_files_and_prunes_stale_components() {
+    let dir =
+        std::env::temp_dir().join(format!("rusty_codegen_incremental_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let proj = GeneratedProject {
+        files: vec![
+            GeneratedFile {
+                relative_path: "Cargo.toml".to_string(),
+                content: "[package]\nname = \"demo\"\n".to_string(),
+            },
+            GeneratedFile {
+                relative_path: "src/components/keep.rs".to_string(),
+                content: "pub fn keep() {}\n".to_string(),
+            },
+        ],
+    };
+    proj.write_to_dir(&dir).expect("initial write");
+
+    let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let keep_path = dir.join("src/components/keep.rs");
+    let cargo_path = dir.join("Cargo.toml");
+    fs::File::options()
+        .write(true)
+        .open(&keep_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&cargo_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    let stale_rs = dir.join("src/components/stale.rs");
+    let keep_txt = dir.join("src/components/notes.txt");
+    fs::write(&stale_rs, "pub fn stale() {}\n").unwrap();
+    fs::write(&keep_txt, "keep me").unwrap();
+
+    // Re-writing unchanged content must preserve mtimes and prune only stale .rs files.
+    proj.write_to_dir(&dir).expect("second write");
+    assert_eq!(
+        fs::metadata(&keep_path).unwrap().modified().unwrap(),
+        old_time
+    );
+    assert_eq!(
+        fs::metadata(&cargo_path).unwrap().modified().unwrap(),
+        old_time
+    );
+    assert!(!stale_rs.exists(), "stale component .rs should be pruned");
+    assert!(keep_txt.exists(), "non-.rs files should not be pruned");
+
+    // Changing one file updates only that file.
+    let updated = GeneratedProject {
+        files: vec![
+            GeneratedFile {
+                relative_path: "Cargo.toml".to_string(),
+                content: "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n".to_string(),
+            },
+            GeneratedFile {
+                relative_path: "src/components/keep.rs".to_string(),
+                content: "pub fn keep() {}\n".to_string(),
+            },
+        ],
+    };
+    updated.write_to_dir(&dir).expect("updated write");
+    assert_eq!(
+        fs::metadata(&keep_path).unwrap().modified().unwrap(),
+        old_time
+    );
+    assert_ne!(
+        fs::metadata(&cargo_path).unwrap().modified().unwrap(),
+        old_time
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

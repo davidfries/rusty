@@ -387,6 +387,14 @@ fn wgsl_compute_shader_executes_natively_on_gpu() {
                 "expected {expected} for input {inp}, got {out}"
             );
         }
+        let output2 = engine
+            .run_wgsl_compute(
+                DOUBLE_PLUS_ONE_COMPUTE_WGSL,
+                "main",
+                &[10.0, -3.0, 0.25, 42.0],
+            )
+            .expect("repeated WGSL compute dispatch should succeed");
+        assert_eq!(output2, vec![21.0, -5.0, 1.5, 85.0]);
         assert!(
             engine
                 .run_wgsl_compute("invalid compute wgsl !!!", "main", &input)
@@ -560,4 +568,95 @@ fn advance_time_runs_frame_callbacks_without_marking_dirty_unless_state_changes(
         "state setter called from a frame callback must dirty the store"
     );
     assert_eq!(setter_slot.lock().unwrap().as_ref().unwrap().get(), 1);
+}
+
+#[test]
+fn double_sided_plane_is_lit_from_behind() {
+    let scene = Scene3D {
+        camera: Camera3D {
+            fov_deg: 45.0,
+            position: [0.0, 0.0, -5.0],
+            target: [0.0, 0.0, 0.0],
+        },
+        background: Color::rgb(0, 0, 0),
+        orbit_controls: false,
+        nodes: vec![
+            SceneObject::AmbientLight {
+                color: Color::rgb(255, 255, 255),
+                intensity: 0.0,
+            },
+            SceneObject::DirectionalLight {
+                color: Color::rgb(255, 255, 255),
+                intensity: 1.0,
+                position: [0.0, 0.0, -5.0],
+            },
+            SceneObject::Mesh {
+                geometry: Geometry3D::Plane {
+                    width: 4.0,
+                    height: 4.0,
+                },
+                material: Material3D::Standard {
+                    color: Color::rgb(220, 60, 60),
+                    roughness: 0.7,
+                    metalness: 0.0,
+                    wireframe: false,
+                },
+                position: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                spin: [0.0, 0.0, 0.0],
+            },
+        ],
+    };
+
+    let mut engine = GpuEngine::global().lock().unwrap();
+    let frame = engine.render_scene_3d(&scene, 64, 64, 0.0, (0.0, 0.0), OrbitState::default());
+    let center_idx = (32 * 64 + 32) * 4;
+    let center = &frame[center_idx..center_idx + 4];
+    assert!(
+        center[0] > 120,
+        "double-sided plane viewed from behind should be lit, got {center:?}"
+    );
+}
+
+#[test]
+fn transparent_wgsl_program_preserves_alpha() {
+    let wgsl = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    return vec4<f32>(positions[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.8, 0.2, 0.4, 0.5);
+}
+"#;
+    let program = WgslProgram {
+        wgsl: wgsl.to_string(),
+        vertex_entry: "vs_main".to_string(),
+        fragment_entry: "fs_main".to_string(),
+        uniforms: Vec::new(),
+    };
+    let mut engine = GpuEngine::global().lock().unwrap();
+    if engine.backend_name() != "wgpu" {
+        return;
+    }
+    let frame = engine.render_wgsl_program(&program, 64, 64, 0.0, (0.0, 0.0));
+    let center_idx = (32 * 64 + 32) * 4;
+    let a = frame[center_idx + 3];
+    assert!(
+        a < 255 && a > 100,
+        "expected transparent WGSL shader alpha near 128, got {a}"
+    );
+    assert!(
+        (frame[center_idx] as i32 - 204).abs() <= 2,
+        "expected straight red channel near 204, got {}",
+        frame[center_idx]
+    );
 }

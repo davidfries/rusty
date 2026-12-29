@@ -162,6 +162,18 @@ pub fn format_port_summary(
     dump_ir: Option<&Path>,
     color: bool,
 ) -> String {
+    format_port_summary_inner(report, file_count, output_dir, dump_ir, color, true)
+}
+
+/// Format the summary printed after `rusty port`, optionally including the `Next steps` footer.
+pub fn format_port_summary_inner(
+    report: &PortabilityReport,
+    file_count: usize,
+    output_dir: &Path,
+    dump_ir: Option<&Path>,
+    color: bool,
+    show_next_steps: bool,
+) -> String {
     let p = Palette::new(color);
     let mut out = String::new();
     let output_display = display_path(output_dir);
@@ -189,13 +201,15 @@ pub fn format_port_summary(
         let _ = writeln!(out, "  IR dump: {}", ir_path.display());
     }
 
-    let cd_target = shell_quote(&output_display);
-    let _ = write!(
-        out,
-        "\n{}\n  {}",
-        p.bold("Next steps:"),
-        p.cyan(&format!("cd {cd_target} && cargo run"))
-    );
+    if show_next_steps {
+        let cd_target = shell_quote(&output_display);
+        let _ = write!(
+            out,
+            "\n{}\n  {}",
+            p.bold("Next steps:"),
+            p.cyan(&format!("cd {cd_target} && cargo run"))
+        );
+    }
     out
 }
 
@@ -232,8 +246,33 @@ fn display_path(path: &Path) -> String {
 }
 
 fn shell_quote(s: &str) -> String {
-    if s.chars()
-        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '`' | '\\' | '(' | ')'))
+    if s.is_empty()
+        || s.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '&'
+                        | '|'
+                        | '*'
+                        | '?'
+                        | '<'
+                        | '>'
+                        | '#'
+                        | '!'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | '~'
+                        | '\''
+                        | '"'
+                )
+        })
     {
         format!("'{}'", s.replace('\'', "'\\''"))
     } else {

@@ -206,12 +206,17 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
         } => {
             let s_rust = var_ident(state_var);
             let set_rust = var_ident(setter_var);
-            let init_scope = scope.with_expected_type(Some(value_type.clone()));
+            let effective_ty = if *value_type == TypeIR::Null {
+                TypeIR::Option(Box::new(TypeIR::JsonValue))
+            } else {
+                value_type.clone()
+            };
+            let init_scope = scope.with_expected_type(Some(effective_ty.clone()));
             let init_code = emit_expr_owned(initial, ctx, &init_scope);
-            let ty_ann = if matches!(value_type, TypeIR::Any | TypeIR::Void) {
+            let ty_ann = if matches!(effective_ty, TypeIR::Any | TypeIR::Void) {
                 String::new()
             } else {
-                let rust_ty = type_ir_to_rust(value_type);
+                let rust_ty = type_ir_to_rust(&effective_ty);
                 format!(": ({rust_ty}, StateSetter<{rust_ty}>)")
             };
             let line =
@@ -222,7 +227,7 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
                 BindingInfo {
                     rust_name: s_rust,
                     kind: VarKind::State,
-                    ty: Some(value_type.clone()),
+                    ty: Some(effective_ty.clone()),
                     is_fetch_response: false,
                 },
             );
@@ -231,7 +236,7 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
                 BindingInfo {
                     rust_name: set_rust,
                     kind: VarKind::Setter,
-                    ty: None,
+                    ty: Some(effective_ty),
                     is_fetch_response: false,
                 },
             );
@@ -243,19 +248,24 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
             initial,
         } => {
             let rust_name = var_ident(var_name);
-            let init_scope = scope.with_expected_type(Some(value_type.clone()));
+            let effective_ty = if *value_type == TypeIR::Null {
+                TypeIR::Option(Box::new(TypeIR::JsonValue))
+            } else {
+                value_type.clone()
+            };
+            let init_scope = scope.with_expected_type(Some(effective_ty.clone()));
             let init_code = emit_expr_owned(initial, ctx, &init_scope);
-            let ty_ann = if matches!(value_type, TypeIR::Any | TypeIR::Void) {
+            let ty_ann = if matches!(effective_ty, TypeIR::Any | TypeIR::Void) {
                 String::new()
             } else {
-                format!(": RefHandle<{}>", type_ir_to_rust(value_type))
+                format!(": RefHandle<{}>", type_ir_to_rust(&effective_ty))
             };
             scope.insert(
                 var_name.clone(),
                 BindingInfo {
                     rust_name: rust_name.clone(),
                     kind: VarKind::Ref,
-                    ty: Some(value_type.clone()),
+                    ty: Some(effective_ty),
                     is_fetch_response: false,
                 },
             );

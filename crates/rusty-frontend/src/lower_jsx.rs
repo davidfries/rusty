@@ -9,12 +9,10 @@ use rusty_ir::{
     AttrValue, CameraIR, Canvas3DNode, Diagnostic, ElementNode, EventBinding, EventKind, ExprIR,
     GeometryIR, MaterialIR, RouteIR, RouteNode, SceneNodeIR, Vec3IR, ViewNodeIR, WgslCanvasNode,
 };
-use rusty_style::{
-    Color, CssStylesheet, NativeStyle, default_tag_style, parse_color, resolve_element_style,
-};
+use rusty_style::{Color, CssStylesheet, NativeStyle, parse_color, resolve_element_style};
 
 use crate::lower_expr::{ExprLowerer, unwrap_expr};
-use crate::lower_types::property_key_name;
+use crate::lower_types::{binding_ident_name, property_key_name};
 use crate::parser::SourceFile;
 
 /// Context for lowering JSX trees into `ViewNodeIR` and collecting discovered routes.
@@ -104,6 +102,10 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         let name = jsx_element_name(&el.opening_element.name);
 
         match name.as_str() {
+            "React.Fragment" => {
+                let children = self.lower_children(&el.children);
+                return ViewNodeIR::Fragment(children);
+            }
             "BrowserRouter" | "HashRouter" | "MemoryRouter" => {
                 let children = self.lower_children(&el.children);
                 return ViewNodeIR::Router { children };
@@ -245,13 +247,13 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         }
 
         let style = if dynamic_class.is_some() && static_class.is_none() {
-            let mut base = base_tag_style("a", self.stylesheet);
-            if !static_inline.is_empty() {
+            if static_inline.is_empty() {
+                NativeStyle::default()
+            } else {
                 let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
                 self.emit_style_warnings(warnings, class_span);
-                base = base.merge(&inline_style);
+                inline_style
             }
-            base
         } else {
             let (resolved, warnings) = resolve_element_style(
                 "a",
@@ -315,13 +317,13 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         }
 
         let style = if dynamic_class.is_some() && static_class.is_none() {
-            let mut base = base_tag_style("canvas", self.stylesheet);
-            if !static_inline.is_empty() {
+            if static_inline.is_empty() {
+                NativeStyle::default()
+            } else {
                 let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
                 self.emit_style_warnings(warnings, class_span);
-                base = base.merge(&inline_style);
+                inline_style
             }
-            base
         } else {
             let (resolved, warnings) = resolve_element_style(
                 "canvas",
@@ -940,7 +942,11 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
 
             if let Some(event_kind) = match_event_kind(&attr_name) {
                 if let Some(val) = &a.value {
-                    let handler = self.lower_attr_expr(val);
+                    let handler = if event_kind == EventKind::KeyDown {
+                        self.lower_keydown_attr_expr(val)
+                    } else {
+                        self.lower_attr_expr(val)
+                    };
                     events.push(EventBinding {
                         event: event_kind,
                         handler,
@@ -968,13 +974,13 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         }
 
         let style = if dynamic_class.is_some() && static_class.is_none() {
-            let mut base = base_tag_style(&tag, self.stylesheet);
-            if !static_inline.is_empty() {
+            if static_inline.is_empty() {
+                NativeStyle::default()
+            } else {
                 let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
                 self.emit_style_warnings(warnings, class_span);
-                base = base.merge(&inline_style);
+                inline_style
             }
-            base
         } else {
             let (resolved, warnings) = resolve_element_style(
                 &tag,
@@ -1148,6 +1154,35 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         }
     }
 
+    fn lower_keydown_attr_expr(&mut self, val: &JSXAttributeValue<'a>) -> ExprIR {
+        if let JSXAttributeValue::ExpressionContainer(c) = val
+            && let Some(expr) = c.expression.as_expression()
+        {
+            let keydown_param = match unwrap_expr(expr) {
+                Expression::ArrowFunctionExpression(arrow) => arrow
+                    .params
+                    .items
+                    .first()
+                    .and_then(|p| binding_ident_name(&p.pattern)),
+                Expression::FunctionExpression(func) => func
+                    .params
+                    .items
+                    .first()
+                    .and_then(|p| binding_ident_name(&p.pattern)),
+                _ => None,
+            };
+            if keydown_param.is_some() {
+                let mut lowerer = ExprLowerer::new(self.source_file, self.diagnostics)
+                    .with_keydown_param(keydown_param);
+                if let Some(imports) = self.shader_imports {
+                    lowerer = lowerer.with_shader_imports(imports);
+                }
+                return lowerer.lower_expr(expr);
+            }
+        }
+        self.lower_attr_expr(val)
+    }
+
     fn lower_expr(&mut self, expr: &Expression<'a>) -> ExprIR {
         let mut lowerer = ExprLowerer::new(self.source_file, self.diagnostics);
         if let Some(imports) = self.shader_imports {
@@ -1165,14 +1200,6 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             );
         }
     }
-}
-
-fn base_tag_style(tag: &str, stylesheet: &CssStylesheet) -> NativeStyle {
-    let mut style = default_tag_style(tag);
-    if let Some(tag_style) = stylesheet.tags.get(&tag.trim().to_ascii_lowercase()) {
-        style = style.merge(tag_style);
-    }
-    style
 }
 
 fn element_has_attr(el: &JSXElement<'_>, target: &str) -> bool {
@@ -1263,10 +1290,10 @@ fn is_nullish_expr(expr: &Expression<'_>) -> bool {
     }
 }
 
-/// Normalize JSX text whitespace following React's JSX whitespace rules.
+/// Normalize JSX text whitespace following React's JSX whitespace rules and decode common HTML entities.
 pub fn normalize_jsx_text(raw: &str) -> String {
     if !raw.contains(['\n', '\r']) {
-        return raw.to_string();
+        return decode_html_entities(raw);
     }
 
     let lines: Vec<&str> = raw.split('\n').collect();
@@ -1313,6 +1340,38 @@ pub fn normalize_jsx_text(raw: &str) -> String {
         }
     }
 
+    decode_html_entities(&out)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let matched = [
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&apos;", "'"),
+            ("&nbsp;", " "),
+        ]
+        .into_iter()
+        .find(|(entity, _)| after.starts_with(entity));
+        if let Some((entity, replacement)) = matched {
+            out.push_str(replacement);
+            rest = &after[entity.len()..];
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 

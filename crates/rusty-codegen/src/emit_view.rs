@@ -160,7 +160,7 @@ fn emit_container_style(
         if style.is_default() {
             format!("cx.style_classes(\"{tag}\", {dc_str})")
         } else {
-            format!("{base_style}.merge(&cx.style_classes(\"{tag}\", {dc_str}))")
+            format!("cx.style_classes(\"{tag}\", {dc_str}).merge(&{base_style})")
         }
     } else {
         base_style
@@ -473,16 +473,25 @@ fn emit_element(el: &ElementNode, ctx: &CodegenCtx, scope: &Scope, depth: usize)
     let inner_pad = indent(depth + 1);
     let mut lines = vec![format!("{pad}el(\"{}\")", escape_rust_string(&el.tag))];
 
-    if !el.style.is_default() {
-        lines.push(format!("{inner_pad}.style({})", emit_style_expr(&el.style)));
-    }
-
     if let Some(dc) = &el.dynamic_class {
         let dc_str = emit_expr_as_str(dc, ctx, scope);
-        lines.push(format!(
-            "{inner_pad}.merge_style(cx.style_classes(\"{}\", {dc_str}))",
-            escape_rust_string(&el.tag)
-        ));
+        if el.style.is_default() {
+            lines.push(format!(
+                "{inner_pad}.merge_style(cx.style_classes(\"{}\", {dc_str}))",
+                escape_rust_string(&el.tag)
+            ));
+        } else {
+            lines.push(format!(
+                "{inner_pad}.style(cx.style_classes(\"{}\", {dc_str}))",
+                escape_rust_string(&el.tag)
+            ));
+            lines.push(format!(
+                "{inner_pad}.merge_style({})",
+                emit_style_expr(&el.style)
+            ));
+        }
+    } else if !el.style.is_default() {
+        lines.push(format!("{inner_pad}.style({})", emit_style_expr(&el.style)));
     }
 
     let mut dyn_style_fields = Vec::new();
@@ -641,11 +650,18 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
             }
         }
         ExprIR::Ident(name) => {
-            let rust_name = scope
-                .get(name)
+            let binding = scope.get(name);
+            let rust_name = binding
                 .map(|b| b.rust_name.clone())
                 .unwrap_or_else(|| var_ident(name));
-            let call_stmt = if takes_string {
+            let is_setter = binding.is_some_and(|b| b.kind == VarKind::Setter);
+            let call_stmt = if is_setter {
+                if takes_string {
+                    format!("{rust_name}.set({arg_name});")
+                } else {
+                    format!("{rust_name}.set(());")
+                }
+            } else if takes_string {
                 format!("{rust_name}.call({arg_name});")
             } else {
                 format!("{rust_name}.call(());")
@@ -655,7 +671,7 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
             } else {
                 "move ||".to_string()
             };
-            if scope.get(name).is_some() {
+            if binding.is_some() {
                 format!("{{ let {rust_name} = {rust_name}.clone(); {sig} {{ {call_stmt} }} }}")
             } else {
                 format!("{sig} {{ {call_stmt} }}")

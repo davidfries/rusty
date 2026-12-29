@@ -86,12 +86,18 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         loaded.push((rel_path.clone(), text));
     }
 
+    let allocator = Allocator::default();
+    let source_file_wrappers: Vec<SourceFile<'_>> = loaded
+        .iter()
+        .map(|(rel_path, text)| SourceFile::new(rel_path.as_str(), text.as_str()))
+        .collect();
+
     let mut global_structs: HashMap<String, Vec<FieldDef>> = HashMap::new();
-    for (rel_path, text) in &loaded {
-        let allocator = Allocator::default();
-        let source_file = SourceFile::new(rel_path, text);
-        let (program, _errors) = parse_ast(&allocator, &source_file);
+    let mut parsed = Vec::with_capacity(source_file_wrappers.len());
+    for source_file in &source_file_wrappers {
+        let (program, parse_diags) = parse_ast(&allocator, source_file);
         collect_struct_defs(&program, &mut global_structs);
+        parsed.push((source_file, program, parse_diags));
     }
 
     let mut types = Vec::new();
@@ -101,20 +107,17 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
     let mut entry_rendered_root: Option<String> = None;
     let mut fallback_rendered_root: Option<String> = None;
 
-    for (rel_path, text) in &loaded {
-        let allocator = Allocator::default();
-        let source_file = SourceFile::new(rel_path, text);
-        let (program, parse_diags) = parse_ast(&allocator, &source_file);
+    for (source_file, program, parse_diags) in parsed {
         diagnostics.extend(parse_diags);
 
         let module = lower_program_with_shaders(
             &program,
-            &source_file,
+            source_file,
             &scanned.stylesheet,
             &global_structs,
             &shader_const_names,
         );
-        if rel_path == &scanned.entry_file {
+        if source_file.path == scanned.entry_file {
             entry_rendered_root = module.rendered_root.or(entry_rendered_root);
         } else if fallback_rendered_root.is_none() {
             fallback_rendered_root = module.rendered_root;

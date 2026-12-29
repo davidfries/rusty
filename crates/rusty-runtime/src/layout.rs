@@ -77,6 +77,8 @@ pub struct ComputedNode {
     pub content_x: f32,
     pub content_y: f32,
     pub content_width: f32,
+    pub content_height: f32,
+    pub(crate) subtree_bounds: [f32; 4],
     pub kind: ComputedNodeKind,
     pub style: NativeStyle,
     pub inherited: InheritedStyle,
@@ -177,7 +179,7 @@ impl LayoutTree {
         clip: Option<[f32; 4]>,
     ) -> Option<usize> {
         let node = self.nodes.get(node_id)?;
-        if node.hidden {
+        if node.hidden || node.style.opacity.unwrap_or(1.0) <= 0.001 {
             return None;
         }
         if let Some([cx, cy, cw, ch]) = clip
@@ -208,15 +210,22 @@ impl LayoutTree {
     }
 
     /// Walk up from `node_id` to find the nearest interactive element (`on_click`, input, or
-    /// submit button inside a form).
+    /// submit button inside a form). Stops at disabled `<button>`/`<input>` controls so callers
+    /// see `disabled == true` instead of bubbling to a parent `on_click`.
     pub fn find_interactive_ancestor(&self, node_id: usize) -> Option<usize> {
         let mut cur = Some(node_id);
         while let Some(id) = cur {
             let node = self.nodes.get(id)?;
-            if !node.hidden
-                && (node.on_click.is_some() || node.is_input() || self.should_submit_form(id))
-            {
-                return Some(id);
+            if !node.hidden {
+                let is_disabled_control =
+                    node.disabled && (node.tag() == Some("button") || node.is_input());
+                if is_disabled_control
+                    || node.on_click.is_some()
+                    || node.is_input()
+                    || self.should_submit_form(id)
+                {
+                    return Some(id);
+                }
             }
             cur = node.parent;
         }
@@ -372,6 +381,44 @@ pub(crate) fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0)]
 }
 
+fn union_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let a_empty = a[2] <= 0.0 || a[3] <= 0.0;
+    let b_empty = b[2] <= 0.0 || b[3] <= 0.0;
+    if a_empty {
+        return b;
+    }
+    if b_empty {
+        return a;
+    }
+    let x1 = a[0].min(b[0]);
+    let y1 = a[1].min(b[1]);
+    let x2 = (a[0] + a[2]).max(b[0] + b[2]);
+    let y2 = (a[1] + a[3]).max(b[1] + b[3]);
+    [x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0)]
+}
+
+pub(crate) fn expand_shadow_bounds(
+    style: &NativeStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    extra_pad: f32,
+) -> [f32; 4] {
+    let mut x0 = x - extra_pad;
+    let mut y0 = y - extra_pad;
+    let mut x1 = x + w + extra_pad;
+    let mut y1 = y + h + extra_pad;
+    if let Some(shadow) = style.box_shadow {
+        let pad = (shadow.spread + shadow.blur.max(0.0) * 0.5).max(0.0);
+        x0 = x0.min(x + shadow.offset_x - pad);
+        y0 = y0.min(y + shadow.offset_y - pad);
+        x1 = x1.max(x + w + shadow.offset_x + pad);
+        y1 = y1.max(y + h + shadow.offset_y + pad);
+    }
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
 enum MeasureKind {
     Text {
         content: String,
@@ -382,6 +429,7 @@ enum MeasureKind {
     },
     Input {
         display_text: String,
+        placeholder_text: Option<String>,
         font_size: f32,
         font_weight: FontWeight,
         line_height: Option<f32>,
@@ -502,14 +550,16 @@ impl LayoutBuilder {
             VNode::Element(elem) => {
                 let hidden = parent_hidden || elem.style.display == Some(Display::None);
                 let inherited = parent_inherited.apply(&elem.style);
-                let key_suffix = elem
+                let focus_key = if let Some(k) = elem
                     .key
                     .as_deref()
                     .or_else(|| elem.attrs.get("id").map(String::as_str))
-                    .or(elem.placeholder.as_deref());
-                let focus_key = match key_suffix {
-                    Some(k) => format!("{parent_path}/{}:{k}", elem.tag),
-                    None => format!("{parent_path}/{}:{index}", elem.tag),
+                {
+                    format!("{parent_path}/{}:{k}", elem.tag)
+                } else if let Some(ph) = elem.placeholder.as_deref() {
+                    format!("{parent_path}/{}:{index}:{ph}", elem.tag)
+                } else {
+                    format!("{parent_path}/{}:{index}", elem.tag)
                 };
 
                 let taffy_style = to_taffy_style(&elem.style, self.viewport_w, self.viewport_h);
@@ -525,6 +575,7 @@ impl LayoutBuilder {
                         .to_string();
                     let ctx = MeasureKind::Input {
                         display_text,
+                        placeholder_text: elem.placeholder.clone(),
                         font_size: inherited.font_size,
                         font_weight: inherited.font_weight,
                         line_height: inherited.line_height,
@@ -608,6 +659,38 @@ impl LayoutBuilder {
             - layout.border.left
             - layout.border.right)
             .max(0.0);
+        let content_height = (layout.size.height
+            - layout.padding.top
+            - layout.padding.bottom
+            - layout.border.top
+            - layout.border.bottom)
+            .max(0.0);
+
+        let is_input = matches!(&draft.kind, ComputedNodeKind::Element { tag } if tag == "input" || tag == "textarea");
+        let focus_pad = if is_input { 2.0 } else { 0.0 };
+        let base_bounds = expand_shadow_bounds(
+            &draft.style,
+            abs_x,
+            abs_y,
+            layout.size.width,
+            layout.size.height,
+            focus_pad,
+        );
+        let own_bounds = if let Some(ref hover) = draft.style.hover {
+            union_rect(
+                base_bounds,
+                expand_shadow_bounds(
+                    hover,
+                    abs_x,
+                    abs_y,
+                    layout.size.width,
+                    layout.size.height,
+                    focus_pad,
+                ),
+            )
+        } else {
+            base_bounds
+        };
 
         let line_height =
             FontEngine::resolve_line_height(draft.inherited.font_size, draft.inherited.line_height);
@@ -634,6 +717,8 @@ impl LayoutBuilder {
             content_x,
             content_y,
             content_width,
+            content_height,
+            subtree_bounds: own_bounds,
             kind: draft.kind,
             style: draft.style,
             inherited: draft.inherited,
@@ -653,12 +738,18 @@ impl LayoutBuilder {
             hidden: draft.hidden,
         });
 
+        let clips = out[id].is_clips_children();
+        let mut subtree_bounds = own_bounds;
         let mut child_indices = Vec::with_capacity(draft.children.len());
         for child_taffy_id in draft.children {
             let child_idx = self.flatten(child_taffy_id, Some(id), abs_x, abs_y, font_engine, out);
+            if !clips && !out[child_idx].hidden {
+                subtree_bounds = union_rect(subtree_bounds, out[child_idx].subtree_bounds);
+            }
             child_indices.push(child_idx);
         }
         out[id].children = child_indices;
+        out[id].subtree_bounds = subtree_bounds;
         id
     }
 }
@@ -794,6 +885,7 @@ pub fn compute_layout(
                     }
                     MeasureKind::Input {
                         display_text,
+                        placeholder_text,
                         font_size,
                         font_weight,
                         line_height,
@@ -801,21 +893,42 @@ pub fn compute_layout(
                         is_textarea,
                     } => {
                         let lh = FontEngine::resolve_line_height(*font_size, *line_height);
-                        let text_w = font_engine.measure_line(
-                            display_text,
-                            *font_size,
-                            *font_weight,
-                            *letter_spacing,
-                        );
-                        let default_w = text_w.max(160.0).ceil();
-                        let default_h = if *is_textarea {
-                            (lh * 3.0).ceil()
+                        let ph_w = placeholder_text
+                            .as_deref()
+                            .map(|ph| {
+                                ph.split('\n')
+                                    .map(|line| {
+                                        font_engine.measure_line(
+                                            line,
+                                            *font_size,
+                                            *font_weight,
+                                            *letter_spacing,
+                                        )
+                                    })
+                                    .fold(0.0f32, f32::max)
+                            })
+                            .unwrap_or(0.0);
+                        if *is_textarea {
+                            let default_w = ph_w.clamp(240.0, 400.0).ceil();
+                            let width = known.width.unwrap_or(default_w);
+                            let lines = font_engine.wrap_preserved_lines(
+                                display_text,
+                                *font_size,
+                                *font_weight,
+                                *letter_spacing,
+                                width.max(1.0),
+                            );
+                            let default_h = (lines.len().max(3) as f32 * lh).ceil();
+                            Size {
+                                width,
+                                height: known.height.unwrap_or(default_h),
+                            }
                         } else {
-                            lh.ceil()
-                        };
-                        Size {
-                            width: known.width.unwrap_or(default_w),
-                            height: known.height.unwrap_or(default_h),
+                            let default_w = ph_w.clamp(200.0, 320.0).ceil();
+                            Size {
+                                width: known.width.unwrap_or(default_w),
+                                height: known.height.unwrap_or(lh.ceil()),
+                            }
                         }
                     }
                 }
@@ -1117,5 +1230,94 @@ mod tests {
         assert!((c2.width - 100.0).abs() < 0.5);
         assert!((c1.x - 110.0).abs() < 0.5);
         assert!((c2.x - 220.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn sibling_inputs_with_same_placeholder_have_distinct_focus_keys() {
+        let engine = FontEngine::bitmap_only();
+        let tree = el("div")
+            .child(el("input").placeholder("Search"))
+            .child(el("input").placeholder("Search"))
+            .build();
+        let layout = compute_layout(&tree, 800.0, 600.0, &engine);
+        let inputs: Vec<&ComputedNode> = layout.nodes.iter().filter(|n| n.is_input()).collect();
+        assert_eq!(inputs.len(), 2);
+        assert_ne!(inputs[0].focus_key, inputs[1].focus_key);
+    }
+
+    #[test]
+    fn input_width_stays_fixed_and_textarea_measures_multiline() {
+        let engine = FontEngine::bitmap_only();
+        let row_style = || NativeStyle {
+            display: Some(Display::Flex),
+            flex_direction: Some(FlexDirection::Row),
+            ..Default::default()
+        };
+        let short_input = el("div")
+            .style(row_style())
+            .child(el("input").placeholder("Name").value("a"))
+            .build();
+        let long_input = el("div")
+            .style(row_style())
+            .child(
+                el("input")
+                    .placeholder("Name")
+                    .value("a very long string typed by the user that should not grow the box"),
+            )
+            .build();
+        let short_layout = compute_layout(&short_input, 800.0, 600.0, &engine);
+        let long_layout = compute_layout(&long_input, 800.0, 600.0, &engine);
+        assert_eq!(short_layout.nodes[1].width, long_layout.nodes[1].width);
+        assert_eq!(short_layout.nodes[1].width, 200.0);
+
+        let ta = el("div")
+            .style(row_style())
+            .child(el("textarea").value("line 1\nline 2\nline 3\nline 4\nline 5"))
+            .build();
+        let ta_layout = compute_layout(&ta, 800.0, 600.0, &engine);
+        let lh = ta_layout.nodes[1].line_height;
+        assert!(ta_layout.nodes[1].height >= lh * 5.0 - 0.1);
+    }
+
+    #[test]
+    fn disabled_button_blocks_parent_click_and_opacity_zero_skips_hit_test() {
+        let engine = FontEngine::bitmap_only();
+        let tree = el("div")
+            .style(NativeStyle {
+                width: Some(Dimension::Px(200.0)),
+                height: Some(Dimension::Px(100.0)),
+                ..Default::default()
+            })
+            .on_click(|| {})
+            .child(
+                el("button")
+                    .disabled(true)
+                    .style(NativeStyle {
+                        width: Some(Dimension::Px(100.0)),
+                        height: Some(Dimension::Px(40.0)),
+                        ..Default::default()
+                    })
+                    .child(text("Nope")),
+            )
+            .child(
+                el("div")
+                    .style(NativeStyle {
+                        position: Some(Position::Absolute),
+                        inset: Edges::all(Dimension::Px(0.0)),
+                        opacity: Some(0.0),
+                        ..Default::default()
+                    })
+                    .on_click(|| {}),
+            )
+            .build();
+
+        let layout = compute_layout(&tree, 800.0, 600.0, &engine);
+        // Opacity 0 overlay must not intercept hit-testing at (10, 10).
+        let hit = layout.hit_test(10.0, 10.0, 0.0).expect("should hit button");
+        let interactive = layout
+            .find_interactive_ancestor(hit)
+            .expect("should stop at disabled button");
+        assert!(layout.nodes[interactive].disabled);
+        assert_eq!(layout.nodes[interactive].tag(), Some("button"));
     }
 }

@@ -1,12 +1,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusty_ir::{
-    AppIR, ArrowBody, AssignOp, BinaryOp, ElementNode, ExprIR, GeometryIR, MaterialIR, ParamIR,
-    SceneNodeIR, SpreadItem, StmtIR, TemplatePart, TypeDef, TypeIR, UnaryOp, Vec3IR, ViewNodeIR,
-    sanitize_rust_ident,
+    AppIR, ArrowBody, AssignOp, BinaryOp, ElementNode, ExprIR, GeometryIR, MaterialIR,
+    OptionalChainOp, ParamIR, SceneNodeIR, SpreadItem, StmtIR, TemplatePart, TypeDef, TypeIR,
+    UnaryOp, Vec3IR, ViewNodeIR, sanitize_rust_ident,
 };
 
-use crate::emit_types::{collect_callback_types, type_ir_to_rust};
+use crate::emit_types::{collect_callback_types, is_dom_event_type_name, type_ir_to_rust};
 use crate::util::{
     component_fn_name, const_fn_name, default_props_struct_name, escape_format_literal,
     escape_rust_string, format_f64, indent, indent_block, type_ident, var_ident,
@@ -241,7 +241,18 @@ impl Scope {
     }
 
     pub fn is_copy_binding(info: &BindingInfo) -> bool {
-        if info.is_fetch_response {
+        if info.is_fetch_response
+            || matches!(
+                info.kind,
+                VarKind::Setter
+                    | VarKind::Ref
+                    | VarKind::CallbackVar { .. }
+                    | VarKind::Handler { .. }
+                    | VarKind::Navigate
+                    | VarKind::Params
+                    | VarKind::Location
+            )
+        {
             return false;
         }
         matches!(
@@ -251,7 +262,7 @@ impl Scope {
     }
 }
 
-/// Emit a Rust expression, cloning a bare non-Copy variable so surrounding code keeps ownership.
+/// Emit a Rust expression, cloning a bare non-Copy variable or member access so surrounding code keeps ownership.
 pub fn emit_expr_owned(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
     match expr {
         ExprIR::Ident(name) => {
@@ -267,6 +278,24 @@ pub fn emit_expr_owned(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String
                 format!("{const_fn}()")
             } else {
                 var_ident(name)
+            }
+        }
+        ExprIR::Member { .. } => {
+            let emitted = emit_expr(expr, ctx, scope);
+            let is_copy = matches!(
+                infer_expr_type(expr, ctx, scope),
+                Some(TypeIR::Number | TypeIR::Bool | TypeIR::Void | TypeIR::Null)
+            );
+            if is_copy
+                || emitted.ends_with(".clone()")
+                || emitted.ends_with(".cloned()")
+                || emitted.ends_with(".get()")
+                || emitted.ends_with("as f64)")
+                || emitted == "std::f64::consts::PI"
+            {
+                emitted
+            } else {
+                format!("{emitted}.clone()")
             }
         }
         _ => emit_expr(expr, ctx, scope),
@@ -469,6 +498,7 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
             method,
             args,
         } => emit_method_call(receiver, method, args, ctx, scope),
+        ExprIR::OptionalChain { object, op } => emit_optional_chain(object, op, ctx, scope),
         ExprIR::ArrowFn {
             params,
             body,
@@ -527,6 +557,9 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
 }
 
 fn emit_member(object: &ExprIR, property: &str, ctx: &CodegenCtx, scope: &Scope) -> String {
+    if matches!(object, ExprIR::Ident(name) if name == "Math") && property == "PI" {
+        return "std::f64::consts::PI".to_string();
+    }
     if let ExprIR::Ident(name) = object
         && let Some(binding) = scope.get(name)
     {
@@ -898,6 +931,56 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
         if let Some(binding) = scope.get(name) {
             match &binding.kind {
                 VarKind::Setter => {
+                    if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first() {
+                        let mut bound = HashSet::new();
+                        let mut inner_scope = scope.child();
+                        inner_scope.in_try_block = false;
+                        inner_scope.expected_type = binding.ty.clone();
+                        let param_setup = if let Some(p) = params.first() {
+                            let rust_p = var_ident(&p.name);
+                            bound.insert(p.name.clone());
+                            bound.insert(rust_p.clone());
+                            inner_scope.insert(
+                                p.name.clone(),
+                                BindingInfo {
+                                    rust_name: rust_p.clone(),
+                                    kind: VarKind::LambdaParam,
+                                    ty: p.ty.clone().or_else(|| binding.ty.clone()),
+                                    is_fetch_response: false,
+                                },
+                            );
+                            Some(rust_p)
+                        } else {
+                            None
+                        };
+                        let free = match body {
+                            ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &bound),
+                            ArrowBody::Block(stmts) => {
+                                collect_free_vars_stmts(stmts, ctx, scope, &bound)
+                            }
+                        };
+                        let clones = clone_preamble(&free, scope);
+                        let body_code = match body {
+                            ArrowBody::Expr(e) => emit_expr_owned(e, ctx, &inner_scope),
+                            ArrowBody::Block(stmts) => {
+                                emit_arrow_block(stmts, false, ctx, &mut inner_scope)
+                            }
+                        };
+                        let closure = match param_setup {
+                            Some(rust_p) => format!(
+                                "move |__{rust_p}| {{ let {rust_p} = __{rust_p}.clone(); {body_code} }}"
+                            ),
+                            None => format!("move |_| {body_code}"),
+                        };
+                        if clones.is_empty() {
+                            return format!("{}.update({closure})", binding.rust_name);
+                        }
+                        return format!(
+                            "{}.update({{ {} {closure} }})",
+                            binding.rust_name,
+                            clones.join(" ")
+                        );
+                    }
                     let arg = args
                         .first()
                         .map(|a| emit_expr_owned(a, ctx, scope))
@@ -1005,6 +1088,67 @@ fn emit_method_call(
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
+    if let ExprIR::Ident(name) = receiver {
+        match name.as_str() {
+            "Math" => {
+                if let Some(code) = emit_math_method(method, args, ctx, scope) {
+                    return code;
+                }
+            }
+            "JSON" => {
+                if method == "stringify" {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr(a, ctx, scope))
+                        .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+                    return format!("serde_json::to_string(&{arg}).unwrap_or_default()");
+                }
+                if method == "parse" {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr_as_str(a, ctx, scope))
+                        .unwrap_or_else(|| "\"null\"".to_string());
+                    return format!(
+                        "serde_json::from_str::<serde_json::Value>({arg}).unwrap_or(serde_json::Value::Null)"
+                    );
+                }
+            }
+            "console" => {
+                if matches!(method, "log" | "warn" | "error") {
+                    let macro_name = if method == "log" {
+                        "println"
+                    } else {
+                        "eprintln"
+                    };
+                    if args.is_empty() {
+                        return format!("{macro_name}!()");
+                    }
+                    let placeholders = args
+                        .iter()
+                        .map(|a| {
+                            if matches!(
+                                infer_expr_type(a, ctx, scope),
+                                Some(TypeIR::String | TypeIR::Number | TypeIR::Bool)
+                            ) {
+                                "{}"
+                            } else {
+                                "{:?}"
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let emitted_args = args
+                        .iter()
+                        .map(|a| emit_expr(a, ctx, scope))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return format!("{macro_name}!(\"{placeholders}\", {emitted_args})");
+                }
+            }
+            _ => {}
+        }
+    }
+
     if method == "call"
         && let ExprIR::Ident(name) = receiver
         && let Some(binding) = scope.get(name)
@@ -1130,6 +1274,82 @@ fn emit_method_call(
                 "true".to_string()
             }
         }
+        "replace" => {
+            let from = args
+                .first()
+                .map(|a| emit_expr_as_str(a, ctx, scope))
+                .unwrap_or_else(|| "\"\"".to_string());
+            let to = args
+                .get(1)
+                .map(|a| emit_expr_as_str(a, ctx, scope))
+                .unwrap_or_else(|| "\"\"".to_string());
+            format!("{recv}.replacen({from}, {to}, 1)")
+        }
+        "replaceAll" => {
+            let from = args
+                .first()
+                .map(|a| emit_expr_as_str(a, ctx, scope))
+                .unwrap_or_else(|| "\"\"".to_string());
+            let to = args
+                .get(1)
+                .map(|a| emit_expr_as_str(a, ctx, scope))
+                .unwrap_or_else(|| "\"\"".to_string());
+            format!("{recv}.replace({from}, {to})")
+        }
+        "indexOf" => {
+            let Some(arg) = args.first() else {
+                return "(-1.0_f64)".to_string();
+            };
+            if matches!(recv_ty, Some(TypeIR::String)) {
+                format!(
+                    "{recv}.find({}).map(|i| i as f64).unwrap_or(-1.0_f64)",
+                    emit_expr_as_str(arg, ctx, scope)
+                )
+            } else {
+                format!(
+                    "{recv}.iter().position(|__item| __item == &{}).map(|i| i as f64).unwrap_or(-1.0_f64)",
+                    emit_expr(arg, ctx, scope)
+                )
+            }
+        }
+        "findIndex" => {
+            if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first() {
+                let (param_name, body_code) =
+                    emit_iter_callback(params, body, &recv_ty, true, ctx, scope);
+                format!(
+                    "{recv}.iter().position(|__{param_name}| {{ let {param_name} = (*__{param_name}).clone(); {body_code} }}).map(|i| i as f64).unwrap_or(-1.0_f64)"
+                )
+            } else {
+                "(-1.0_f64)".to_string()
+            }
+        }
+        "slice" => {
+            let Some(start_expr) = args.first() else {
+                return format!("{recv}.clone()");
+            };
+            let start = emit_expr(start_expr, ctx, scope);
+            if matches!(recv_ty, Some(TypeIR::String)) {
+                if let Some(end_expr) = args.get(1) {
+                    let end = emit_expr(end_expr, ctx, scope);
+                    format!(
+                        "{{ let __s = {recv}.as_str(); let __start = ({start}).max(0.0_f64) as usize; let __end = ({end}).max(0.0_f64) as usize; __s.chars().skip(__start).take(__end.saturating_sub(__start)).collect::<String>() }}"
+                    )
+                } else {
+                    format!(
+                        "{recv}.chars().skip(({start}).max(0.0_f64) as usize).collect::<String>()"
+                    )
+                }
+            } else if let Some(end_expr) = args.get(1) {
+                let end = emit_expr(end_expr, ctx, scope);
+                format!(
+                    "{{ let __slice_src = &{recv}; let __start = (({start}).max(0.0_f64) as usize).min(__slice_src.len()); let __end = (({end}).max(0.0_f64) as usize).clamp(__start, __slice_src.len()); __slice_src[__start..__end].to_vec() }}"
+                )
+            } else {
+                format!(
+                    "{{ let __slice_src = &{recv}; let __start = (({start}).max(0.0_f64) as usize).min(__slice_src.len()); __slice_src[__start..].to_vec() }}"
+                )
+            }
+        }
         "json" => {
             let target_ty = scope
                 .expected_type
@@ -1177,6 +1397,135 @@ fn emit_method_call(
     }
 }
 
+fn emit_math_method(
+    method: &str,
+    args: &[ExprIR],
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> Option<String> {
+    let unary = |fn_name: &str| {
+        let x = args
+            .first()
+            .map(|a| emit_expr(a, ctx, scope))
+            .unwrap_or_else(|| "0.0_f64".to_string());
+        format!("({x}).{fn_name}()")
+    };
+    match method {
+        "floor" => Some(unary("floor")),
+        "ceil" => Some(unary("ceil")),
+        "round" => Some(unary("round")),
+        "abs" => Some(unary("abs")),
+        "sqrt" => Some(unary("sqrt")),
+        "sin" => Some(unary("sin")),
+        "cos" => Some(unary("cos")),
+        "tan" => Some(unary("tan")),
+        "pow" => {
+            let a = args
+                .first()
+                .map(|x| emit_expr(x, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            let b = args
+                .get(1)
+                .map(|x| emit_expr(x, ctx, scope))
+                .unwrap_or_else(|| "1.0_f64".to_string());
+            Some(format!("({a}).powf({b})"))
+        }
+        "min" | "max" => {
+            let mut iter = args.iter().map(|x| emit_expr(x, ctx, scope));
+            let first = iter.next().unwrap_or_else(|| "0.0_f64".to_string());
+            let mut acc = format!("({first})");
+            for next in iter {
+                acc = format!("{acc}.{method}({next})");
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+fn emit_optional_chain(
+    object: &ExprIR,
+    op: &OptionalChainOp,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    let obj_code = emit_expr(object, ctx, scope);
+    let obj_ty = infer_expr_type(object, ctx, scope);
+    let is_opt = is_option_expr(object, ctx, scope) || obj_ty.is_none();
+    let inner_ty = match obj_ty {
+        Some(TypeIR::Option(inner)) => Some(*inner),
+        other => other,
+    };
+
+    let mut inner_scope = scope.child();
+    inner_scope.insert(
+        "__opt",
+        BindingInfo {
+            rust_name: "__opt".to_string(),
+            kind: VarKind::Local,
+            ty: inner_ty.clone(),
+            is_fetch_response: false,
+        },
+    );
+    let opt_ident = ExprIR::Ident("__opt".to_string());
+
+    let (body_code, returns_option) = match op {
+        OptionalChainOp::Member(prop) => {
+            let member_expr = ExprIR::Member {
+                object: Box::new(opt_ident),
+                property: prop.clone(),
+            };
+            let returns_opt = is_option_expr(&member_expr, ctx, &inner_scope);
+            (
+                emit_expr_owned(&member_expr, ctx, &inner_scope),
+                returns_opt,
+            )
+        }
+        OptionalChainOp::Index(index) => {
+            let idx_code = emit_expr(index, ctx, scope);
+            if matches!(inner_ty, Some(TypeIR::Map(_, _))) {
+                (format!("__opt.get(&{idx_code}).cloned()"), true)
+            } else {
+                (format!("__opt.get({idx_code} as usize).cloned()"), true)
+            }
+        }
+        OptionalChainOp::MethodCall { method, args } => {
+            let call_expr = ExprIR::MethodCall {
+                receiver: Box::new(opt_ident.clone()),
+                method: method.clone(),
+                args: args.clone(),
+            };
+            let returns_opt = is_option_expr(&call_expr, ctx, &inner_scope);
+            (
+                emit_method_call(&opt_ident, method, args, ctx, &inner_scope),
+                returns_opt,
+            )
+        }
+        OptionalChainOp::Call(args) => {
+            let body = if let Some(TypeIR::Callback { params, .. }) = &inner_ty {
+                emit_callback_call("__opt", params.len(), args, ctx, scope)
+            } else {
+                let emitted_args = args
+                    .iter()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("__opt({emitted_args})")
+            };
+            (body, false)
+        }
+    };
+
+    if is_opt {
+        let combinator = if returns_option { "and_then" } else { "map" };
+        format!("{obj_code}.as_ref().{combinator}(|__opt| {body_code})")
+    } else if returns_option {
+        format!("{{ let __opt = &{obj_code}; {body_code} }}")
+    } else {
+        format!("{{ let __opt = &{obj_code}; Some({body_code}) }}")
+    }
+}
+
 fn emit_iter_callback(
     params: &[ParamIR],
     body: &ArrowBody,
@@ -1190,6 +1539,7 @@ fn emit_iter_callback(
         _ => None,
     };
     let mut inner_scope = scope.child();
+    inner_scope.in_try_block = false;
     let param_name = if let Some(p) = params.first() {
         let rust_p = var_ident(&p.name);
         inner_scope.insert(
@@ -1252,6 +1602,7 @@ fn emit_arrow_fn(
 ) -> String {
     let mut bound = HashSet::new();
     let mut inner_scope = scope.child();
+    inner_scope.in_try_block = false;
     inner_scope.in_async = is_async || scope.in_async;
 
     let param_list = params
@@ -1424,16 +1775,28 @@ pub fn emit_stmt(
                     AssignOp::SubAssign => {
                         format!("{pad}{}.update(|v| *v -= {val});", binding.rust_name)
                     }
+                    AssignOp::MulAssign => {
+                        format!("{pad}{}.update(|v| *v *= {val});", binding.rust_name)
+                    }
+                    AssignOp::DivAssign => {
+                        format!("{pad}{}.update(|v| *v /= {val});", binding.rust_name)
+                    }
+                    AssignOp::ModAssign => {
+                        format!("{pad}{}.update(|v| *v %= {val});", binding.rust_name)
+                    }
                 };
             }
             let op_str = match op {
                 AssignOp::Assign => "=",
                 AssignOp::AddAssign => "+=",
                 AssignOp::SubAssign => "-=",
+                AssignOp::MulAssign => "*=",
+                AssignOp::DivAssign => "/=",
+                AssignOp::ModAssign => "%=",
             };
             format!(
                 "{pad}{} {op_str} {};",
-                emit_expr(target, ctx, scope),
+                emit_place_expr(target, ctx, scope),
                 emit_expr_owned(value, ctx, scope)
             )
         }
@@ -1457,6 +1820,14 @@ pub fn emit_stmt(
                 }
             }
         },
+        StmtIR::Throw(expr) => {
+            let msg = emit_expr(expr, ctx, scope);
+            if scope.in_try_block {
+                format!("{pad}return Err(anyhow::anyhow!(\"{{}}\", {msg}));")
+            } else {
+                format!("{pad}// uncaught throw: {msg}")
+            }
+        }
         StmtIR::If {
             test,
             consequent,
@@ -1528,17 +1899,58 @@ pub fn emit_stmt(
     }
 }
 
-/// Find variables declared inside `stmts` that are later reassigned with `StmtIR::Assign`.
+fn emit_place_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    match expr {
+        ExprIR::Ident(name) => scope
+            .get(name)
+            .map(|b| b.rust_name.clone())
+            .unwrap_or_else(|| var_ident(name)),
+        ExprIR::Index { object, index } => {
+            let obj = emit_place_expr(object, ctx, scope);
+            let idx = emit_expr(index, ctx, scope);
+            format!("{obj}[{idx} as usize]")
+        }
+        ExprIR::Member { object, property } => {
+            let obj = emit_place_expr(object, ctx, scope);
+            let field_name = match infer_expr_type(object, ctx, scope) {
+                Some(TypeIR::Named(struct_name)) => ctx
+                    .lookup_struct_field(&struct_name, property)
+                    .map(|f| f.rust_name.clone())
+                    .unwrap_or_else(|| var_ident(property)),
+                _ => var_ident(property),
+            };
+            format!("{obj}.{field_name}")
+        }
+        other => emit_expr(other, ctx, scope),
+    }
+}
+
+fn root_ident_name(expr: &ExprIR) -> Option<&str> {
+    match expr {
+        ExprIR::Ident(name) => Some(name.as_str()),
+        ExprIR::Member { object, .. } | ExprIR::Index { object, .. } => root_ident_name(object),
+        _ => None,
+    }
+}
+
+/// Find variables declared inside `stmts` that are later reassigned or mutated in place.
 pub fn find_reassigned_locals(stmts: &[StmtIR]) -> HashSet<String> {
     let mut out = HashSet::new();
     for stmt in stmts {
         match stmt {
-            StmtIR::Assign {
-                target: ExprIR::Ident(name),
-                ..
-            } => {
-                out.insert(name.clone());
-                out.insert(var_ident(name));
+            StmtIR::Assign { target, .. } => {
+                if let Some(name) = root_ident_name(target) {
+                    out.insert(name.to_string());
+                    out.insert(var_ident(name));
+                }
+            }
+            StmtIR::Expr(ExprIR::MethodCall {
+                receiver, method, ..
+            }) if matches!(method.as_str(), "push" | "pop") => {
+                if let Some(name) = root_ident_name(receiver) {
+                    out.insert(name.to_string());
+                    out.insert(var_ident(name));
+                }
             }
             StmtIR::If {
                 consequent,
@@ -1573,7 +1985,7 @@ fn stmt_contains_await(stmt: &StmtIR) -> bool {
         StmtIR::Let { init, .. } | StmtIR::Assign { value: init, .. } | StmtIR::Expr(init) => {
             expr_contains_await(init)
         }
-        StmtIR::Return(Some(e)) => expr_contains_await(e),
+        StmtIR::Return(Some(e)) | StmtIR::Throw(e) => expr_contains_await(e),
         StmtIR::If {
             test,
             consequent,
@@ -1629,6 +2041,16 @@ fn expr_contains_await(expr: &ExprIR) -> bool {
         ExprIR::MethodCall { receiver, args, .. } => {
             expr_contains_await(receiver) || args.iter().any(expr_contains_await)
         }
+        ExprIR::OptionalChain { object, op } => {
+            expr_contains_await(object)
+                || match op {
+                    OptionalChainOp::Member(_) => false,
+                    OptionalChainOp::Index(idx) => expr_contains_await(idx),
+                    OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                        args.iter().any(expr_contains_await)
+                    }
+                }
+        }
         ExprIR::ArrowFn { .. } => false,
         ExprIR::Fetch { url, body, .. } => {
             expr_contains_await(url) || body.as_deref().is_some_and(expr_contains_await)
@@ -1652,6 +2074,10 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
             .or_else(|| ctx.shaders.get(name).map(|_| TypeIR::String))
             .or_else(|| ctx.constants.get(name).and_then(|(_, t)| t.clone())),
         ExprIR::Member { object, property } => {
+            if matches!(object.as_ref(), ExprIR::Ident(name) if name == "Math") && property == "PI"
+            {
+                return Some(TypeIR::Number);
+            }
             if property == "length" {
                 return Some(TypeIR::Number);
             }
@@ -1734,45 +2160,125 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
             receiver,
             method,
             args,
-        } => match method.as_str() {
-            "trim" | "toLowerCase" | "toUpperCase" | "join" | "text" | "toString" | "toFixed" => {
-                Some(TypeIR::String)
-            }
-            "includes" | "startsWith" | "endsWith" | "some" | "every" => Some(TypeIR::Bool),
-            "split" => Some(TypeIR::Array(Box::new(TypeIR::String))),
-            "filter" => infer_expr_type(receiver, ctx, scope),
-            "find" => match infer_expr_type(receiver, ctx, scope) {
-                Some(TypeIR::Array(inner)) => Some(TypeIR::Option(inner)),
-                _ => None,
-            },
-            "map" => {
-                if let Some(ExprIR::ArrowFn {
-                    params,
-                    body: ArrowBody::Expr(e),
-                    ..
-                }) = args.first()
+        } => {
+            if let ExprIR::Ident(name) = receiver.as_ref() {
+                if name == "Math"
+                    && matches!(
+                        method.as_str(),
+                        "floor"
+                            | "ceil"
+                            | "round"
+                            | "abs"
+                            | "sqrt"
+                            | "sin"
+                            | "cos"
+                            | "tan"
+                            | "pow"
+                            | "min"
+                            | "max"
+                    )
                 {
-                    let mut inner_scope = scope.child();
-                    if let (Some(p), Some(TypeIR::Array(elem))) =
-                        (params.first(), infer_expr_type(receiver, ctx, scope))
-                    {
-                        inner_scope.insert(
-                            p.name.clone(),
-                            BindingInfo {
-                                rust_name: var_ident(&p.name),
-                                kind: VarKind::Local,
-                                ty: p.ty.clone().or(Some(*elem)),
-                                is_fetch_response: false,
-                            },
-                        );
-                    }
-                    infer_expr_type(e, ctx, &inner_scope).map(|t| TypeIR::Array(Box::new(t)))
-                } else {
-                    None
+                    return Some(TypeIR::Number);
+                }
+                if name == "JSON" {
+                    return match method.as_str() {
+                        "stringify" => Some(TypeIR::String),
+                        "parse" => Some(TypeIR::JsonValue),
+                        _ => None,
+                    };
                 }
             }
-            _ => None,
-        },
+            match method.as_str() {
+                "trim" | "toLowerCase" | "toUpperCase" | "join" | "text" | "toString"
+                | "toFixed" | "replace" | "replaceAll" => Some(TypeIR::String),
+                "indexOf" | "findIndex" => Some(TypeIR::Number),
+                "slice" => infer_expr_type(receiver, ctx, scope),
+                "includes" | "startsWith" | "endsWith" | "some" | "every" => Some(TypeIR::Bool),
+                "split" => Some(TypeIR::Array(Box::new(TypeIR::String))),
+                "filter" => infer_expr_type(receiver, ctx, scope),
+                "find" => match infer_expr_type(receiver, ctx, scope) {
+                    Some(TypeIR::Array(inner)) => Some(TypeIR::Option(inner)),
+                    _ => None,
+                },
+                "map" => {
+                    if let Some(ExprIR::ArrowFn {
+                        params,
+                        body: ArrowBody::Expr(e),
+                        ..
+                    }) = args.first()
+                    {
+                        let mut inner_scope = scope.child();
+                        if let (Some(p), Some(TypeIR::Array(elem))) =
+                            (params.first(), infer_expr_type(receiver, ctx, scope))
+                        {
+                            inner_scope.insert(
+                                p.name.clone(),
+                                BindingInfo {
+                                    rust_name: var_ident(&p.name),
+                                    kind: VarKind::Local,
+                                    ty: p.ty.clone().or(Some(*elem)),
+                                    is_fetch_response: false,
+                                },
+                            );
+                        }
+                        infer_expr_type(e, ctx, &inner_scope).map(|t| TypeIR::Array(Box::new(t)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        ExprIR::OptionalChain { object, op } => {
+            let inner_obj_ty = match infer_expr_type(object, ctx, scope) {
+                Some(TypeIR::Option(inner)) => Some(*inner),
+                other => other,
+            };
+            let mut inner_scope = scope.child();
+            inner_scope.insert(
+                "__opt",
+                BindingInfo {
+                    rust_name: "__opt".to_string(),
+                    kind: VarKind::Local,
+                    ty: inner_obj_ty.clone(),
+                    is_fetch_response: false,
+                },
+            );
+            let opt_ident = ExprIR::Ident("__opt".to_string());
+            let result_ty = match op {
+                OptionalChainOp::Member(prop) => infer_expr_type(
+                    &ExprIR::Member {
+                        object: Box::new(opt_ident),
+                        property: prop.clone(),
+                    },
+                    ctx,
+                    &inner_scope,
+                ),
+                OptionalChainOp::Index(_) => match inner_obj_ty {
+                    Some(TypeIR::Array(inner)) => Some(*inner),
+                    Some(TypeIR::Map(_, val)) => Some(*val),
+                    _ => None,
+                },
+                OptionalChainOp::MethodCall { method, args } => infer_expr_type(
+                    &ExprIR::MethodCall {
+                        receiver: Box::new(opt_ident),
+                        method: method.clone(),
+                        args: args.clone(),
+                    },
+                    ctx,
+                    &inner_scope,
+                ),
+                OptionalChainOp::Call(_) => match inner_obj_ty {
+                    Some(TypeIR::Callback { ret, .. }) => Some(*ret),
+                    _ => None,
+                },
+            };
+            Some(match result_ty {
+                Some(TypeIR::Option(inner)) => TypeIR::Option(inner),
+                Some(inner) => TypeIR::Option(Box::new(inner)),
+                None => TypeIR::Option(Box::new(TypeIR::Any)),
+            })
+        }
         ExprIR::Unsupported { .. } => Some(TypeIR::Option(Box::new(TypeIR::String))),
         ExprIR::Call { callee, .. } => {
             if let ExprIR::Ident(name) = callee.as_ref() {
@@ -1795,8 +2301,10 @@ pub fn is_string_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> bool {
 }
 
 pub fn is_option_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> bool {
-    matches!(expr, ExprIR::NullLit | ExprIR::Unsupported { .. })
-        || matches!(infer_expr_type(expr, ctx, scope), Some(TypeIR::Option(_)))
+    matches!(
+        expr,
+        ExprIR::NullLit | ExprIR::OptionalChain { .. } | ExprIR::Unsupported { .. }
+    ) || matches!(infer_expr_type(expr, ctx, scope), Some(TypeIR::Option(_)))
 }
 
 /// Build `let x = x.clone();` preamble statements for captured non-Copy outer variables.
@@ -1927,6 +2435,18 @@ fn visit_expr_free(
                 visit_expr_free(a, ctx, scope, bound, out);
             }
         }
+        ExprIR::OptionalChain { object, op } => {
+            visit_expr_free(object, ctx, scope, bound, out);
+            match op {
+                OptionalChainOp::Member(_) => {}
+                OptionalChainOp::Index(idx) => visit_expr_free(idx, ctx, scope, bound, out),
+                OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                    for a in args {
+                        visit_expr_free(a, ctx, scope, bound, out);
+                    }
+                }
+            }
+        }
         ExprIR::ArrowFn { params, body, .. } => {
             let mut inner = bound.clone();
             for p in params {
@@ -1973,7 +2493,7 @@ fn visit_stmts_free(
                 visit_expr_free(target, ctx, scope, bound, out);
                 visit_expr_free(value, ctx, scope, bound, out);
             }
-            StmtIR::Expr(e) | StmtIR::Return(Some(e)) => {
+            StmtIR::Expr(e) | StmtIR::Return(Some(e)) | StmtIR::Throw(e) => {
                 visit_expr_free(e, ctx, scope, bound, out);
             }
             StmtIR::If {
@@ -2279,14 +2799,18 @@ pub fn handler_is_zero_arg_event(
     }
     if handler.params.len() == 1 {
         let p = &handler.params[0];
-        let is_any_or_untyped = matches!(p.ty, None | Some(TypeIR::Any | TypeIR::Void));
+        let is_any_or_event = match p.ty.as_ref() {
+            None | Some(TypeIR::Any | TypeIR::Void) => true,
+            Some(TypeIR::Named(name)) => is_dom_event_type_name(name),
+            _ => false,
+        };
         let has_prevent_default = handler
             .body
             .iter()
             .any(|s| matches!(s, StmtIR::PreventDefault));
         let bound_to_zero_arg_event = event_bound_handlers.contains(&handler.name)
             || event_bound_handlers.contains(&var_ident(&handler.name));
-        if is_any_or_untyped && (has_prevent_default || bound_to_zero_arg_event) {
+        if is_any_or_event && (has_prevent_default || bound_to_zero_arg_event) {
             return true;
         }
     }

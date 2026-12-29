@@ -962,3 +962,263 @@ export function Spinner() {
         other => panic!("expected div wrapper, got {other:?}"),
     }
 }
+
+#[test]
+fn lowers_react_namespace_hooks_fragment_null_state_and_event_helpers() {
+    let source = r#"
+import React from "react";
+
+export function Widget() {
+  const [selected, setSelected] = React.useState(null);
+  const elRef = React.useRef(null);
+  const label = React.useMemo(() => "hi", [selected]);
+  const cb = React.useCallback((x: string) => {
+    setSelected(x);
+  }, []);
+  React.useEffect(() => {
+    setSelected("ready");
+  }, []);
+
+  const keys = [{ key: "a" }].map((e) => e.key);
+
+  return (
+    <React.Fragment>
+      <input
+        onChange={(e) => setSelected(e.currentTarget.value)}
+        onKeyDown={(evt) => {
+          if (evt.key === "Enter") {
+            cb(label);
+          }
+        }}
+      />
+      <span>{keys.length}</span>
+    </React.Fragment>
+  );
+}
+"#;
+
+    let module = parse_source_file("src/Widget.tsx", source, &CssStylesheet::default()).unwrap();
+    let comp = &module.components[0];
+
+    assert!(matches!(
+        &comp.hooks[0],
+        HookIR::UseState {
+            state_var,
+            value_type: TypeIR::Option(inner),
+            ..
+        } if state_var == "selected" && **inner == TypeIR::JsonValue
+    ));
+    assert!(matches!(
+        &comp.hooks[1],
+        HookIR::UseRef {
+            var_name,
+            value_type: TypeIR::Option(inner),
+            ..
+        } if var_name == "elRef" && **inner == TypeIR::JsonValue
+    ));
+    assert!(matches!(&comp.hooks[2], HookIR::UseMemo { var_name, .. } if var_name == "label"));
+    assert!(matches!(&comp.hooks[3], HookIR::UseCallback { var_name, .. } if var_name == "cb"));
+    assert!(matches!(&comp.hooks[4], HookIR::UseEffect { .. }));
+
+    // Ensure `items.map((e) => e.key)` was NOT rewritten to EventTargetValue.
+    let keys_local = comp.locals.iter().find(|l| l.name == "keys").unwrap();
+    assert!(matches!(
+        &keys_local.init,
+        ExprIR::MethodCall { method, args, .. }
+            if method == "map" && matches!(
+                args.first(),
+                Some(ExprIR::ArrowFn {
+                    body: rusty_ir::ArrowBody::Expr(expr),
+                    ..
+                }) if matches!(expr.as_ref(), ExprIR::Member { property, .. } if property == "key")
+            )
+    ));
+
+    match &comp.body {
+        ViewNodeIR::Fragment(children) => match &children[0] {
+            ViewNodeIR::Element(input) => {
+                assert_eq!(input.events.len(), 2);
+                assert!(matches!(
+                    &input.events[0].handler,
+                    ExprIR::ArrowFn {
+                        body: rusty_ir::ArrowBody::Expr(expr),
+                        ..
+                    } if matches!(expr.as_ref(), ExprIR::Call { args, .. } if args == &[ExprIR::EventTargetValue])
+                ));
+                assert!(matches!(
+                    &input.events[1].handler,
+                    ExprIR::ArrowFn {
+                        body: rusty_ir::ArrowBody::Block(stmts),
+                        ..
+                    } if matches!(
+                        stmts.first(),
+                        Some(StmtIR::If {
+                            test: ExprIR::Binary { left, .. },
+                            ..
+                        }) if **left == ExprIR::EventTargetValue
+                    )
+                ));
+            }
+            other => panic!("expected input element, got {other:?}"),
+        },
+        other => panic!("expected React.Fragment, got {other:?}"),
+    }
+}
+
+#[test]
+fn lowers_compound_assign_throw_optional_chain_and_html_entities() {
+    let source = r#"
+export function Demo(user: any, items: string[], fnOpt: any) {
+  function run() {
+    let n = 2;
+    n *= 3;
+    n /= 2;
+    n %= 4;
+    if (n === 0) {
+      throw new Error("boom");
+    }
+    throw "raw";
+  }
+
+  const a = user?.name;
+  const b = user?.greet("hi");
+  const c = items?.[0];
+  const d = user?.profile?.city;
+  const e = fnOpt?.(1);
+
+  return <div>Tom &amp; Jerry &lt;3&gt; &quot;ok&quot; &#39;a&#39; &apos;b&apos;&nbsp;end &amp;lt;</div>;
+}
+"#;
+
+    let module = parse_source_file("src/Demo.tsx", source, &CssStylesheet::default()).unwrap();
+    let comp = &module.components[0];
+
+    let run = comp.handlers.iter().find(|h| h.name == "run").unwrap();
+    assert!(matches!(
+        &run.body[1],
+        StmtIR::Assign {
+            op: rusty_ir::AssignOp::MulAssign,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[2],
+        StmtIR::Assign {
+            op: rusty_ir::AssignOp::DivAssign,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[3],
+        StmtIR::Assign {
+            op: rusty_ir::AssignOp::ModAssign,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &run.body[4],
+        StmtIR::If { consequent, .. }
+            if matches!(consequent.first(), Some(StmtIR::Throw(ExprIR::StringLit(s))) if s == "boom")
+    ));
+    assert!(matches!(
+        &run.body[5],
+        StmtIR::Throw(ExprIR::StringLit(s)) if s == "raw"
+    ));
+
+    let find_local = |name: &str| &comp.locals.iter().find(|l| l.name == name).unwrap().init;
+    assert!(matches!(
+        find_local("a"),
+        ExprIR::OptionalChain { op: rusty_ir::OptionalChainOp::Member(prop), .. } if prop == "name"
+    ));
+    assert!(matches!(
+        find_local("b"),
+        ExprIR::OptionalChain { op: rusty_ir::OptionalChainOp::MethodCall { method, args }, .. }
+            if method == "greet" && args.len() == 1
+    ));
+    assert!(matches!(
+        find_local("c"),
+        ExprIR::OptionalChain {
+            op: rusty_ir::OptionalChainOp::Index(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        find_local("d"),
+        ExprIR::OptionalChain {
+            object,
+            op: rusty_ir::OptionalChainOp::Member(city),
+        } if city == "city" && matches!(
+            object.as_ref(),
+            ExprIR::OptionalChain { op: rusty_ir::OptionalChainOp::Member(profile), .. } if profile == "profile"
+        )
+    ));
+    assert!(matches!(
+        find_local("e"),
+        ExprIR::OptionalChain { op: rusty_ir::OptionalChainOp::Call(args), .. } if args.len() == 1
+    ));
+
+    match &comp.body {
+        ViewNodeIR::Element(div) => {
+            assert_eq!(
+                div.children,
+                vec![ViewNodeIR::Text(
+                    "Tom & Jerry <3> \"ok\" 'a' 'b' end &lt;".to_string()
+                )]
+            );
+        }
+        other => panic!("expected div element, got {other:?}"),
+    }
+}
+
+#[test]
+fn scanner_skips_dts_and_dynamic_class_preserves_only_static_inline() {
+    let dir = std::env::temp_dir().join(format!("rusty-frontend-slice1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name": "slice1-test"}"#).unwrap();
+    std::fs::write(
+        dir.join("src/vite-env.d.ts"),
+        "/// <reference types=\"vite/client\" />\ndeclare const X: string;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/types.ts"),
+        "export interface CardProps { title: string; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/App.tsx"),
+        r##"
+import type { CardProps } from "./types";
+export function App({ title }: CardProps) {
+  const cls = "bg-blue-600";
+  return <button className={cls} style={{ color: "#38bdf8" }}>{title}</button>;
+}
+"##,
+    )
+    .unwrap();
+
+    let app = parse_project(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        !app.source_files.iter().any(|f| f.ends_with(".d.ts")),
+        "expected .d.ts files to be skipped, got {:?}",
+        app.source_files
+    );
+    let comp = app.components.iter().find(|c| c.name == "App").unwrap();
+    assert_eq!(comp.props.len(), 1);
+    assert_eq!(comp.props[0].name, "title");
+    assert_eq!(comp.props[0].ty, TypeIR::String);
+
+    match &comp.body {
+        ViewNodeIR::Element(btn) => {
+            assert_eq!(btn.style.color, Some(rusty_style::Color::rgb(56, 189, 248)));
+            assert_eq!(
+                btn.style.background_color, None,
+                "default button background must not be baked in when dynamic_class is present"
+            );
+        }
+        other => panic!("expected button element, got {other:?}"),
+    }
+}

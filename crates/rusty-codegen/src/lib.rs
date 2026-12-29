@@ -6,6 +6,7 @@ mod emit_view;
 mod report;
 mod util;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,7 +59,8 @@ pub struct GeneratedProject {
 }
 
 impl GeneratedProject {
-    /// Write all generated files under `out_dir`, creating parent directories as needed.
+    /// Write all generated files under `out_dir`, creating parent directories as needed,
+    /// skipping unchanged files to preserve mtimes, and pruning stale component `.rs` files.
     pub fn write_to_dir(&self, out_dir: &Path) -> anyhow::Result<()> {
         for file in &self.files {
             let dest = out_dir.join(&file.relative_path);
@@ -66,8 +68,47 @@ impl GeneratedProject {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("creating directory {}", parent.display()))?;
             }
-            fs::write(&dest, &file.content)
-                .with_context(|| format!("writing {}", dest.display()))?;
+            let should_write = match fs::read(&dest) {
+                Ok(existing) => existing != file.content.as_bytes(),
+                Err(_) => true,
+            };
+            if should_write {
+                fs::write(&dest, &file.content)
+                    .with_context(|| format!("writing {}", dest.display()))?;
+            }
+        }
+
+        let components_dir = out_dir.join("src/components");
+        if components_dir.is_dir() {
+            let keep: HashSet<&str> = self
+                .files
+                .iter()
+                .filter_map(|f| {
+                    let path = Path::new(&f.relative_path);
+                    if path.parent() == Some(Path::new("src/components")) {
+                        path.file_name()?.to_str()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for entry in fs::read_dir(&components_dir)
+                .with_context(|| format!("reading directory {}", components_dir.display()))?
+            {
+                let entry = entry
+                    .with_context(|| format!("reading entry in {}", components_dir.display()))?;
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| !keep.contains(name))
+                {
+                    fs::remove_file(&path)
+                        .with_context(|| format!("removing stale file {}", path.display()))?;
+                }
+            }
         }
         Ok(())
     }

@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use rusty_style::Color;
 use winit::window::Window;
 
-use crate::gpu::renderer::{GpuAdapterInfo, OrbitState, WgpuContext, configured_backends};
+use crate::gpu::renderer::{GpuAdapterInfo, WgpuContext, configured_backends};
 use crate::gpu::types::GpuSurface;
 use crate::layout::LayoutTree;
 use crate::renderer::{GpuViewportLayer, InteractionState};
@@ -195,7 +195,7 @@ pub(crate) struct GpuWindowPresenter {
     ctx: WgpuContext,
     is_srgb_target: bool,
     composite_bgl: wgpu::BindGroupLayout,
-    composite_opaque_pipeline: wgpu::RenderPipeline,
+    composite_viewport_pipeline: wgpu::RenderPipeline,
     composite_ui_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     ui_texture: wgpu::Texture,
@@ -302,13 +302,13 @@ impl GpuWindowPresenter {
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(COMPOSITE_WGSL)),
         });
 
-        let composite_opaque_pipeline = create_composite_pipeline(
+        let composite_viewport_pipeline = create_composite_pipeline(
             device,
             &composite_layout,
             &composite_shader,
             format,
-            wgpu::BlendState::REPLACE,
-            "rusty-composite-opaque",
+            wgpu::BlendState::ALPHA_BLENDING,
+            "rusty-composite-viewport",
         );
         let composite_ui_pipeline = create_composite_pipeline(
             device,
@@ -360,7 +360,7 @@ impl GpuWindowPresenter {
             ctx,
             is_srgb_target,
             composite_bgl,
-            composite_opaque_pipeline,
+            composite_viewport_pipeline,
             composite_ui_pipeline,
             sampler,
             ui_texture,
@@ -376,8 +376,9 @@ impl GpuWindowPresenter {
     }
 
     pub(crate) fn resize(&mut self, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
+        let max_dim = self.ctx.device().limits().max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
         if w != self.config.width || h != self.config.height {
             self.config.width = w;
             self.config.height = h;
@@ -503,14 +504,10 @@ impl GpuWindowPresenter {
         // Reset per-frame uniform bump allocators so every viewport gets unique slots.
         self.ctx.begin_frame();
 
-        let orbit = OrbitState {
-            yaw: state.orbit_yaw,
-            pitch: state.orbit_pitch,
-            zoom: state.orbit_zoom,
-        };
         let win_w = self.config.width.max(1) as f32;
         let win_h = self.config.height.max(1) as f32;
         let srgb_flag = if self.is_srgb_target { 1.0 } else { 0.0 };
+        let mut rendered = vec![false; viewports.len()];
 
         // Step 1: Record each 3D scene / WGSL viewport into its GPU-resident texture.
         for (idx, vp) in viewports.iter().enumerate() {
@@ -523,6 +520,7 @@ impl GpuWindowPresenter {
             else {
                 continue;
             };
+            let orbit = state.orbit_for(vp.node_id);
 
             let local_mouse = (
                 (state.mouse_pos.0 - vp.origin_logical.0) * scale_factor,
@@ -556,6 +554,7 @@ impl GpuWindowPresenter {
                     );
                 }
             }
+            rendered[idx] = true;
 
             let [rx, ry, rw, rh] = vp.dst_rect_px;
             let x0 = (rx / win_w) * 2.0 - 1.0;
@@ -591,7 +590,14 @@ impl GpuWindowPresenter {
 
             // Draw GPU viewports first (underneath the UI cutout layer so borders, rounded corners,
             // and later DOM overlays composite cleanly with exact anti-aliased alpha).
-            for (vp, target) in viewports.iter().zip(self.viewport_targets.iter()) {
+            for (idx, (vp, target)) in viewports
+                .iter()
+                .zip(self.viewport_targets.iter())
+                .enumerate()
+            {
+                if !rendered[idx] {
+                    continue;
+                }
                 let cx = vp.clip_rect_px[0].min(self.config.width);
                 let cy = vp.clip_rect_px[1].min(self.config.height);
                 let cw = vp.clip_rect_px[2].min(self.config.width.saturating_sub(cx));
@@ -600,7 +606,7 @@ impl GpuWindowPresenter {
                     continue;
                 }
                 pass.set_scissor_rect(cx, cy, cw, ch);
-                pass.set_pipeline(&self.composite_opaque_pipeline);
+                pass.set_pipeline(&self.composite_viewport_pipeline);
                 pass.set_bind_group(0, &target.composite_bg, &[]);
                 pass.draw(0..4, 0..1);
             }

@@ -52,19 +52,42 @@ impl Location {
 
 fn normalize_pathname(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/" {
+    if trimmed.is_empty() {
         return "/".to_string();
     }
-    let with_leading = if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{trimmed}")
-    };
-    let stripped = with_leading.trim_end_matches('/');
-    if stripped.is_empty() {
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
         "/".to_string()
     } else {
-        stripped.to_string()
+        format!("/{}", segments.join("/"))
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -149,10 +172,26 @@ impl RouterState {
     }
 
     pub fn back(&self) {
+        self.go(-1);
+    }
+
+    pub fn forward(&self) {
+        self.go(1);
+    }
+
+    pub fn go(&self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
         let changed = {
             let mut guard = self.inner.lock().expect("router mutex poisoned");
-            if guard.index > 0 {
-                guard.index -= 1;
+            if guard.history.is_empty() {
+                return;
+            }
+            let max_idx = guard.history.len() - 1;
+            let target = (guard.index as i128 + delta as i128).clamp(0, max_idx as i128) as usize;
+            if target != guard.index {
+                guard.index = target;
                 true
             } else {
                 false
@@ -199,6 +238,14 @@ impl NavigateFn {
     pub fn back(&self) {
         self.state.back();
     }
+
+    pub fn forward(&self) {
+        self.state.forward();
+    }
+
+    pub fn go(&self, delta: isize) {
+        self.state.go(delta);
+    }
 }
 
 /// Match a route pattern against a pathname.
@@ -231,7 +278,7 @@ pub fn match_route(pattern: &str, pathname: &str) -> Option<Params> {
         let seg = path_segs.get(si)?;
         if let Some(key) = p.strip_prefix(':') {
             if !key.is_empty() {
-                params.insert(key.to_string(), (*seg).to_string());
+                params.insert(key.to_string(), percent_decode(seg));
             }
         } else if p != *seg {
             return None;
@@ -295,5 +342,39 @@ mod tests {
         assert_eq!(router.current_path(), "/");
         nav.back();
         assert_eq!(router.current_path(), "/");
+    }
+
+    #[test]
+    fn history_forward_go_percent_decode_and_slash_normalization() {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let wakeup = Arc::new(Mutex::new(None));
+        let router = RouterState::new("///home//", dirty.clone(), wakeup);
+        let nav = router.navigate_fn();
+
+        assert_eq!(router.current_path(), "/home");
+        nav.push("//a///b/");
+        assert_eq!(router.current_path(), "/a/b");
+        nav.push("/c");
+        nav.push("/d");
+        assert_eq!(router.current_path(), "/d");
+
+        nav.go(-2);
+        assert_eq!(router.current_path(), "/a/b");
+        nav.forward();
+        assert_eq!(router.current_path(), "/c");
+        nav.go(99);
+        assert_eq!(router.current_path(), "/d");
+        nav.go(-99);
+        assert_eq!(router.current_path(), "/home");
+
+        let params = match_route("/user/:name/:tag", "/user/Jane%20Doe/caf%C3%A9").unwrap();
+        assert_eq!(params.get("name").map(String::as_str), Some("Jane Doe"));
+        assert_eq!(params.get("tag").map(String::as_str), Some("café"));
+
+        let invalid = match_route("/raw/:val", "/raw/100%ZZ").unwrap();
+        assert_eq!(invalid.get("val").map(String::as_str), Some("100%ZZ"));
+
+        assert_eq!(Location::parse("///").pathname, "/");
+        assert_eq!(Location::parse("a//b/").pathname, "/a/b");
     }
 }

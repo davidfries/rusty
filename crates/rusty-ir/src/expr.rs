@@ -35,6 +35,18 @@ pub enum AssignOp {
     Assign,
     AddAssign,
     SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+}
+
+/// Optional chaining operation (`?.prop`, `?.[index]`, `?.(args)`, `?.method(args)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OptionalChainOp {
+    Member(String),
+    Index(Box<ExprIR>),
+    Call(Vec<ExprIR>),
+    MethodCall { method: String, args: Vec<ExprIR> },
 }
 
 /// Segment of a template literal expression.
@@ -129,6 +141,11 @@ pub enum ExprIR {
         method: Option<String>,
         body: Option<Box<ExprIR>>,
     },
+    /// Optional chaining expression (`a?.b`, `a?.[i]`, `a?.b()`, `fn?.()`).
+    OptionalChain {
+        object: Box<ExprIR>,
+        op: OptionalChainOp,
+    },
     /// Represents `e.target.value` from form/input events.
     EventTargetValue,
     /// Inline native Rust expression escape hatch.
@@ -155,6 +172,7 @@ pub enum StmtIR {
     },
     Expr(ExprIR),
     Return(Option<ExprIR>),
+    Throw(ExprIR),
     If {
         test: ExprIR,
         consequent: Vec<StmtIR>,

@@ -7,6 +7,24 @@ use rusty_ir::{
 use crate::emit_expr::{CodegenCtx, Scope, emit_expr};
 use crate::util::{const_fn_name, escape_rust_string, type_ident, var_ident};
 
+/// Return `true` if a TS type name refers to a React/DOM event type.
+pub(crate) fn is_dom_event_type_name(name: &str) -> bool {
+    let stripped = name.strip_prefix("React.").unwrap_or(name);
+    matches!(
+        stripped,
+        "FormEvent"
+            | "ChangeEvent"
+            | "MouseEvent"
+            | "KeyboardEvent"
+            | "SyntheticEvent"
+            | "FocusEvent"
+            | "InputEvent"
+            | "PointerEvent"
+            | "UIEvent"
+            | "Event"
+    )
+}
+
 /// Convert a [`TypeIR`] into its Rust type syntax.
 pub fn type_ir_to_rust(ty: &TypeIR) -> String {
     match ty {
@@ -17,13 +35,18 @@ pub fn type_ir_to_rust(ty: &TypeIR) -> String {
         TypeIR::Array(inner) => format!("Vec<{}>", type_ir_to_rust(inner)),
         TypeIR::Option(inner) => format!("Option<{}>", type_ir_to_rust(inner)),
         TypeIR::Map(k, v) => format!("HashMap<{}, {}>", type_ir_to_rust(k), type_ir_to_rust(v)),
-        TypeIR::Named(name) => match name.as_str() {
-            "FormEvent" | "ChangeEvent" | "MouseEvent" | "KeyboardEvent" | "SyntheticEvent"
-            | "FocusEvent" | "InputEvent" | "PointerEvent" | "UIEvent" | "Event" => {
+        TypeIR::Named(name) => {
+            let stripped = name.strip_prefix("React.").unwrap_or(name.as_str());
+            if is_dom_event_type_name(stripped) {
                 "()".to_string()
+            } else {
+                match stripped {
+                    "ReactNode" | "JSX.Element" => "VNode".to_string(),
+                    "CSSProperties" => "NativeStyle".to_string(),
+                    _ => type_ident(stripped),
+                }
             }
-            _ => type_ident(name),
-        },
+        }
         TypeIR::Callback { params, .. } => {
             if params.is_empty() {
                 "Callback<()>".to_string()
