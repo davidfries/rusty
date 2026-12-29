@@ -396,3 +396,168 @@ fn wgsl_compute_shader_executes_natively_on_gpu() {
         assert!(res.is_err());
     }
 }
+
+#[test]
+fn example_aurora_wgsl_validates_and_renders() {
+    let aurora_wgsl = include_str!("../../../examples/gpu-studio/src/shaders/aurora.wgsl");
+    {
+        let engine = GpuEngine::global().lock().unwrap();
+        assert!(
+            engine.validate_wgsl(aurora_wgsl).is_ok(),
+            "examples/gpu-studio aurora.wgsl must validate cleanly"
+        );
+    }
+
+    let mut app = HeadlessApp::new(
+        AppConfig {
+            title: "Aurora Example".to_string(),
+            width: 320,
+            height: 200,
+            ..Default::default()
+        },
+        move |_cx| {
+            wgsl_canvas(
+                NativeStyle {
+                    width: Some(Dimension::Px(320.0)),
+                    height: Some(Dimension::Px(200.0)),
+                    ..NativeStyle::default()
+                },
+                WgslProgram {
+                    wgsl: aurora_wgsl.to_string(),
+                    vertex_entry: "vs_main".to_string(),
+                    fragment_entry: "fs_main".to_string(),
+                    uniforms: vec![
+                        ("speed".to_string(), 1.0),
+                        ("frequency".to_string(), 4.0),
+                        ("glow".to_string(), 1.15),
+                    ],
+                },
+            )
+        },
+    );
+
+    let frame0 = app.pixels().to_vec();
+    let colors = distinct_quantized_colors(&frame0);
+    assert!(
+        colors >= 32,
+        "expected rich aurora shader output, got only {colors} colors"
+    );
+    app.advance_time(0.5);
+    assert_ne!(frame0.as_slice(), app.pixels());
+}
+
+#[test]
+fn ui_layer_punches_gpu_cutout_without_cpu_readback() {
+    use rusty_runtime::hooks::HookStore;
+    use rusty_runtime::layout::compute_layout;
+    use rusty_runtime::renderer::{InteractionState, Renderer, SkiaSoftwareRenderer};
+
+    let store = HookStore::new(CssStylesheet::default());
+    let vnode = store.render_and_flush(&|_cx| {
+        el("div")
+            .style(NativeStyle {
+                display: Some(Display::Flex),
+                flex_direction: Some(FlexDirection::Column),
+                width: Some(Dimension::Px(400.0)),
+                height: Some(Dimension::Px(300.0)),
+                padding: Edges::all(Dimension::Px(20.0)),
+                background_color: Some(Color::rgb(15, 23, 42)),
+                ..NativeStyle::default()
+            })
+            .child(canvas_3d(
+                NativeStyle {
+                    width: Some(Dimension::Px(200.0)),
+                    height: Some(Dimension::Px(120.0)),
+                    border_width: Some(2.0),
+                    border_color: Some(Color::rgb(51, 65, 85)),
+                    border_radius: Some(8.0),
+                    ..NativeStyle::default()
+                },
+                Scene3D::default(),
+            ))
+            .build()
+    });
+
+    let mut renderer = SkiaSoftwareRenderer::new(400, 300);
+    let tree = compute_layout(&vnode, 400.0, 300.0, renderer.font_engine());
+    let viewports = renderer.render_ui_layer(&tree, &InteractionState::default());
+
+    assert_eq!(viewports.len(), 1);
+    let vp = &viewports[0];
+    assert_eq!(vp.gpu_w, 196); // 200 - 2*2 border
+    assert_eq!(vp.gpu_h, 116); // 120 - 2*2 border
+    assert_eq!(vp.dst_rect_px, [22.0, 22.0, 196.0, 116.0]);
+
+    let pixels = renderer.pixels();
+    // Outer chrome pixel (5, 5) must remain opaque.
+    let chrome_idx = (5 * 400 + 5) * 4;
+    assert_eq!(pixels[chrome_idx + 3], 255);
+    // Center of GPU viewport cutout (120, 80) must be fully transparent so GPU composites underneath.
+    let center_idx = (80 * 400 + 120) * 4;
+    assert_eq!(pixels[center_idx + 3], 0);
+}
+
+#[test]
+fn advance_time_runs_frame_callbacks_without_marking_dirty_unless_state_changes() {
+    use rusty_runtime::hooks::{HookStore, StateSetter};
+
+    let store = HookStore::new(CssStylesheet::default());
+    let _ = store.render_and_flush(&|_cx| empty());
+    store.take_dirty();
+
+    // (a) No use_frame callbacks -> advancing time leaves the store clean and advances clock.
+    store.advance_time(0.016);
+    assert!(!store.is_dirty());
+    assert!((store.elapsed_time() - 0.016).abs() < 1e-5);
+
+    // (b) A frame callback runs every tick and observes elapsed time without dirtying the store.
+    let seen = Arc::new(Mutex::new(Vec::<(f32, f32)>::new()));
+    let seen_clone = Arc::clone(&seen);
+    let _ = store.render_and_flush(&move |cx| {
+        let s = Arc::clone(&seen_clone);
+        cx.use_frame(move |dt, elapsed| {
+            s.lock().unwrap().push((dt, elapsed));
+        });
+        empty()
+    });
+    store.take_dirty();
+
+    store.advance_time(0.016);
+    assert!(
+        !store.is_dirty(),
+        "frame callbacks alone must not dirty the store"
+    );
+    store.advance_time(0.034);
+    assert!(
+        !store.is_dirty(),
+        "frame callbacks alone must not dirty the store"
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!((seen[0].0 - 0.016).abs() < 1e-5);
+        assert!((seen[0].1 - 0.032).abs() < 1e-5);
+        assert!((seen[1].0 - 0.034).abs() < 1e-5);
+        assert!((seen[1].1 - 0.066).abs() < 1e-5);
+    }
+
+    // (c) A frame callback that calls a state setter marks the store dirty.
+    let setter_slot = Arc::new(Mutex::new(None::<StateSetter<i32>>));
+    let setter_slot_clone = Arc::clone(&setter_slot);
+    let _ = store.render_and_flush(&move |cx| {
+        let (_count, set_count) = cx.use_state(|| 0i32);
+        *setter_slot_clone.lock().unwrap() = Some(set_count.clone());
+        cx.use_frame(move |_dt, _elapsed| {
+            set_count.update(|n| n + 1);
+        });
+        empty()
+    });
+    store.take_dirty();
+
+    store.advance_time(0.016);
+    assert!(
+        store.is_dirty(),
+        "state setter called from a frame callback must dirty the store"
+    );
+    assert_eq!(setter_slot.lock().unwrap().as_ref().unwrap().get(), 1);
+}

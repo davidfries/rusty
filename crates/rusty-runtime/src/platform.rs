@@ -14,15 +14,17 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::AppConfig;
-use crate::gpu::GpuSurface;
+use crate::gpu::{GpuSurface, GpuWindowPresenter};
 use crate::hooks::{Cx, HookStore};
 use crate::layout::{LayoutTree, compute_layout};
-use crate::renderer::{InteractionState, Renderer, SkiaSoftwareRenderer};
+use crate::renderer::{GpuViewportLayer, InteractionState, Renderer, SkiaSoftwareRenderer};
 use crate::vdom::VNode;
 
 /// Platform backend abstraction.
 ///
-/// [`DesktopPlatform`] implements desktop windowing via `winit` + `softbuffer`.
+/// [`DesktopPlatform`] implements desktop windowing via `winit` with native
+/// hardware-accelerated `wgpu::Surface` presentation (Metal / Vulkan / DX12 / GL)
+/// and automatic `softbuffer` CPU fallback.
 /// Future mobile (`iOS`/`Android`) backends can implement this trait with native surface hooks.
 pub trait Platform {
     fn run(self) -> Result<()>;
@@ -34,19 +36,38 @@ pub enum UserEvent {
     Redraw,
 }
 
-/// Desktop windowing and event-dispatch backend powered by `winit` 0.30 and `softbuffer` 0.4.
+enum DesktopBackend {
+    Wgpu(Box<GpuWindowPresenter>),
+    Softbuffer {
+        surface: SoftSurface<Arc<Window>, Arc<Window>>,
+        last_size: (u32, u32),
+    },
+}
+
+/// Softbuffer does not block on vsync, so its animation loop is paced at 60 Hz
+/// with a drift-free deadline schedule.
+const SOFTBUFFER_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// Desktop windowing and event-dispatch backend powered by `winit` 0.30,
+/// native `wgpu::Surface` presentation, and `softbuffer` 0.4 fallback.
 pub struct DesktopPlatform<F> {
     config: AppConfig,
     root: F,
     store: HookStore,
     window: Option<Arc<Window>>,
-    surface: Option<SoftSurface<Arc<Window>, Arc<Window>>>,
+    backend: Option<DesktopBackend>,
     renderer: SkiaSoftwareRenderer,
     tree: Option<LayoutTree>,
+    ui_dirty: bool,
+    gpu_viewports: Vec<GpuViewportLayer>,
     interaction: InteractionState,
     cursor_logical: (f32, f32),
     scale_factor: f32,
     last_frame: Instant,
+    softbuffer_next_tick: Instant,
+    redraw_pending: bool,
+    occluded: bool,
+    minimized: bool,
     dragging_orbit: bool,
     last_drag_pos: (f32, f32),
     uncontrolled_values: HashMap<String, String>,
@@ -77,13 +98,19 @@ where
             root,
             store,
             window: None,
-            surface: None,
+            backend: None,
             renderer,
             tree: None,
+            ui_dirty: true,
+            gpu_viewports: Vec::new(),
             interaction: InteractionState::default(),
             cursor_logical: (0.0, 0.0),
             scale_factor: 1.0,
             last_frame: Instant::now(),
+            softbuffer_next_tick: Instant::now() + SOFTBUFFER_FRAME_INTERVAL,
+            redraw_pending: false,
+            occluded: false,
+            minimized: false,
             dragging_orbit: false,
             last_drag_pos: (0.0, 0.0),
             uncontrolled_values: HashMap::new(),
@@ -98,15 +125,57 @@ where
             || self.store.has_frame_callbacks()
     }
 
-    fn tick_animation(&mut self) {
+    fn is_wgpu(&self) -> bool {
+        matches!(self.backend, Some(DesktopBackend::Wgpu(_)))
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.occluded || self.minimized
+    }
+
+    fn should_animate(&self) -> bool {
+        self.is_animated() && !self.is_suspended()
+    }
+
+    fn request_redraw(&mut self) {
+        if self.redraw_pending || self.is_suspended() {
+            return;
+        }
+        if let Some(ref window) = self.window {
+            self.redraw_pending = true;
+            window.request_redraw();
+        }
+    }
+
+    /// Force a redraw even if one was pending before suspension (the window may
+    /// have dropped it while occluded/minimized).
+    fn force_redraw(&mut self) {
+        if let Some(ref window) = self.window {
+            self.redraw_pending = true;
+            window.request_redraw();
+        }
+    }
+
+    fn reset_frame_clock(&mut self) {
+        let now = Instant::now();
+        self.last_frame = now;
+        self.softbuffer_next_tick = now + SOFTBUFFER_FRAME_INTERVAL;
+    }
+
+    fn resume_after_suspend(&mut self) {
+        self.reset_frame_clock();
+        self.ui_dirty = true;
+        self.force_redraw();
+    }
+
+    /// Advance the animation clock by real elapsed wall time, clamped so that a
+    /// long stall or suspend/resume does not jump the animation.
+    fn advance_animation_clock(&mut self) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
         self.last_frame = now;
         self.store.advance_time(dt);
         self.interaction.elapsed_time = self.store.elapsed_time();
-        if let Some(ref window) = self.window {
-            window.request_redraw();
-        }
     }
 
     fn is_over_orbit_canvas(&self, x: f32, y: f32) -> bool {
@@ -134,6 +203,7 @@ where
         self.interaction.scroll_y = self.interaction.scroll_y.clamp(0.0, tree.max_scroll_y());
         self.interaction.elapsed_time = self.store.elapsed_time();
         self.tree = Some(tree);
+        self.ui_dirty = true;
     }
 
     fn paint_and_present(&mut self) {
@@ -144,27 +214,68 @@ where
         let Some(ref tree) = self.tree else {
             return;
         };
-        self.renderer.render_frame(tree, &self.interaction);
 
         let w = self.renderer.width();
         let h = self.renderer.height();
-        if let (Some(surface), Some(nw), Some(nh)) = (
-            self.surface.as_mut(),
-            NonZeroU32::new(w),
-            NonZeroU32::new(h),
-        ) && surface.resize(nw, nh).is_ok()
-            && let Ok(mut buffer) = surface.buffer_mut()
-        {
-            let xrgb = self.renderer.pixels_xrgb_u32();
-            let copy_len = buffer.len().min(xrgb.len());
-            buffer[..copy_len].copy_from_slice(&xrgb[..copy_len]);
-            let _ = buffer.present();
+        match self.backend.as_mut() {
+            Some(DesktopBackend::Wgpu(presenter)) => {
+                let ui_upload = if self.ui_dirty {
+                    self.gpu_viewports = self.renderer.render_ui_layer(tree, &self.interaction);
+                    self.ui_dirty = false;
+                    Some(self.renderer.pixels_rgba())
+                } else {
+                    None
+                };
+                if let Err(err) = presenter.present_frame(
+                    tree.background_color,
+                    ui_upload,
+                    w,
+                    h,
+                    self.scale_factor,
+                    &self.gpu_viewports,
+                    tree,
+                    &self.interaction,
+                ) {
+                    eprintln!("[rusty-gpu] present_frame error: {err}");
+                }
+            }
+            Some(DesktopBackend::Softbuffer { surface, last_size }) => {
+                self.renderer.render_frame(tree, &self.interaction);
+                self.ui_dirty = false;
+                if let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) {
+                    let resized_ok = if *last_size != (w, h) {
+                        if surface.resize(nw, nh).is_ok() {
+                            *last_size = (w, h);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if resized_ok && let Ok(mut buffer) = surface.buffer_mut() {
+                        let xrgb = self.renderer.pixels_xrgb_u32();
+                        let copy_len = buffer.len().min(xrgb.len());
+                        buffer[..copy_len].copy_from_slice(&xrgb[..copy_len]);
+                        let _ = buffer.present();
+                    }
+                }
+            }
+            None => {}
         }
 
-        if self.store.is_dirty()
-            && let Some(ref window) = self.window
-        {
-            window.request_redraw();
+        if self.is_wgpu() && !self.is_suspended() {
+            // Vsync-paced loop: one clock advance and one redraw request per
+            // presented frame. The surface's FIFO/AutoVsync present blocks until
+            // the next vblank, so this adapts to 60/120 Hz displays.
+            self.advance_animation_clock();
+            if self.should_animate() {
+                self.request_redraw();
+                return;
+            }
+        }
+        if self.store.is_dirty() {
+            self.request_redraw();
         }
     }
 
@@ -197,9 +308,8 @@ where
 
         if self.interaction.hovered_node != hit {
             self.interaction.hovered_node = hit;
-            if let Some(ref window) = self.window {
-                window.request_redraw();
-            }
+            self.ui_dirty = true;
+            self.request_redraw();
         }
     }
 
@@ -213,8 +323,9 @@ where
             let interactive = hit.and_then(|id| tree.find_interactive_ancestor(id));
             let Some(id) = interactive else {
                 let changed = self.interaction.focused_key.take().is_some();
-                if changed && let Some(ref window) = self.window {
-                    window.request_redraw();
+                if changed {
+                    self.ui_dirty = true;
+                    self.request_redraw();
                 }
                 return;
             };
@@ -235,6 +346,9 @@ where
 
         let focus_changed = self.interaction.focused_key != next_focus;
         self.interaction.focused_key = next_focus;
+        if focus_changed {
+            self.ui_dirty = true;
+        }
 
         if let Some(cb) = on_click {
             cb();
@@ -242,10 +356,8 @@ where
         if let Some(cb) = on_submit {
             cb();
         }
-        if (focus_changed || self.store.is_dirty())
-            && let Some(ref window) = self.window
-        {
-            window.request_redraw();
+        if focus_changed || self.store.is_dirty() {
+            self.request_redraw();
         }
     }
 
@@ -307,9 +419,8 @@ where
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.interaction.focused_key = None;
-                if let Some(ref window) = self.window {
-                    window.request_redraw();
-                }
+                self.ui_dirty = true;
+                self.request_redraw();
             }
             Key::Named(NamedKey::Enter) => {
                 if is_textarea {
@@ -324,9 +435,8 @@ where
                 } else if let Some(cb) = on_submit_cb {
                     cb();
                 }
-                if let Some(ref window) = self.window {
-                    window.request_redraw();
-                }
+                self.ui_dirty = true;
+                self.request_redraw();
             }
             Key::Named(NamedKey::Backspace) => {
                 let mut next = current_val;
@@ -337,9 +447,8 @@ where
                 if let Some(cb) = on_change_cb {
                     cb(next);
                 }
-                if let Some(ref window) = self.window {
-                    window.request_redraw();
-                }
+                self.ui_dirty = true;
+                self.request_redraw();
             }
             _ => {
                 let inserted: String = if let Some(ref txt) = event.text {
@@ -358,9 +467,8 @@ where
                     if let Some(cb) = on_change_cb {
                         cb(next);
                     }
-                    if let Some(ref window) = self.window {
-                        window.request_redraw();
-                    }
+                    self.ui_dirty = true;
+                    self.request_redraw();
                 }
             }
         }
@@ -392,42 +500,61 @@ where
         self.scale_factor = window.scale_factor() as f32;
         self.renderer.set_scale_factor(self.scale_factor);
         let phys = window.inner_size();
-        self.renderer.resize(phys.width.max(1), phys.height.max(1));
+        let phys_w = phys.width.max(1);
+        let phys_h = phys.height.max(1);
+        self.renderer.resize(phys_w, phys_h);
 
-        let context = match SoftContext::new(window.clone()) {
-            Ok(c) => c,
-            Err(err) => {
-                self.fatal_error = Some(anyhow::anyhow!(
-                    "failed to initialize softbuffer context: {err}"
-                ));
-                event_loop.exit();
-                return;
+        match GpuWindowPresenter::new(window.clone(), phys_w, phys_h) {
+            Ok(presenter) => {
+                let info = presenter.adapter_info();
+                eprintln!(
+                    "[rusty-gpu] {} ({}, {}, hw_accel={}, native wgpu::Surface)",
+                    info.name, info.backend, info.device_type, info.hardware_accelerated
+                );
+                self.backend = Some(DesktopBackend::Wgpu(Box::new(presenter)));
             }
-        };
-        let surface = match SoftSurface::new(&context, window.clone()) {
-            Ok(s) => s,
-            Err(err) => {
-                self.fatal_error = Some(anyhow::anyhow!(
-                    "failed to initialize softbuffer surface: {err}"
-                ));
-                event_loop.exit();
-                return;
+            Err(reason) => {
+                eprintln!(
+                    "[rusty-gpu] native wgpu::Surface unavailable ({reason}); falling back to softbuffer"
+                );
+                let context = match SoftContext::new(window.clone()) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.fatal_error = Some(anyhow::anyhow!(
+                            "failed to initialize softbuffer context: {err}"
+                        ));
+                        event_loop.exit();
+                        return;
+                    }
+                };
+                let surface = match SoftSurface::new(&context, window.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.fatal_error = Some(anyhow::anyhow!(
+                            "failed to initialize softbuffer surface: {err}"
+                        ));
+                        event_loop.exit();
+                        return;
+                    }
+                };
+                self.backend = Some(DesktopBackend::Softbuffer {
+                    surface,
+                    last_size: (0, 0),
+                });
             }
-        };
+        }
 
-        self.surface = Some(surface);
         self.window = Some(window.clone());
+        self.ui_dirty = true;
         self.store.mark_dirty();
-        window.request_redraw();
+        self.reset_frame_clock();
+        self.redraw_pending = false;
+        self.request_redraw();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Redraw => {
-                if let Some(ref window) = self.window {
-                    window.request_redraw();
-                }
-            }
+            UserEvent::Redraw => self.request_redraw(),
         }
     }
 
@@ -440,10 +567,30 @@ where
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                self.renderer.resize(size.width.max(1), size.height.max(1));
+                let was_suspended = self.is_suspended();
+                self.minimized = size.width == 0 || size.height == 0;
+                let w = size.width.max(1);
+                let h = size.height.max(1);
+                self.renderer.resize(w, h);
+                if let Some(DesktopBackend::Wgpu(presenter)) = self.backend.as_mut() {
+                    presenter.resize(w, h);
+                }
+                self.ui_dirty = true;
                 self.store.mark_dirty();
-                if let Some(ref window) = self.window {
-                    window.request_redraw();
+                if was_suspended && !self.is_suspended() {
+                    self.resume_after_suspend();
+                } else {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                if self.occluded != occluded {
+                    self.occluded = occluded;
+                    if occluded {
+                        self.dragging_orbit = false;
+                    } else if !self.is_suspended() {
+                        self.resume_after_suspend();
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -451,10 +598,16 @@ where
                 self.renderer.set_scale_factor(self.scale_factor);
                 if let Some(ref window) = self.window {
                     let phys = window.inner_size();
-                    self.renderer.resize(phys.width.max(1), phys.height.max(1));
+                    let w = phys.width.max(1);
+                    let h = phys.height.max(1);
+                    self.renderer.resize(w, h);
+                    if let Some(DesktopBackend::Wgpu(presenter)) = self.backend.as_mut() {
+                        presenter.resize(w, h);
+                    }
+                    self.ui_dirty = true;
                     self.store.mark_dirty();
-                    window.request_redraw();
                 }
+                self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_logical = (
@@ -469,9 +622,7 @@ where
                     self.interaction.orbit_yaw -= dx * 0.008;
                     self.interaction.orbit_pitch =
                         (self.interaction.orbit_pitch + dy * 0.008).clamp(-1.45, 1.45);
-                    if let Some(ref window) = self.window {
-                        window.request_redraw();
-                    }
+                    self.request_redraw();
                 }
                 self.update_hover();
             }
@@ -503,18 +654,15 @@ where
                         (self.interaction.orbit_zoom * (1.0 + dy * 0.002)).clamp(0.2, 5.0);
                     if (next_zoom - self.interaction.orbit_zoom).abs() > 0.0005 {
                         self.interaction.orbit_zoom = next_zoom;
-                        if let Some(ref window) = self.window {
-                            window.request_redraw();
-                        }
+                        self.request_redraw();
                     }
                 } else if let Some(ref tree) = self.tree {
                     let max_scroll = tree.max_scroll_y();
                     let next = (self.interaction.scroll_y + dy).clamp(0.0, max_scroll);
                     if (next - self.interaction.scroll_y).abs() > 0.1 {
                         self.interaction.scroll_y = next;
-                        if let Some(ref window) = self.window {
-                            window.request_redraw();
-                        }
+                        self.ui_dirty = true;
+                        self.request_redraw();
                     }
                 }
             }
@@ -522,6 +670,7 @@ where
                 self.handle_keyboard(event);
             }
             WindowEvent::RedrawRequested => {
+                self.redraw_pending = false;
                 self.paint_and_present();
             }
             _ => {}
@@ -529,19 +678,35 @@ where
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.is_animated() {
-            let frame_interval = Duration::from_millis(16);
-            let now = Instant::now();
-            let target = self.last_frame + frame_interval;
-            if now >= target {
-                self.tick_animation();
-                event_loop
-                    .set_control_flow(ControlFlow::WaitUntil(Instant::now() + frame_interval));
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(target));
+        if !self.should_animate() {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if self.is_wgpu() {
+            // wgpu surface presentation blocks on vsync (FIFO/AutoVsync). Poll
+            // and schedule the next redraw immediately after each presented
+            // frame so time advances exactly one vblank per frame.
+            event_loop.set_control_flow(ControlFlow::Poll);
+            if !self.redraw_pending {
+                self.request_redraw();
             }
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            // Softbuffer present does not block on vsync, so pace it at 60 Hz
+            // from absolute deadlines to avoid drift.
+            let now = Instant::now();
+            if now >= self.softbuffer_next_tick {
+                self.advance_animation_clock();
+                self.request_redraw();
+                let behind = now.saturating_duration_since(self.softbuffer_next_tick);
+                let steps = behind
+                    .as_nanos()
+                    .checked_div(SOFTBUFFER_FRAME_INTERVAL.as_nanos())
+                    .unwrap_or(0)
+                    .saturating_add(1)
+                    .min(u32::MAX as u128) as u32;
+                self.softbuffer_next_tick += SOFTBUFFER_FRAME_INTERVAL * steps;
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.softbuffer_next_tick));
         }
     }
 }

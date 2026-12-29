@@ -1,5 +1,7 @@
 use rusty_style::{Color, FontWeight, NativeStyle, TextAlign};
-use tiny_skia::{FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
+};
 
 pub use crate::font::FontEngine;
 use crate::font::{bitmap_cell_scale, bitmap_glyph_5x7};
@@ -32,6 +34,19 @@ impl Default for InteractionState {
             orbit_zoom: 1.0,
         }
     }
+}
+
+/// Viewport rectangle collected during GPU-composited UI painting so the native
+/// `wgpu::Surface` presenter can render the 3D scene / WGSL shader directly in VRAM
+/// without CPU readback.
+#[derive(Debug, Clone)]
+pub struct GpuViewportLayer {
+    pub node_id: usize,
+    pub dst_rect_px: [f32; 4],
+    pub clip_rect_px: [u32; 4],
+    pub gpu_w: u32,
+    pub gpu_h: u32,
+    pub origin_logical: (f32, f32),
 }
 
 /// Platform-agnostic renderer backend interface.
@@ -128,6 +143,39 @@ impl SkiaSoftwareRenderer {
             .collect()
     }
 
+    /// Render the 2D UI layer onto the internal `tiny-skia` pixmap while punching
+    /// anti-aliased cutouts for GPU surfaces instead of performing CPU readback.
+    ///
+    /// Returns the list of visible GPU viewports to be rendered and composited directly
+    /// on the GPU by `GpuWindowPresenter`.
+    pub fn render_ui_layer(
+        &mut self,
+        tree: &LayoutTree,
+        state: &InteractionState,
+    ) -> Vec<GpuViewportLayer> {
+        let bg = tree.background_color;
+        self.pixmap
+            .fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a.max(1)));
+
+        let mut viewports = Vec::new();
+        let Some(root) = tree.root else {
+            return viewports;
+        };
+
+        let logical_w = self.width as f32 / self.scale_factor;
+        let logical_h = self.height as f32 / self.scale_factor;
+        self.paint_node(
+            tree,
+            root,
+            state,
+            1.0,
+            [0.0, 0.0, logical_w, logical_h],
+            None,
+            Some(&mut viewports),
+        );
+        viewports
+    }
+
     fn is_node_or_descendant_hovered(
         tree: &LayoutTree,
         node_id: usize,
@@ -147,6 +195,7 @@ impl SkiaSoftwareRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_node(
         &mut self,
         tree: &LayoutTree,
@@ -155,6 +204,7 @@ impl SkiaSoftwareRenderer {
         parent_opacity: f32,
         clip_logical: [f32; 4],
         mask: Option<&Mask>,
+        mut gpu_out: Option<&mut Vec<GpuViewportLayer>>,
     ) {
         let Some(node) = tree.nodes.get(node_id) else {
             return;
@@ -202,18 +252,33 @@ impl SkiaSoftwareRenderer {
                     );
 
                     if let Some(ref surface) = node.gpu_surface {
-                        self.paint_gpu_surface(
-                            surface,
-                            x,
-                            y,
-                            w,
-                            h,
-                            &effective_style,
-                            opacity,
-                            clip_logical,
-                            mask,
-                            state,
-                        );
+                        if let Some(viewports) = gpu_out.as_deref_mut() {
+                            self.record_gpu_viewport_cutout(
+                                node.id,
+                                x,
+                                y,
+                                w,
+                                h,
+                                &effective_style,
+                                opacity,
+                                clip_logical,
+                                mask,
+                                viewports,
+                            );
+                        } else {
+                            self.paint_gpu_surface(
+                                surface,
+                                x,
+                                y,
+                                w,
+                                h,
+                                &effective_style,
+                                opacity,
+                                clip_logical,
+                                mask,
+                                state,
+                            );
+                        }
                     }
 
                     if tag == "input" || tag == "textarea" {
@@ -250,7 +315,15 @@ impl SkiaSoftwareRenderer {
 
                 let child_mask = own_mask.as_ref().or(mask);
                 for &child_id in &node.children {
-                    self.paint_node(tree, child_id, state, opacity, child_clip, child_mask);
+                    self.paint_node(
+                        tree,
+                        child_id,
+                        state,
+                        opacity,
+                        child_clip,
+                        child_mask,
+                        gpu_out.as_deref_mut(),
+                    );
                 }
             }
         }
@@ -370,6 +443,81 @@ impl SkiaSoftwareRenderer {
                     .stroke_path(&path, &paint, &stroke, transform, mask);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_gpu_viewport_cutout(
+        &mut self,
+        node_id: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        style: &NativeStyle,
+        opacity: f32,
+        clip_logical: [f32; 4],
+        parent_mask: Option<&Mask>,
+        out: &mut Vec<GpuViewportLayer>,
+    ) {
+        let bw = style.border_width.unwrap_or(0.0).max(0.0);
+        let sx = x + bw;
+        let sy = y + bw;
+        let sw = (w - bw * 2.0).max(0.0);
+        let sh = (h - bw * 2.0).max(0.0);
+        if sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+
+        let clipped = intersect_rect(clip_logical, [sx, sy, sw, sh]);
+        if clipped[2] <= 0.0 || clipped[3] <= 0.0 {
+            return;
+        }
+
+        let s = self.scale_factor;
+        let clip_x0 = (clipped[0] * s).floor().clamp(0.0, self.width as f32) as u32;
+        let clip_y0 = (clipped[1] * s).floor().clamp(0.0, self.height as f32) as u32;
+        let clip_x1 = ((clipped[0] + clipped[2]) * s)
+            .ceil()
+            .clamp(0.0, self.width as f32) as u32;
+        let clip_y1 = ((clipped[1] + clipped[3]) * s)
+            .ceil()
+            .clamp(0.0, self.height as f32) as u32;
+        let clip_w = clip_x1.saturating_sub(clip_x0);
+        let clip_h = clip_y1.saturating_sub(clip_y0);
+        if clip_w == 0 || clip_h == 0 {
+            return;
+        }
+
+        // Punch an anti-aliased cutout in the 2D UI pixmap so the hardware-accelerated
+        // GPU viewport composites underneath with exact rounded corners and Z-order.
+        let radius = (style.border_radius.unwrap_or(0.0) - bw).max(0.0);
+        if let Some(path) = rounded_rect_path(sx, sy, sw, sh, radius) {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(0, 0, 0, (opacity * 255.0).clamp(0.0, 255.0) as u8);
+            paint.anti_alias = true;
+            paint.blend_mode = BlendMode::DestinationOut;
+            self.pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::from_scale(s, s),
+                parent_mask,
+            );
+        }
+
+        let dst_w = (sw * s).round().max(1.0);
+        let dst_h = (sh * s).round().max(1.0);
+        let gpu_w = (dst_w as u32).clamp(1, 4096);
+        let gpu_h = (dst_h as u32).clamp(1, 4096);
+
+        out.push(GpuViewportLayer {
+            node_id,
+            dst_rect_px: [(sx * s).round(), (sy * s).round(), dst_w, dst_h],
+            clip_rect_px: [clip_x0, clip_y0, clip_w, clip_h],
+            gpu_w,
+            gpu_h,
+            origin_logical: (sx, sy),
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -863,6 +1011,7 @@ impl Renderer for SkiaSoftwareRenderer {
             state,
             1.0,
             [0.0, 0.0, logical_w, logical_h],
+            None,
             None,
         );
     }

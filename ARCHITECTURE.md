@@ -165,7 +165,7 @@ pub trait Renderer {
 ```
 - The default backend is `SkiaSoftwareRenderer`, built purely in Rust on `tiny-skia` 0.11 and `fontdue` 0.9.
 - Paints layered box shadows, anti-aliased rounded fills, inset border-box strokes, focus rings, input/textarea text and placeholders, wrapped text lines (system glyph rasterization or bitmap fallback), text decorations, hierarchical opacity, `:hover` style overrides, and rounded clipping masks for `overflow: hidden | scroll`.
-- Exposes raw premultiplied RGBA bytes (`pixels()` / `pixels_rgba()`) for headless verification and packed `0x00RRGGBB` conversion (`pixels_xrgb_u32()`) for `softbuffer`.
+- Exposes raw premultiplied RGBA bytes (`pixels()` / `pixels_rgba()`) for headless verification and GPU texture upload (`render_ui_layer()` with anti-aliased cutouts), plus packed `0x00RRGGBB` conversion (`pixels_xrgb_u32()`) for `softbuffer` fallback.
 
 ### Platform Backend (`platform.rs`) & Headless Harness (`headless.rs`)
 ```rust
@@ -173,7 +173,7 @@ pub trait Platform {
     fn run(self) -> Result<()>;
 }
 ```
-- `DesktopPlatform` implements `Platform` using `winit` 0.30 and `softbuffer` 0.4.
+- `DesktopPlatform` implements `Platform` using `winit` 0.30 with native hardware-accelerated `wgpu::Surface` presentation (`GpuWindowPresenter`, rendering 3D scenes & WGSL viewports directly in VRAM and compositing the cached 2D UI layer in a single swapchain pass without CPU readback), automatically falling back to `softbuffer` 0.4 when no GPU surface is available. Multiple GPU viewports share one batched command submission per frame, and `use_frame` animation is paced off the frame clock/vsync cadence; see [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 - Connects `HookStore::set_wakeup` to an `EventLoopProxy<UserEvent>` sending `UserEvent::Redraw`, so Tokio background tasks safely wake the UI event loop from any thread.
 - Handles resize, HiDPI scale factor changes, pointer hover/cursor updates, clicks, form submission, keyboard input for `<input>`/`<textarea>` (controlled and uncontrolled), and vertical scroll clamping.
 - `HeadlessApp` bypasses `Platform` completely and drives `HookStore` + `compute_layout` + `SkiaSoftwareRenderer` directly for display-free automated testing.
@@ -187,7 +187,7 @@ Because `rusty-style`, `rusty-ir`, `rusty-frontend`, and `rusty-codegen` contain
 | Layer | Current Backend | Future Backend Option | Crates Changed |
 | --- | --- | --- | --- |
 | **`Renderer`** | `SkiaSoftwareRenderer` + `wgpu` 24 GPU viewport engine (`Metal`, `Vulkan`, `DX12`, `GL`) | Full-surface `wgpu` / Vello 2D+3D unified GPU renderer | `rusty-runtime` only |
-| **`Platform`** | `DesktopPlatform` (`winit` + `softbuffer`) | iOS (`UIKit` / `CAMetalLayer` via `winit` mobile or native host view) and Android (`NativeActivity` / `GameActivity` / `SurfaceView`), plus touch/IME/lifecycle events | `rusty-runtime` only |
+| **`Platform`** | `DesktopPlatform` (`winit` + native `wgpu::Surface`, `softbuffer` fallback) | iOS (`UIKit` / `CAMetalLayer` via `winit` mobile or native host view) and Android (`NativeActivity` / `GameActivity` / `SurfaceView`), plus touch/IME/lifecycle events | `rusty-runtime` only |
 | **Native services** | `tokio` + `reqwest`, `unsupported_browser_api` | Trait-backed storage, notifications, and permissions mapped behind `@rusty-native` escape hatches | `rusty-runtime` (and optional codegen bindings) |
 | **CLI (`rusty-cli`)** | `check`, `port`, `build`, `run`, `init` | Watch mode / incremental hot-reload dev server | `rusty-cli` only |
 

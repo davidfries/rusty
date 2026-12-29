@@ -219,8 +219,14 @@ impl HookStore {
             .is_empty()
     }
 
-    /// Advance animation clock by `dt_secs`, run all registered `use_frame` callbacks,
-    /// and mark the store dirty so the UI re-renders.
+    /// Advance animation clock by `dt_secs` and run all registered `use_frame` callbacks.
+    ///
+    /// Invoking `use_frame` callbacks does not by itself mark the store dirty. Like React,
+    /// frame callbacks are expected to mutate refs or other non-reactive data; a callback
+    /// that calls a state setter (`set_state`/`mark_dirty`) marks the store dirty and
+    /// schedules a redraw through that setter. GPU-only animations (spinning 3D meshes and
+    /// WGSL time uniforms) read `elapsed_time` directly without rebuilding the component
+    /// tree or layout.
     pub fn advance_time(&self, dt_secs: f32) {
         let dt = dt_secs.max(0.0);
         let (elapsed, callbacks) = {
@@ -231,7 +237,6 @@ impl HookStore {
         for cb in callbacks {
             cb(dt, elapsed);
         }
-        self.mark_dirty();
     }
 
     pub fn begin_render(&self) -> Cx {

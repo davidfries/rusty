@@ -63,7 +63,7 @@ Standalone Rust Crate (Cargo.toml, src/*.rs, src/shaders.rs, PORTING_REPORT.md)
    ├─ Layout (taffy 0.7 Flexbox/Grid + fontdue/fontdb text measurement)
    ├─ GPU Engine (wgpu 24: Metal, Vulkan, DX12, OpenGL/GLES + WGSL graphics/compute + 3D PBR + OrbitControls)
    ├─ 2D UI & Compositing (Renderer trait → SkiaSoftwareRenderer via tiny-skia 0.11)
-   ├─ Windowing (Platform trait → DesktopPlatform via winit 0.30 + softbuffer 0.4)
+   ├─ Windowing (Platform trait → DesktopPlatform via winit 0.30 + native wgpu::Surface, softbuffer fallback)
    └─ Async & HTTP (tokio 1 multi-thread runtime + reqwest 0.12 rustls)
 ```
 
@@ -105,7 +105,7 @@ For a deeper technical walkthrough of each stage, see [ARCHITECTURE.md](ARCHITEC
 | **Windows (NVIDIA, AMD, Intel)** | DirectX 12 & Vulkan | Hardware graphics + WGSL compute |
 | **Headless / GPU-less CI** | Built-in `software-3d` fallback | Deterministic CPU 3D & shader fallback |
 
-Override the backend at runtime via `RUSTY_GPU_BACKEND=vulkan|metal|dx12|gl|all`.
+Override the backend at runtime via `RUSTY_GPU_BACKEND=vulkan|metal|dx12|gl|all` (or `software` for the CPU fallback). See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for the native `wgpu` presenter pipeline, multi-viewport batching, vsync-paced animation, and frame-drop troubleshooting.
 
 > **Note on CUDA:** CUDA is NVIDIA's proprietary compute-only API rather than a cross-vendor graphics API. On NVIDIA GPUs (Linux & Windows), Rusty accelerates both 3D rendering and general-purpose WGSL `@compute` shaders natively via **Vulkan** and **DirectX 12**. Projects requiring direct CUDA FFI/kernels can integrate them via `// @rusty-native` escape hatches.
 
@@ -151,6 +151,11 @@ Run the workspace test suite with:
 ```bash
 cargo test
 ```
+
+Multi-viewport GPU regression and frame-pacing benchmark tests are in
+`crates/rusty-runtime/tests/gpu_multi_viewport.rs`; see
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for benchmark commands and GPU
+performance guidance.
 
 ## Example Projects
 
