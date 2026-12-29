@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target
+**/target
+
+# Example / generated node_modules if installed locally
+**/node_modules
+**/dist
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

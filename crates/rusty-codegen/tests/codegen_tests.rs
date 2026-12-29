@@ -1,0 +1,1595 @@
+use std::path::PathBuf;
+
+use rusty_codegen::{CodegenOptions, GeneratedProject, emit_style_expr, generate_project};
+use rusty_ir::*;
+use rusty_style::{
+    AlignItems, BoxShadow, Color, CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection,
+    FontWeight, JustifyContent, NativeStyle, Overflow, Position, TextAlign,
+};
+
+fn build_todo_dashboard_ir() -> AppIR {
+    let mut stylesheet = CssStylesheet::default();
+    stylesheet.classes.insert(
+        "btn-primary".to_string(),
+        NativeStyle {
+            display: Some(Display::Flex),
+            background_color: Some(Color::rgb(37, 99, 235)),
+            border_radius: Some(8.0),
+            padding: Edges::xy(Dimension::Px(16.0), Dimension::Px(8.0)),
+            hover: Some(Box::new(NativeStyle {
+                background_color: Some(Color::rgb(29, 78, 216)),
+                ..NativeStyle::default()
+            })),
+            ..NativeStyle::default()
+        },
+    );
+    stylesheet.tags.insert(
+        "body".to_string(),
+        NativeStyle {
+            background_color: Some(Color::rgb(15, 23, 42)),
+            color: Some(Color::rgb(248, 250, 252)),
+            ..NativeStyle::default()
+        },
+    );
+    stylesheet
+        .warnings
+        .push("Unsupported rule \"#raw\" ignored".to_string());
+
+    let todo_struct = TypeDef::Struct {
+        name: "Todo".to_string(),
+        exported: true,
+        fields: vec![
+            FieldDef {
+                name: "id".to_string(),
+                rust_name: "id".to_string(),
+                ty: TypeIR::Number,
+                optional: false,
+            },
+            FieldDef {
+                name: "title".to_string(),
+                rust_name: "title".to_string(),
+                ty: TypeIR::String,
+                optional: false,
+            },
+            FieldDef {
+                name: "completed".to_string(),
+                rust_name: "completed".to_string(),
+                ty: TypeIR::Bool,
+                optional: false,
+            },
+            FieldDef {
+                name: "type".to_string(),
+                rust_name: "type_".to_string(),
+                ty: TypeIR::String,
+                optional: true,
+            },
+        ],
+    };
+
+    let remote_todo_struct = TypeDef::Struct {
+        name: "RemoteTodo".to_string(),
+        exported: false,
+        fields: vec![
+            FieldDef {
+                name: "id".to_string(),
+                rust_name: "id".to_string(),
+                ty: TypeIR::Number,
+                optional: false,
+            },
+            FieldDef {
+                name: "title".to_string(),
+                rust_name: "title".to_string(),
+                ty: TypeIR::String,
+                optional: false,
+            },
+        ],
+    };
+
+    let todo_item_props = TypeDef::Struct {
+        name: "TodoItemProps".to_string(),
+        exported: true,
+        fields: vec![
+            FieldDef {
+                name: "todo".to_string(),
+                rust_name: "todo".to_string(),
+                ty: TypeIR::Named("Todo".to_string()),
+                optional: false,
+            },
+            FieldDef {
+                name: "onToggle".to_string(),
+                rust_name: "on_toggle".to_string(),
+                ty: TypeIR::Callback {
+                    params: vec![TypeIR::Number],
+                    ret: Box::new(TypeIR::Void),
+                },
+                optional: false,
+            },
+            FieldDef {
+                name: "onDelete".to_string(),
+                rust_name: "on_delete".to_string(),
+                ty: TypeIR::Callback {
+                    params: vec![TypeIR::Number],
+                    ret: Box::new(TypeIR::Void),
+                },
+                optional: false,
+            },
+        ],
+    };
+
+    let filter_enum = TypeDef::Enum {
+        name: "FilterKind".to_string(),
+        variants: vec!["all".to_string(), "active".to_string(), "type".to_string()],
+        exported: true,
+    };
+
+    let map_alias = TypeDef::Alias {
+        name: "TodoLookup".to_string(),
+        target: TypeIR::Map(
+            Box::new(TypeIR::String),
+            Box::new(TypeIR::Named("Todo".to_string())),
+        ),
+        exported: true,
+    };
+
+    let initial_todos = LocalBindingIR {
+        name: "INITIAL_TODOS".to_string(),
+        ty: Some(TypeIR::Array(Box::new(TypeIR::Named("Todo".to_string())))),
+        init: ExprIR::ArrayLit(vec![SpreadItem::Item(ExprIR::ObjectLit {
+            type_hint: Some("Todo".to_string()),
+            spread: None,
+            fields: vec![
+                ObjectFieldIR {
+                    key: "id".to_string(),
+                    value: ExprIR::NumberLit(1.0),
+                },
+                ObjectFieldIR {
+                    key: "title".to_string(),
+                    value: ExprIR::StringLit("Ship codegen".to_string()),
+                },
+                ObjectFieldIR {
+                    key: "completed".to_string(),
+                    value: ExprIR::BoolLit(false),
+                },
+            ],
+        })]),
+    };
+
+    let todo_item = ComponentIR {
+        name: "TodoItem".to_string(),
+        source_file: "src/components/TodoItem.tsx".to_string(),
+        exported: true,
+        is_default_export: false,
+        props: vec![
+            PropDef {
+                name: "todo".to_string(),
+                rust_name: "todo".to_string(),
+                ty: TypeIR::Named("Todo".to_string()),
+                optional: false,
+                default_value: None,
+            },
+            PropDef {
+                name: "onToggle".to_string(),
+                rust_name: "on_toggle".to_string(),
+                ty: TypeIR::Callback {
+                    params: vec![TypeIR::Number],
+                    ret: Box::new(TypeIR::Void),
+                },
+                optional: false,
+                default_value: None,
+            },
+            PropDef {
+                name: "onDelete".to_string(),
+                rust_name: "on_delete".to_string(),
+                ty: TypeIR::Callback {
+                    params: vec![TypeIR::Number],
+                    ret: Box::new(TypeIR::Void),
+                },
+                optional: false,
+                default_value: None,
+            },
+        ],
+        hooks: vec![],
+        locals: vec![LocalBindingIR {
+            name: "titleClass".to_string(),
+            ty: Some(TypeIR::String),
+            init: ExprIR::Conditional {
+                test: Box::new(ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("todo".to_string())),
+                    property: "completed".to_string(),
+                }),
+                consequent: Box::new(ExprIR::StringLit("line-through".to_string())),
+                alternate: Box::new(ExprIR::StringLit("text-white".to_string())),
+            },
+        }],
+        handlers: vec![],
+        native_directives: vec![],
+        body: ViewNodeIR::Element(ElementNode {
+            tag: "div".to_string(),
+            style: NativeStyle {
+                display: Some(Display::Flex),
+                align_items: Some(AlignItems::Center),
+                ..NativeStyle::default()
+            },
+            dynamic_class: None,
+            dynamic_style: vec![("opacity".to_string(), ExprIR::NumberLit(0.95))],
+            key: None,
+            attrs: vec![(
+                "data-kind".to_string(),
+                AttrValue::Static("row".to_string()),
+            )],
+            events: vec![],
+            children: vec![
+                ViewNodeIR::Element(ElementNode {
+                    tag: "button".to_string(),
+                    style: NativeStyle::default(),
+                    dynamic_class: None,
+                    dynamic_style: vec![],
+                    key: None,
+                    attrs: vec![("type".to_string(), AttrValue::Static("button".to_string()))],
+                    events: vec![EventBinding {
+                        event: EventKind::Click,
+                        handler: ExprIR::ArrowFn {
+                            params: vec![],
+                            body: ArrowBody::Expr(Box::new(ExprIR::Call {
+                                callee: Box::new(ExprIR::Ident("onToggle".to_string())),
+                                args: vec![ExprIR::Member {
+                                    object: Box::new(ExprIR::Ident("todo".to_string())),
+                                    property: "id".to_string(),
+                                }],
+                            })),
+                            is_async: false,
+                        },
+                    }],
+                    children: vec![ViewNodeIR::Text("Toggle".to_string())],
+                }),
+                ViewNodeIR::Link {
+                    to: ExprIR::Template(vec![
+                        TemplatePart::Literal("/todo/".to_string()),
+                        TemplatePart::Expr(ExprIR::Member {
+                            object: Box::new(ExprIR::Ident("todo".to_string())),
+                            property: "id".to_string(),
+                        }),
+                    ]),
+                    style: NativeStyle::default(),
+                    dynamic_class: Some(ExprIR::Ident("titleClass".to_string())),
+                    children: vec![ViewNodeIR::ExprText(ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("todo".to_string())),
+                        property: "title".to_string(),
+                    })],
+                },
+                ViewNodeIR::Element(ElementNode {
+                    tag: "button".to_string(),
+                    style: NativeStyle::default(),
+                    dynamic_class: None,
+                    dynamic_style: vec![],
+                    key: None,
+                    attrs: vec![],
+                    events: vec![EventBinding {
+                        event: EventKind::Click,
+                        handler: ExprIR::ArrowFn {
+                            params: vec![],
+                            body: ArrowBody::Expr(Box::new(ExprIR::Call {
+                                callee: Box::new(ExprIR::Ident("onDelete".to_string())),
+                                args: vec![ExprIR::Member {
+                                    object: Box::new(ExprIR::Ident("todo".to_string())),
+                                    property: "id".to_string(),
+                                }],
+                            })),
+                            is_async: false,
+                        },
+                    }],
+                    children: vec![ViewNodeIR::Text("Delete".to_string())],
+                }),
+            ],
+        }),
+    };
+
+    let home_page = ComponentIR {
+        name: "HomePage".to_string(),
+        source_file: "src/pages/HomePage.tsx".to_string(),
+        exported: true,
+        is_default_export: false,
+        props: vec![],
+        hooks: vec![
+            HookIR::UseState {
+                state_var: "todos".to_string(),
+                setter_var: "setTodos".to_string(),
+                value_type: TypeIR::Array(Box::new(TypeIR::Named("Todo".to_string()))),
+                initial: ExprIR::Ident("INITIAL_TODOS".to_string()),
+            },
+            HookIR::UseState {
+                state_var: "newTitle".to_string(),
+                setter_var: "setNewTitle".to_string(),
+                value_type: TypeIR::String,
+                initial: ExprIR::StringLit(String::new()),
+            },
+            HookIR::UseState {
+                state_var: "filter".to_string(),
+                setter_var: "setFilter".to_string(),
+                value_type: TypeIR::String,
+                initial: ExprIR::StringLit("all".to_string()),
+            },
+            HookIR::UseRef {
+                var_name: "nextId".to_string(),
+                value_type: TypeIR::Number,
+                initial: ExprIR::NumberLit(4.0),
+            },
+            HookIR::UseEffect {
+                deps: Some(vec![]),
+                is_async: true,
+                body: vec![
+                    StmtIR::TryCatch {
+                        try_body: vec![
+                            StmtIR::Let {
+                                name: "response".to_string(),
+                                ty: Some(TypeIR::JsonValue),
+                                init: ExprIR::Await(Box::new(ExprIR::Fetch {
+                                    url: Box::new(ExprIR::StringLit(
+                                        "https://example.com/todos".to_string(),
+                                    )),
+                                    method: Some("GET".to_string()),
+                                    body: None,
+                                })),
+                                mutable: false,
+                            },
+                            StmtIR::If {
+                                test: ExprIR::Unary {
+                                    op: UnaryOp::Not,
+                                    operand: Box::new(ExprIR::Member {
+                                        object: Box::new(ExprIR::Ident("response".to_string())),
+                                        property: "ok".to_string(),
+                                    }),
+                                },
+                                consequent: vec![StmtIR::NativeRust(
+                                    "return Err(anyhow::anyhow!(\"bad status {}\", response.status));"
+                                        .to_string(),
+                                )],
+                                alternate: None,
+                            },
+                            StmtIR::Let {
+                                name: "remote".to_string(),
+                                ty: Some(TypeIR::Array(Box::new(TypeIR::Named(
+                                    "RemoteTodo".to_string(),
+                                )))),
+                                init: ExprIR::Await(Box::new(ExprIR::MethodCall {
+                                    receiver: Box::new(ExprIR::Ident("response".to_string())),
+                                    method: "json".to_string(),
+                                    args: vec![],
+                                })),
+                                mutable: false,
+                            },
+                            StmtIR::Expr(ExprIR::Call {
+                                callee: Box::new(ExprIR::Ident("setFilter".to_string())),
+                                args: vec![ExprIR::Template(vec![
+                                    TemplatePart::Literal("synced-".to_string()),
+                                    TemplatePart::Expr(ExprIR::Member {
+                                        object: Box::new(ExprIR::Ident("remote".to_string())),
+                                        property: "length".to_string(),
+                                    }),
+                                ])],
+                            }),
+                        ],
+                        catch_param: Some("err".to_string()),
+                        catch_body: vec![StmtIR::Expr(ExprIR::Call {
+                            callee: Box::new(ExprIR::Ident("setFilter".to_string())),
+                            args: vec![ExprIR::Ident("err".to_string())],
+                        })],
+                    },
+                    StmtIR::Return(Some(ExprIR::ArrowFn {
+                        params: vec![],
+                        body: ArrowBody::Block(vec![]),
+                        is_async: false,
+                    })),
+                ],
+            },
+            HookIR::UseMemo {
+                var_name: "filteredTodos".to_string(),
+                value_type: TypeIR::Array(Box::new(TypeIR::Named("Todo".to_string()))),
+                deps: vec![
+                    ExprIR::Ident("todos".to_string()),
+                    ExprIR::Ident("filter".to_string()),
+                ],
+                body: ArrowBody::Block(vec![
+                    StmtIR::If {
+                        test: ExprIR::Binary {
+                            op: BinaryOp::Eq,
+                            left: Box::new(ExprIR::Ident("filter".to_string())),
+                            right: Box::new(ExprIR::StringLit("active".to_string())),
+                        },
+                        consequent: vec![StmtIR::Return(Some(ExprIR::MethodCall {
+                            receiver: Box::new(ExprIR::Ident("todos".to_string())),
+                            method: "filter".to_string(),
+                            args: vec![ExprIR::ArrowFn {
+                                params: vec![ParamIR {
+                                    name: "todo".to_string(),
+                                    ty: None,
+                                }],
+                                body: ArrowBody::Expr(Box::new(ExprIR::Unary {
+                                    op: UnaryOp::Not,
+                                    operand: Box::new(ExprIR::Member {
+                                        object: Box::new(ExprIR::Ident("todo".to_string())),
+                                        property: "completed".to_string(),
+                                    }),
+                                })),
+                                is_async: false,
+                            }],
+                        }))],
+                        alternate: None,
+                    },
+                    StmtIR::Return(Some(ExprIR::Ident("todos".to_string()))),
+                ]),
+            },
+            HookIR::UseCallback {
+                var_name: "notify".to_string(),
+                params: vec![ParamIR {
+                    name: "msg".to_string(),
+                    ty: Some(TypeIR::String),
+                }],
+                body: vec![StmtIR::Expr(ExprIR::Call {
+                    callee: Box::new(ExprIR::Ident("setFilter".to_string())),
+                    args: vec![ExprIR::Ident("msg".to_string())],
+                })],
+                deps: vec![],
+            },
+        ],
+        locals: vec![],
+        handlers: vec![
+            HandlerIR {
+                name: "handleAdd".to_string(),
+                params: vec![ParamIR {
+                    name: "event".to_string(),
+                    ty: Some(TypeIR::Any),
+                }],
+                is_async: false,
+                body: vec![
+                    StmtIR::PreventDefault,
+                    StmtIR::Let {
+                        name: "trimmed".to_string(),
+                        ty: None,
+                        init: ExprIR::MethodCall {
+                            receiver: Box::new(ExprIR::Ident("newTitle".to_string())),
+                            method: "trim".to_string(),
+                            args: vec![],
+                        },
+                        mutable: false,
+                    },
+                    StmtIR::If {
+                        test: ExprIR::Unary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(ExprIR::Ident("trimmed".to_string())),
+                        },
+                        consequent: vec![StmtIR::Return(None)],
+                        alternate: None,
+                    },
+                    StmtIR::Let {
+                        name: "created".to_string(),
+                        ty: Some(TypeIR::Named("Todo".to_string())),
+                        init: ExprIR::ObjectLit {
+                            type_hint: Some("Todo".to_string()),
+                            spread: None,
+                            fields: vec![
+                                ObjectFieldIR {
+                                    key: "id".to_string(),
+                                    value: ExprIR::Member {
+                                        object: Box::new(ExprIR::Ident("nextId".to_string())),
+                                        property: "current".to_string(),
+                                    },
+                                },
+                                ObjectFieldIR {
+                                    key: "title".to_string(),
+                                    value: ExprIR::Ident("trimmed".to_string()),
+                                },
+                                ObjectFieldIR {
+                                    key: "completed".to_string(),
+                                    value: ExprIR::BoolLit(false),
+                                },
+                            ],
+                        },
+                        mutable: false,
+                    },
+                    StmtIR::Assign {
+                        target: ExprIR::Member {
+                            object: Box::new(ExprIR::Ident("nextId".to_string())),
+                            property: "current".to_string(),
+                        },
+                        op: AssignOp::AddAssign,
+                        value: ExprIR::NumberLit(1.0),
+                    },
+                    StmtIR::Expr(ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("setTodos".to_string())),
+                        args: vec![ExprIR::ArrayLit(vec![
+                            SpreadItem::Spread(ExprIR::Ident("todos".to_string())),
+                            SpreadItem::Item(ExprIR::Ident("created".to_string())),
+                        ])],
+                    }),
+                    StmtIR::Expr(ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("setNewTitle".to_string())),
+                        args: vec![ExprIR::StringLit(String::new())],
+                    }),
+                ],
+            },
+            HandlerIR {
+                name: "handleToggle".to_string(),
+                params: vec![ParamIR {
+                    name: "id".to_string(),
+                    ty: Some(TypeIR::Number),
+                }],
+                is_async: false,
+                body: vec![StmtIR::Expr(ExprIR::Call {
+                    callee: Box::new(ExprIR::Ident("setTodos".to_string())),
+                    args: vec![ExprIR::MethodCall {
+                        receiver: Box::new(ExprIR::Ident("todos".to_string())),
+                        method: "map".to_string(),
+                        args: vec![ExprIR::ArrowFn {
+                            params: vec![ParamIR {
+                                name: "todo".to_string(),
+                                ty: None,
+                            }],
+                            body: ArrowBody::Expr(Box::new(ExprIR::Conditional {
+                                test: Box::new(ExprIR::Binary {
+                                    op: BinaryOp::Eq,
+                                    left: Box::new(ExprIR::Member {
+                                        object: Box::new(ExprIR::Ident("todo".to_string())),
+                                        property: "id".to_string(),
+                                    }),
+                                    right: Box::new(ExprIR::Ident("id".to_string())),
+                                }),
+                                consequent: Box::new(ExprIR::ObjectLit {
+                                    type_hint: None,
+                                    spread: Some(Box::new(ExprIR::Ident("todo".to_string()))),
+                                    fields: vec![ObjectFieldIR {
+                                        key: "completed".to_string(),
+                                        value: ExprIR::Unary {
+                                            op: UnaryOp::Not,
+                                            operand: Box::new(ExprIR::Member {
+                                                object: Box::new(ExprIR::Ident("todo".to_string())),
+                                                property: "completed".to_string(),
+                                            }),
+                                        },
+                                    }],
+                                }),
+                                alternate: Box::new(ExprIR::Ident("todo".to_string())),
+                            })),
+                            is_async: false,
+                        }],
+                    }],
+                })],
+            },
+            HandlerIR {
+                name: "handleDelete".to_string(),
+                params: vec![ParamIR {
+                    name: "id".to_string(),
+                    ty: Some(TypeIR::Number),
+                }],
+                is_async: false,
+                body: vec![StmtIR::Expr(ExprIR::Call {
+                    callee: Box::new(ExprIR::Ident("setTodos".to_string())),
+                    args: vec![ExprIR::MethodCall {
+                        receiver: Box::new(ExprIR::Ident("todos".to_string())),
+                        method: "filter".to_string(),
+                        args: vec![ExprIR::ArrowFn {
+                            params: vec![ParamIR {
+                                name: "todo".to_string(),
+                                ty: None,
+                            }],
+                            body: ArrowBody::Expr(Box::new(ExprIR::Binary {
+                                op: BinaryOp::Ne,
+                                left: Box::new(ExprIR::Member {
+                                    object: Box::new(ExprIR::Ident("todo".to_string())),
+                                    property: "id".to_string(),
+                                }),
+                                right: Box::new(ExprIR::Ident("id".to_string())),
+                            })),
+                            is_async: false,
+                        }],
+                    }],
+                })],
+            },
+        ],
+        native_directives: vec![
+            "// @rusty-native: replace with platform preferences store".to_string(),
+        ],
+        body: ViewNodeIR::Element(ElementNode {
+            tag: "div".to_string(),
+            style: NativeStyle::default(),
+            dynamic_class: None,
+            dynamic_style: vec![],
+            key: None,
+            attrs: vec![],
+            events: vec![],
+            children: vec![
+                ViewNodeIR::Element(ElementNode {
+                    tag: "form".to_string(),
+                    style: NativeStyle::default(),
+                    dynamic_class: None,
+                    dynamic_style: vec![],
+                    key: None,
+                    attrs: vec![],
+                    events: vec![EventBinding {
+                        event: EventKind::Submit,
+                        handler: ExprIR::Ident("handleAdd".to_string()),
+                    }],
+                    children: vec![
+                        ViewNodeIR::Element(ElementNode {
+                            tag: "input".to_string(),
+                            style: NativeStyle::default(),
+                            dynamic_class: Some(ExprIR::StringLit("input".to_string())),
+                            dynamic_style: vec![],
+                            key: None,
+                            attrs: vec![
+                                ("type".to_string(), AttrValue::Static("text".to_string())),
+                                (
+                                    "placeholder".to_string(),
+                                    AttrValue::Static("Add task...".to_string()),
+                                ),
+                                (
+                                    "value".to_string(),
+                                    AttrValue::Dynamic(ExprIR::Ident("newTitle".to_string())),
+                                ),
+                                ("disabled".to_string(), AttrValue::Bool(false)),
+                            ],
+                            events: vec![EventBinding {
+                                event: EventKind::Change,
+                                handler: ExprIR::ArrowFn {
+                                    params: vec![ParamIR {
+                                        name: "e".to_string(),
+                                        ty: None,
+                                    }],
+                                    body: ArrowBody::Expr(Box::new(ExprIR::Call {
+                                        callee: Box::new(ExprIR::Ident("setNewTitle".to_string())),
+                                        args: vec![ExprIR::EventTargetValue],
+                                    })),
+                                    is_async: false,
+                                },
+                            }],
+                            children: vec![],
+                        }),
+                        ViewNodeIR::Element(ElementNode {
+                            tag: "button".to_string(),
+                            style: NativeStyle::default(),
+                            dynamic_class: None,
+                            dynamic_style: vec![],
+                            key: None,
+                            attrs: vec![],
+                            events: vec![EventBinding {
+                                event: EventKind::Click,
+                                handler: ExprIR::ArrowFn {
+                                    params: vec![],
+                                    body: ArrowBody::Expr(Box::new(ExprIR::Call {
+                                        callee: Box::new(ExprIR::Ident("setFilter".to_string())),
+                                        args: vec![ExprIR::StringLit("all".to_string())],
+                                    })),
+                                    is_async: false,
+                                },
+                            }],
+                            children: vec![ViewNodeIR::Text("All".to_string())],
+                        }),
+                        ViewNodeIR::Element(ElementNode {
+                            tag: "button".to_string(),
+                            style: NativeStyle::default(),
+                            dynamic_class: None,
+                            dynamic_style: vec![],
+                            key: None,
+                            attrs: vec![],
+                            events: vec![EventBinding {
+                                event: EventKind::Click,
+                                handler: ExprIR::ArrowFn {
+                                    params: vec![],
+                                    body: ArrowBody::Expr(Box::new(ExprIR::Call {
+                                        callee: Box::new(ExprIR::Ident("setFilter".to_string())),
+                                        args: vec![ExprIR::StringLit("active".to_string())],
+                                    })),
+                                    is_async: false,
+                                },
+                            }],
+                            children: vec![ViewNodeIR::Text("Active".to_string())],
+                        }),
+                    ],
+                }),
+                ViewNodeIR::Conditional {
+                    test: ExprIR::Binary {
+                        op: BinaryOp::Eq,
+                        left: Box::new(ExprIR::Member {
+                            object: Box::new(ExprIR::Ident("filteredTodos".to_string())),
+                            property: "length".to_string(),
+                        }),
+                        right: Box::new(ExprIR::NumberLit(0.0)),
+                    },
+                    consequent: Box::new(ViewNodeIR::Text("No tasks".to_string())),
+                    alternate: Some(Box::new(ViewNodeIR::List {
+                        iterable: ExprIR::Ident("filteredTodos".to_string()),
+                        item_var: "todo".to_string(),
+                        index_var: Some("idx".to_string()),
+                        key_expr: Some(ExprIR::Member {
+                            object: Box::new(ExprIR::Ident("todo".to_string())),
+                            property: "id".to_string(),
+                        }),
+                        item_view: Box::new(ViewNodeIR::ComponentCall {
+                            name: "TodoItem".to_string(),
+                            props: vec![
+                                ("todo".to_string(), ExprIR::Ident("todo".to_string())),
+                                (
+                                    "onToggle".to_string(),
+                                    ExprIR::Ident("handleToggle".to_string()),
+                                ),
+                                (
+                                    "onDelete".to_string(),
+                                    ExprIR::Ident("handleDelete".to_string()),
+                                ),
+                            ],
+                            children: vec![],
+                            key: None,
+                        }),
+                    })),
+                },
+                ViewNodeIR::EscapeHatch {
+                    label: "Chart".to_string(),
+                    rust_code: None,
+                    fallback_note: "Canvas library not supported".to_string(),
+                },
+                ViewNodeIR::Fragment(vec![ViewNodeIR::EscapeHatch {
+                    label: "NativeWidget".to_string(),
+                    rust_code: Some("text(\"native\")".to_string()),
+                    fallback_note: "Custom widget".to_string(),
+                }]),
+            ],
+        }),
+    };
+
+    let detail_page = ComponentIR {
+        name: "DetailPage".to_string(),
+        source_file: "src/pages/DetailPage.tsx".to_string(),
+        exported: true,
+        is_default_export: false,
+        props: vec![],
+        hooks: vec![
+            HookIR::UseParams {
+                var_name: "params".to_string(),
+            },
+            HookIR::UseNavigate {
+                var_name: "navigate".to_string(),
+            },
+            HookIR::UseLocation {
+                var_name: "location".to_string(),
+            },
+        ],
+        locals: vec![LocalBindingIR {
+            name: "savedTheme".to_string(),
+            ty: Some(TypeIR::String),
+            init: ExprIR::Binary {
+                op: BinaryOp::NullishCoalesce,
+                left: Box::new(ExprIR::Unsupported {
+                    source: "window.localStorage.getItem(\"rusty_theme\")".to_string(),
+                    reason: "Browser API unavailable".to_string(),
+                }),
+                right: Box::new(ExprIR::StringLit("slate".to_string())),
+            },
+        }],
+        handlers: vec![],
+        native_directives: vec![],
+        body: ViewNodeIR::Element(ElementNode {
+            tag: "div".to_string(),
+            style: NativeStyle::default(),
+            dynamic_class: None,
+            dynamic_style: vec![],
+            key: None,
+            attrs: vec![],
+            events: vec![],
+            children: vec![
+                ViewNodeIR::ExprText(ExprIR::Binary {
+                    op: BinaryOp::NullishCoalesce,
+                    left: Box::new(ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("params".to_string())),
+                        property: "id".to_string(),
+                    }),
+                    right: Box::new(ExprIR::StringLit("unknown".to_string())),
+                }),
+                ViewNodeIR::ExprText(ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("location".to_string())),
+                    property: "pathname".to_string(),
+                }),
+                ViewNodeIR::ExprText(ExprIR::Ident("savedTheme".to_string())),
+                ViewNodeIR::Element(ElementNode {
+                    tag: "button".to_string(),
+                    style: NativeStyle::default(),
+                    dynamic_class: None,
+                    dynamic_style: vec![],
+                    key: None,
+                    attrs: vec![],
+                    events: vec![EventBinding {
+                        event: EventKind::Click,
+                        handler: ExprIR::ArrowFn {
+                            params: vec![],
+                            body: ArrowBody::Expr(Box::new(ExprIR::Call {
+                                callee: Box::new(ExprIR::Ident("navigate".to_string())),
+                                args: vec![ExprIR::StringLit("/".to_string())],
+                            })),
+                            is_async: false,
+                        },
+                    }],
+                    children: vec![ViewNodeIR::Text("Back".to_string())],
+                }),
+            ],
+        }),
+    };
+
+    let banner = ComponentIR {
+        name: "Banner".to_string(),
+        source_file: "src/components/Banner.tsx".to_string(),
+        exported: true,
+        is_default_export: false,
+        props: vec![PropDef {
+            name: "heading".to_string(),
+            rust_name: "heading".to_string(),
+            ty: TypeIR::String,
+            optional: true,
+            default_value: Some(ExprIR::StringLit("Hello".to_string())),
+        }],
+        hooks: vec![],
+        locals: vec![],
+        handlers: vec![],
+        native_directives: vec![],
+        body: ViewNodeIR::ExprText(ExprIR::Ident("heading".to_string())),
+    };
+
+    let app_comp = ComponentIR {
+        name: "App".to_string(),
+        source_file: "src/App.tsx".to_string(),
+        exported: true,
+        is_default_export: true,
+        props: vec![],
+        hooks: vec![],
+        locals: vec![],
+        handlers: vec![],
+        native_directives: vec![],
+        body: ViewNodeIR::Router {
+            children: vec![
+                ViewNodeIR::ComponentCall {
+                    name: "Banner".to_string(),
+                    props: vec![],
+                    children: vec![],
+                    key: None,
+                },
+                ViewNodeIR::Routes {
+                    routes: vec![
+                        RouteNode {
+                            path: "/".to_string(),
+                            element: Box::new(ViewNodeIR::ComponentCall {
+                                name: "HomePage".to_string(),
+                                props: vec![],
+                                children: vec![],
+                                key: None,
+                            }),
+                        },
+                        RouteNode {
+                            path: "/todo/:id".to_string(),
+                            element: Box::new(ViewNodeIR::ComponentCall {
+                                name: "DetailPage".to_string(),
+                                props: vec![],
+                                children: vec![],
+                                key: None,
+                            }),
+                        },
+                    ],
+                },
+            ],
+        },
+    };
+
+    AppIR {
+        name: "123 Todo Dashboard!".to_string(),
+        title: "Todo Dashboard".to_string(),
+        entry_file: "src/main.tsx".to_string(),
+        root_component: "App".to_string(),
+        source_files: vec![
+            "src/main.tsx".to_string(),
+            "src/App.tsx".to_string(),
+            "src/pages/HomePage.tsx".to_string(),
+            "src/pages/DetailPage.tsx".to_string(),
+            "src/components/TodoItem.tsx".to_string(),
+        ],
+        types: vec![
+            todo_struct,
+            remote_todo_struct,
+            todo_item_props,
+            filter_enum,
+            map_alias,
+        ],
+        constants: vec![initial_todos],
+        shaders: vec![],
+        components: vec![app_comp, home_page, detail_page, todo_item, banner],
+        routes: vec![
+            RouteIR {
+                path: "/".to_string(),
+                component: "HomePage".to_string(),
+            },
+            RouteIR {
+                path: "/todo/:id".to_string(),
+                component: "DetailPage".to_string(),
+            },
+        ],
+        stylesheet,
+        diagnostics: vec![
+            Diagnostic::warning("W001", "localStorage fallback used")
+                .with_span(SourceSpan {
+                    file: "src/pages/DetailPage.tsx".to_string(),
+                    line: 10,
+                    column: 5,
+                    length: 20,
+                })
+                .with_suggestion("Use platform preferences crate"),
+            Diagnostic::info("I001", "Routes extracted"),
+        ],
+    }
+}
+
+fn find_file<'a>(proj: &'a GeneratedProject, path: &str) -> &'a str {
+    proj.files
+        .iter()
+        .find(|f| f.relative_path == path)
+        .map(|f| f.content.as_str())
+        .unwrap_or_else(|| panic!("missing generated file: {path}"))
+}
+
+#[test]
+fn generates_expected_project_layout_and_cargo_toml() {
+    let app = build_todo_dashboard_ir();
+    let opts = CodegenOptions {
+        runtime_path: Some(PathBuf::from("/workspace/crates/rusty-runtime")),
+        runtime_version: None,
+        window_width: 1280,
+        window_height: 800,
+    };
+
+    let proj = generate_project(&app, &opts).expect("generate project");
+    let cargo = find_file(&proj, "Cargo.toml");
+    assert!(cargo.contains("name = \"app-123-todo-dashboard\""));
+    assert!(cargo.contains("edition = \"2024\""));
+    assert!(cargo.contains("rusty-runtime = { path = \"/workspace/crates/rusty-runtime\" }"));
+    assert!(cargo.contains("serde = { version = \"1\", features = [\"derive\"] }"));
+    assert!(cargo.contains("serde_json = \"1\""));
+    assert!(cargo.contains("anyhow = \"1\""));
+
+    let lib = find_file(&proj, "src/lib.rs");
+    assert!(lib.contains("width: 1280"));
+    assert!(lib.contains("height: 800"));
+    assert!(lib.contains("pub fn build_app_config() -> AppConfig"));
+    assert!(lib.contains("pub fn root_view(cx: &mut Cx) -> VNode"));
+    assert!(lib.contains("crate::components::app(cx)"));
+
+    let main = find_file(&proj, "src/main.rs");
+    assert!(main.contains(
+        "rusty_runtime::launch_app(app_123_todo_dashboard::build_app_config(), app_123_todo_dashboard::root_view)"
+    ));
+
+    let comp_mod = find_file(&proj, "src/components/mod.rs");
+    assert!(comp_mod.contains("pub mod home_page;"));
+    assert!(comp_mod.contains("pub use home_page::home_page;"));
+    assert!(comp_mod.contains("pub mod todo_item;"));
+    assert!(comp_mod.contains("pub mod detail_page;"));
+    assert!(comp_mod.contains("pub mod banner;"));
+}
+
+#[test]
+fn cargo_toml_uses_version_when_runtime_path_absent() {
+    let app = build_todo_dashboard_ir();
+    let opts = CodegenOptions {
+        runtime_version: Some("0.2.5".to_string()),
+        ..CodegenOptions::default()
+    };
+    assert_eq!(opts.window_width, 1100);
+    assert_eq!(opts.window_height, 760);
+
+    let proj = generate_project(&app, &opts).expect("generate project");
+    let cargo = find_file(&proj, "Cargo.toml");
+    assert!(cargo.contains("rusty-runtime = \"0.2.5\""));
+}
+
+#[test]
+fn emits_types_props_and_constants_accurately() {
+    let app = build_todo_dashboard_ir();
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    let types = find_file(&proj, "src/types.rs");
+
+    assert!(types.contains("#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]"));
+    assert!(types.contains("pub struct Todo {"));
+    assert!(types.contains("#[serde(rename = \"type\", default)]"));
+    assert!(types.contains("pub type_: Option<String>,"));
+
+    // Callback props struct must derive Clone only and never Serialize/Deserialize.
+    let props_idx = types
+        .find("pub struct TodoItemProps {")
+        .expect("TodoItemProps present");
+    let props_header = &types[props_idx.saturating_sub(25)..props_idx];
+    assert!(props_header.contains("#[derive(Clone)]"));
+    assert!(!props_header.contains("Serialize"));
+    assert!(types.contains("pub on_toggle: Callback<f64>,"));
+    // No duplicate emission of TodoItemProps.
+    assert_eq!(types.matches("pub struct TodoItemProps").count(), 1);
+
+    // Synthesized props struct for Banner (absent from app.types).
+    assert!(types.contains("pub struct BannerProps {"));
+    assert!(types.contains("pub heading: Option<String>,"));
+
+    // Enum and alias.
+    assert!(types.contains("pub enum FilterKind {"));
+    assert!(types.contains("#[serde(rename = \"all\")]"));
+    assert!(types.contains("pub type TodoLookup = HashMap<String, Todo>;"));
+
+    // Module-level constant emitted as helper function.
+    assert!(types.contains("pub fn const_initial_todos() -> Vec<Todo> {"));
+    assert!(types.contains("Todo { id: 1.0_f64, title: \"Ship codegen\".to_string(), completed: false, ..Todo::default() }"));
+}
+
+#[test]
+fn emits_styles_rs_and_style_expressions() {
+    let app = build_todo_dashboard_ir();
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    let styles = find_file(&proj, "src/styles.rs");
+    assert!(styles.contains("pub fn app_stylesheet() -> CssStylesheet"));
+    assert!(styles.contains("serde_json::from_str(r##\""));
+    assert!(styles.contains("btn-primary"));
+
+    let mut empty_app = build_todo_dashboard_ir();
+    empty_app.stylesheet = CssStylesheet::default();
+    let empty_proj =
+        generate_project(&empty_app, &CodegenOptions::default()).expect("generate project");
+    assert!(find_file(&empty_proj, "src/styles.rs").contains("CssStylesheet::default()"));
+
+    let style = NativeStyle {
+        display: Some(Display::Flex),
+        flex_direction: Some(FlexDirection::Column),
+        justify_content: Some(JustifyContent::SpaceBetween),
+        position: Some(Position::Relative),
+        padding: Edges::all(Dimension::Px(12.0)),
+        margin: Edges::xy(Dimension::Px(8.0), Dimension::Px(4.0)),
+        background_color: Some(Color::rgba(10, 20, 30, 128)),
+        overflow_y: Some(Overflow::Scroll),
+        font_weight: Some(FontWeight::Custom(650)),
+        text_align: Some(TextAlign::Center),
+        cursor: Some(Cursor::Pointer),
+        box_shadow: Some(BoxShadow {
+            offset_x: 0.0,
+            offset_y: 4.0,
+            blur: 10.0,
+            spread: 1.0,
+            color: Color::rgb(0, 0, 0),
+        }),
+        hover: Some(Box::new(NativeStyle {
+            opacity: Some(0.8),
+            ..NativeStyle::default()
+        })),
+        ..NativeStyle::default()
+    };
+    let emitted = emit_style_expr(&style);
+    assert!(emitted.contains("display: Some(Display::Flex)"));
+    assert!(emitted.contains("padding: Edges::all(Dimension::Px(12.0_f32))"));
+    assert!(emitted.contains("margin: Edges::xy(Dimension::Px(8.0_f32), Dimension::Px(4.0_f32))"));
+    assert!(emitted.contains("background_color: Some(Color::rgba(10, 20, 30, 128))"));
+    assert!(emitted.contains("font_weight: Some(FontWeight::Custom(650_u16))"));
+    assert!(emitted.contains(
+        "hover: Some(Box::new(NativeStyle { opacity: Some(0.8_f32), ..NativeStyle::default() }))"
+    ));
+    assert_eq!(
+        emit_style_expr(&NativeStyle::default()),
+        "NativeStyle::default()"
+    );
+}
+
+#[test]
+fn emits_hooks_clones_async_effect_handlers_and_views() {
+    let app = build_todo_dashboard_ir();
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+
+    let home = find_file(&proj, "src/components/home_page.rs");
+    assert!(home.contains("cx.component(\"HomePage\", |cx| {"));
+    assert!(home.contains("// @rusty-native: replace with platform preferences store"));
+    assert!(home.contains(
+        "let (todos, set_todos): (Vec<Todo>, StateSetter<Vec<Todo>>) = cx.use_state(|| const_initial_todos());"
+    ));
+    assert!(home.contains("let next_id: RefHandle<f64> = cx.use_ref(|| 4.0_f64);"));
+    // Async effect double-clones captured setters so outer closure stays Fn.
+    assert!(home.contains("cx.use_effect((), {"));
+    assert!(home.matches("let set_filter = set_filter.clone();").count() >= 3);
+    assert!(home.contains("spawn_async(async move {"));
+    assert!(home.contains("fetch(\"https://example.com/todos\").await?"));
+    assert!(home.contains("let remote: Vec<RemoteTodo> = response.json::<Vec<RemoteTodo>>()?;"));
+    assert!(!home.contains(".json::<Vec<RemoteTodo>>()?.await"));
+    assert!(home.contains("if let Err(__err) = __try_res {"));
+    assert!(home.contains("let err = __err.to_string();"));
+    assert!(home.contains("effect cleanup callback omitted for async effect"));
+    // use_memo with tuple deps and String eq.
+    assert!(home.contains("cx.use_memo((todos.clone(), filter.clone()),"));
+    assert!(home.contains("(filter.as_str() == \"active\")"));
+    // use_callback.
+    assert!(home.contains("let notify = cx.use_callback("));
+    // Handler lowering: preventDefault, String !trimmed -> is_empty(), ref update, array spread.
+    assert!(home.contains("let handle_add: Callback<()> = Callback::new({"));
+    assert!(home.contains("let trimmed = new_title.trim().to_string();"));
+    assert!(home.contains("if trimmed.is_empty() {"));
+    assert!(home.contains("next_id.update(|v| *v += 1.0_f64);"));
+    assert!(home.contains("__v.extend(todos.clone()); __v.push(created.clone()); __v"));
+    // Object spread infers Todo struct from spread source even without type_hint.
+    assert!(home.contains("Todo { completed: !todo.completed, ..todo.clone() }"));
+    // Events & attrs.
+    assert!(home.contains(
+        ".on_submit({ let handle_add = handle_add.clone(); move || { handle_add.call(()); } })"
+    ));
+    assert!(home.contains(".input_type(\"text\")"));
+    assert!(home.contains(".placeholder(\"Add task...\")"));
+    assert!(home.contains(".value(new_title.as_str())"));
+    assert!(home.contains(".disabled(false)"));
+    assert!(home.contains(".merge_style(cx.style_classes(\"input\", \"input\"))"));
+    assert!(home.contains("set_new_title.set(__val.clone());"));
+    // Keyed list forwards key to ComponentCall.
+    assert!(home.contains("cx.component(&format!(\"TodoItem:{}\", todo.id), |cx| crate::components::todo_item(cx, TodoItemProps { todo: todo.clone(), on_toggle: handle_toggle.clone(), on_delete: handle_delete.clone() }))"));
+    // Escape hatches.
+    assert!(home.contains("escape_hatch(\"Chart\", \"Canvas library not supported\")"));
+    assert!(home.contains("{ /* escape hatch: NativeWidget */ text(\"native\") }"));
+
+    // DetailPage: params, navigate, location, unsupported browser API nullish coalesce.
+    let detail = find_file(&proj, "src/components/detail_page.rs");
+    assert!(detail.contains("let params = cx.use_params();"));
+    assert!(detail.contains("let navigate = cx.use_navigate();"));
+    assert!(detail.contains("let location = cx.use_location();"));
+    assert!(detail.contains(
+        "unsupported_browser_api(\"window.localStorage.getItem(\\\"rusty_theme\\\")\").unwrap_or_else(|| \"slate\".to_string())"
+    ));
+    assert!(
+        detail.contains("params.get(\"id\").cloned().unwrap_or_else(|| \"unknown\".to_string())")
+    );
+    assert!(detail.contains("location.pathname.clone()"));
+    assert!(detail.contains("navigate.push(\"/\");"));
+
+    // TodoItem: callback prop calls, Link dynamic class merge, dynamic style.
+    let item = find_file(&proj, "src/components/todo_item.rs");
+    assert!(item.contains("on_toggle.call(todo.id)"));
+    assert!(item.contains("on_delete.call(todo.id)"));
+    assert!(item.contains("link(cx, format!(\"/todo/{}\", todo.id).as_str(), cx.style_classes(\"a\", title_class.as_str()), vec!["));
+    assert!(item.contains(
+        ".merge_style(NativeStyle { opacity: Some((0.95_f64) as f32), ..NativeStyle::default() })"
+    ));
+
+    // App: router, routes, route closures, default optional prop.
+    let app_rs = find_file(&proj, "src/components/app.rs");
+    assert!(app_rs.contains("router(vec!["));
+    assert!(app_rs.contains("routes(cx, vec!["));
+    assert!(app_rs.contains("route(\"/\", move |cx| {"));
+    assert!(app_rs.contains("route(\"/todo/:id\", move |cx| {"));
+
+    let banner = find_file(&proj, "src/components/banner.rs");
+    assert!(
+        banner.contains("let heading = props.heading.unwrap_or_else(|| \"Hello\".to_string());")
+    );
+}
+
+#[test]
+fn emits_fetch_with_for_post_and_setter_call_compat() {
+    let mut app = build_todo_dashboard_ir();
+    app.components.push(ComponentIR {
+        name: "Poster".to_string(),
+        source_file: "src/Poster.tsx".to_string(),
+        exported: true,
+        is_default_export: false,
+        props: vec![],
+        hooks: vec![
+            HookIR::UseState {
+                state_var: "status".to_string(),
+                setter_var: "setStatus".to_string(),
+                value_type: TypeIR::String,
+                initial: ExprIR::StringLit(String::new()),
+            },
+            HookIR::UseEffect {
+                deps: None,
+                is_async: true,
+                body: vec![
+                    StmtIR::Let {
+                        name: "res".to_string(),
+                        ty: None,
+                        init: ExprIR::Await(Box::new(ExprIR::Fetch {
+                            url: Box::new(ExprIR::StringLit("/api/items".to_string())),
+                            method: Some("POST".to_string()),
+                            body: Some(Box::new(ExprIR::StringLit("{}".to_string()))),
+                        })),
+                        mutable: false,
+                    },
+                    StmtIR::Expr(ExprIR::MethodCall {
+                        receiver: Box::new(ExprIR::Ident("setStatus".to_string())),
+                        method: "call".to_string(),
+                        args: vec![ExprIR::MethodCall {
+                            receiver: Box::new(ExprIR::Ident("res".to_string())),
+                            method: "text".to_string(),
+                            args: vec![],
+                        }],
+                    }),
+                ],
+            },
+        ],
+        locals: vec![],
+        handlers: vec![],
+        native_directives: vec![],
+        body: ViewNodeIR::Empty,
+    });
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    let poster = find_file(&proj, "src/components/poster.rs");
+    assert!(poster.contains("fetch_with(\"/api/items\", FetchOptions { method: \"POST\".to_string(), headers: HashMap::new(), body: Some(\"{}\".to_string()) }).await"));
+    assert!(poster.contains("let Ok(res) = fetch_with("));
+    assert!(poster.contains("set_status.set(res.text().to_string());"));
+}
+
+#[test]
+fn emits_porting_report_and_writes_project_to_dir() {
+    let app = build_todo_dashboard_ir();
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    let report = find_file(&proj, "PORTING_REPORT.md");
+    assert!(report.contains("# Porting Report: Todo Dashboard"));
+    assert!(report.contains("**Portability score**: **98.0%**"));
+    assert!(report.contains("| `HomePage` | `src/pages/HomePage.tsx` |"));
+    assert!(report.contains("| `/todo/:id` | `DetailPage` |"));
+    assert!(report.contains("CSS class rules | 1 |"));
+    assert!(report.contains("Canvas library not supported"));
+    assert!(report.contains("replace with platform preferences store"));
+    assert!(report.contains("warning[W001]: localStorage fallback used"));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rusty_codegen_test_{}_{}",
+        std::process::id(),
+        app.components.len()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    proj.write_to_dir(&tmp_dir).expect("write project to dir");
+    for file in &proj.files {
+        let on_disk = std::fs::read_to_string(tmp_dir.join(&file.relative_path))
+            .expect("read generated file");
+        assert_eq!(on_disk, file.content);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn write_to_dir_creates_nested_directories_for_empty_project() {
+    let tmp_dir = std::env::temp_dir().join(format!("rusty_codegen_nested_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let proj = GeneratedProject {
+        files: vec![rusty_codegen::GeneratedFile {
+            relative_path: "a/b/c.rs".to_string(),
+            content: "fn x() {}\n".to_string(),
+        }],
+    };
+    proj.write_to_dir(&tmp_dir).expect("write nested file");
+    assert_eq!(
+        std::fs::read_to_string(tmp_dir.join("a/b/c.rs")).expect("read nested file"),
+        "fn x() {}\n"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn emits_gpu_shaders_canvas_3d_wgsl_canvas_and_use_frame() {
+    let mut app = build_todo_dashboard_ir();
+    let plasma_wgsl = "// comment with \"# inside\n@fragment fn fs_main() -> @location(0) vec4<f32> {\n    return vec4<f32>(1.0, 0.2, 0.5, 1.0);\n}\n";
+    let simple_wgsl =
+        "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }";
+    app.shaders = vec![
+        ShaderAssetIR {
+            name: "plasma".to_string(),
+            const_name: "PLASMA_SHADER".to_string(),
+            source_file: "src/shaders/plasma.wgsl".to_string(),
+            wgsl: plasma_wgsl.to_string(),
+        },
+        ShaderAssetIR {
+            name: "simple".to_string(),
+            const_name: "SIMPLE_SHADER".to_string(),
+            source_file: "src/shaders/simple.wgsl".to_string(),
+            wgsl: simple_wgsl.to_string(),
+        },
+    ];
+
+    let canvas_style = NativeStyle {
+        width: Some(Dimension::Percent(100.0)),
+        height: Some(Dimension::Px(400.0)),
+        ..NativeStyle::default()
+    };
+
+    app.components.push(ComponentIR {
+        name: "ScenePage".to_string(),
+        source_file: "src/pages/ScenePage.tsx".to_string(),
+        exported: true,
+        is_default_export: false,
+        props: vec![],
+        hooks: vec![
+            HookIR::UseState {
+                state_var: "angle".to_string(),
+                setter_var: "setAngle".to_string(),
+                value_type: TypeIR::Number,
+                initial: ExprIR::NumberLit(0.0),
+            },
+            HookIR::UseState {
+                state_var: "accent".to_string(),
+                setter_var: "setAccent".to_string(),
+                value_type: TypeIR::String,
+                initial: ExprIR::StringLit("#38bdf8".to_string()),
+            },
+            HookIR::UseState {
+                state_var: "viewportClass".to_string(),
+                setter_var: "setViewportClass".to_string(),
+                value_type: TypeIR::String,
+                initial: ExprIR::StringLit("gpu-view".to_string()),
+            },
+            HookIR::UseFrame {
+                delta_var: "delta".to_string(),
+                elapsed_var: Some("elapsed".to_string()),
+                body: vec![StmtIR::Expr(ExprIR::Call {
+                    callee: Box::new(ExprIR::Ident("setAngle".to_string())),
+                    args: vec![ExprIR::Binary {
+                        op: BinaryOp::Add,
+                        left: Box::new(ExprIR::Ident("elapsed".to_string())),
+                        right: Box::new(ExprIR::Binary {
+                            op: BinaryOp::Mul,
+                            left: Box::new(ExprIR::Ident("delta".to_string())),
+                            right: Box::new(ExprIR::NumberLit(0.5)),
+                        }),
+                    }],
+                })],
+            },
+            HookIR::UseFrame {
+                delta_var: "dt".to_string(),
+                elapsed_var: None,
+                body: vec![StmtIR::Expr(ExprIR::Call {
+                    callee: Box::new(ExprIR::Ident("setAngle".to_string())),
+                    args: vec![ExprIR::Ident("dt".to_string())],
+                })],
+            },
+        ],
+        locals: vec![],
+        handlers: vec![],
+        native_directives: vec![],
+        body: ViewNodeIR::Router {
+            children: vec![ViewNodeIR::Routes {
+                routes: vec![RouteNode {
+                    path: "/scene".to_string(),
+                    element: Box::new(ViewNodeIR::Fragment(vec![
+                        ViewNodeIR::Canvas3D(Canvas3DNode {
+                            style: canvas_style.clone(),
+                            dynamic_class: Some(ExprIR::Ident("viewportClass".to_string())),
+                            camera: CameraIR {
+                                fov: Some(ExprIR::NumberLit(60.0)),
+                                position: Some(Vec3IR {
+                                    x: ExprIR::NumberLit(0.0),
+                                    y: ExprIR::NumberLit(2.0),
+                                    z: ExprIR::NumberLit(6.0),
+                                }),
+                                target: None,
+                            },
+                            background: Some(Color::rgb(10, 15, 30)),
+                            orbit_controls: true,
+                            children: vec![
+                                SceneNodeIR::AmbientLight {
+                                    color: Some(ExprIR::StringLit("#ffffff".to_string())),
+                                    intensity: Some(ExprIR::NumberLit(0.4)),
+                                },
+                                SceneNodeIR::DirectionalLight {
+                                    color: None,
+                                    intensity: None,
+                                    position: None,
+                                },
+                                SceneNodeIR::PointLight {
+                                    color: Some(ExprIR::Ident("accent".to_string())),
+                                    intensity: Some(ExprIR::NumberLit(2.5)),
+                                    position: Some(Vec3IR {
+                                        x: ExprIR::NumberLit(-2.0),
+                                        y: ExprIR::NumberLit(3.0),
+                                        z: ExprIR::NumberLit(4.0),
+                                    }),
+                                },
+                                SceneNodeIR::Group {
+                                    position: Some(Vec3IR {
+                                        x: ExprIR::NumberLit(1.0),
+                                        y: ExprIR::NumberLit(0.0),
+                                        z: ExprIR::NumberLit(0.0),
+                                    }),
+                                    rotation: Some(Vec3IR {
+                                        x: ExprIR::NumberLit(0.0),
+                                        y: ExprIR::Ident("angle".to_string()),
+                                        z: ExprIR::NumberLit(0.0),
+                                    }),
+                                    scale: None,
+                                    children: vec![
+                                        SceneNodeIR::Mesh {
+                                            geometry: GeometryIR::Box { args: vec![] },
+                                            material: MaterialIR::Standard {
+                                                color: Some(ExprIR::Ident("accent".to_string())),
+                                                roughness: None,
+                                                metalness: None,
+                                                wireframe: None,
+                                            },
+                                            position: None,
+                                            rotation: None,
+                                            scale: None,
+                                            spin: Some(Vec3IR {
+                                                x: ExprIR::NumberLit(0.0),
+                                                y: ExprIR::NumberLit(1.0),
+                                                z: ExprIR::NumberLit(0.25),
+                                            }),
+                                        },
+                                        SceneNodeIR::Mesh {
+                                            geometry: GeometryIR::Sphere {
+                                                args: vec![ExprIR::NumberLit(1.5)],
+                                            },
+                                            material: MaterialIR::Basic {
+                                                color: Some(ExprIR::StringLit(
+                                                    "#ff00aa".to_string(),
+                                                )),
+                                                wireframe: Some(ExprIR::BoolLit(true)),
+                                            },
+                                            position: None,
+                                            rotation: None,
+                                            scale: None,
+                                            spin: None,
+                                        },
+                                        SceneNodeIR::Mesh {
+                                            geometry: GeometryIR::Plane { args: vec![] },
+                                            material: MaterialIR::Shader {
+                                                wgsl: ExprIR::Ident("PLASMA_SHADER".to_string()),
+                                                uniforms: vec![(
+                                                    "u_time".to_string(),
+                                                    ExprIR::Ident("angle".to_string()),
+                                                )],
+                                            },
+                                            position: None,
+                                            rotation: None,
+                                            scale: None,
+                                            spin: None,
+                                        },
+                                        SceneNodeIR::Mesh {
+                                            geometry: GeometryIR::Torus { args: vec![] },
+                                            material: MaterialIR::Standard {
+                                                color: None,
+                                                roughness: Some(ExprIR::NumberLit(0.2)),
+                                                metalness: Some(ExprIR::NumberLit(0.9)),
+                                                wireframe: Some(ExprIR::BoolLit(false)),
+                                            },
+                                            position: None,
+                                            rotation: None,
+                                            scale: None,
+                                            spin: None,
+                                        },
+                                        SceneNodeIR::Mesh {
+                                            geometry: GeometryIR::Cylinder {
+                                                args: vec![
+                                                    ExprIR::NumberLit(0.3),
+                                                    ExprIR::NumberLit(0.7),
+                                                    ExprIR::NumberLit(2.0),
+                                                    ExprIR::NumberLit(32.0),
+                                                ],
+                                            },
+                                            material: MaterialIR::Basic {
+                                                color: None,
+                                                wireframe: None,
+                                            },
+                                            position: None,
+                                            rotation: None,
+                                            scale: None,
+                                            spin: None,
+                                        },
+                                    ],
+                                },
+                            ],
+                        }),
+                        ViewNodeIR::WgslCanvas(WgslCanvasNode {
+                            style: NativeStyle::default(),
+                            dynamic_class: Some(ExprIR::StringLit("shader-box".to_string())),
+                            wgsl: ExprIR::Ident("SIMPLE_SHADER".to_string()),
+                            vertex_entry: "vs_main".to_string(),
+                            fragment_entry: "fs_main".to_string(),
+                            uniforms: vec![
+                                ("u_time".to_string(), ExprIR::Ident("angle".to_string())),
+                                ("u_gain".to_string(), ExprIR::NumberLit(1.25)),
+                            ],
+                        }),
+                    ])),
+                }],
+            }],
+        },
+    });
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate gpu project");
+
+    // 1. src/shaders.rs emitted with safe raw string delimiters.
+    let shaders_rs = find_file(&proj, "src/shaders.rs");
+    assert!(shaders_rs.contains("pub const PLASMA_SHADER: &str = r##\""));
+    assert!(shaders_rs.contains(plasma_wgsl));
+    assert!(shaders_rs.contains("pub const SIMPLE_SHADER: &str = r#\""));
+    assert!(shaders_rs.contains(simple_wgsl));
+
+    // 2. lib.rs exposes pub mod shaders; and components import crate::shaders::*.
+    let lib_rs = find_file(&proj, "src/lib.rs");
+    assert!(lib_rs.contains("pub mod shaders;"));
+    let scene = find_file(&proj, "src/components/scene_page.rs");
+    assert!(scene.contains("#[allow(unused_imports)]\nuse crate::shaders::*;"));
+
+    // 3. use_frame emits cloned captures and f64 bindings for delta/elapsed.
+    assert!(scene.contains("cx.use_frame({"));
+    assert!(scene.contains("let set_angle = set_angle.clone();"));
+    assert!(scene.contains("move |__delta: f32, __elapsed: f32| {"));
+    assert!(scene.contains("let delta = __delta as f64;"));
+    assert!(scene.contains("let elapsed = __elapsed as f64;"));
+    assert!(scene.contains("set_angle.set((elapsed + (delta * 0.5_f64)));"));
+    assert!(scene.contains("move |__delta: f32, _: f32| {"));
+    assert!(scene.contains("let dt = __delta as f64;"));
+
+    // 4. Route closure captures free vars from Canvas3D and WgslCanvas.
+    assert!(scene.contains("let accent = accent.clone();"));
+    assert!(scene.contains("let viewport_class = viewport_class.clone();"));
+
+    // 5. canvas_3d style merge, camera, background, lights, group, geometries, materials.
+    assert!(scene.contains("canvas_3d("));
+    assert!(scene.contains(".merge(&cx.style_classes(\"canvas\", viewport_class.as_str()))"));
+    assert!(scene.contains(
+        "camera: Camera3D { fov_deg: ((60.0_f64) as f32), position: [((0.0_f64) as f32), ((2.0_f64) as f32), ((6.0_f64) as f32)], target: [0.0_f32, 0.0_f32, 0.0_f32] }"
+    ));
+    assert!(scene.contains("background: Color::rgb(10, 15, 30),"));
+    assert!(scene.contains("orbit_controls: true,"));
+    assert!(scene.contains(
+        "SceneObject::AmbientLight { color: parse_color(\"#ffffff\").unwrap_or(Color::WHITE), intensity: ((0.4_f64) as f32) }"
+    ));
+    assert!(scene.contains(
+        "SceneObject::DirectionalLight { color: Color::WHITE, intensity: 1.0_f32, position: [5.0_f32, 8.0_f32, 5.0_f32] }"
+    ));
+    assert!(scene.contains(
+        "SceneObject::PointLight { color: parse_color(&format!(\"{}\", accent)).unwrap_or(Color::WHITE), intensity: ((2.5_f64) as f32), position: [((-2.0_f64) as f32), ((3.0_f64) as f32), ((4.0_f64) as f32)] }"
+    ));
+    assert!(
+        scene.contains("rotation: [((0.0_f64) as f32), ((angle) as f32), ((0.0_f64) as f32)],")
+    );
+    assert!(scene.contains("Geometry3D::Box { width: 1.0_f32, height: 1.0_f32, depth: 1.0_f32 }"));
+    assert!(scene.contains(
+        "Material3D::Standard { color: parse_color(&format!(\"{}\", accent)).unwrap_or(Color::WHITE), roughness: 0.5_f32, metalness: 0.1_f32, wireframe: false }"
+    ));
+    assert!(scene.contains("spin: [((0.0_f64) as f32), ((1.0_f64) as f32), ((0.25_f64) as f32)]"));
+    assert!(scene.contains(
+        "Geometry3D::Sphere { radius: ((1.5_f64) as f32), width_segments: 24_u32, height_segments: 16_u32 }"
+    ));
+    assert!(scene.contains(
+        "Material3D::Basic { color: parse_color(\"#ff00aa\").unwrap_or(Color::WHITE), wireframe: true }"
+    ));
+    assert!(scene.contains("Geometry3D::Plane { width: 10.0_f32, height: 10.0_f32 }"));
+    assert!(scene.contains(
+        "Material3D::Shader { wgsl: format!(\"{}\", PLASMA_SHADER.to_string()), uniforms: vec![(\"u_time\".to_string(), ((angle) as f32))] }"
+    ));
+    assert!(scene.contains(
+        "Geometry3D::Torus { radius: 1.0_f32, tube: 0.35_f32, radial_segments: 16_u32, tubular_segments: 48_u32 }"
+    ));
+    assert!(scene.contains(
+        "Geometry3D::Cylinder { radius_top: ((0.3_f64) as f32), radius_bottom: ((0.7_f64) as f32), height: ((2.0_f64) as f32), radial_segments: ((32.0_f64) as u32) }"
+    ));
+
+    // 6. wgsl_canvas style, shader constant, entries, uniforms.
+    assert!(scene.contains("wgsl_canvas("));
+    assert!(scene.contains("cx.style_classes(\"canvas\", \"shader-box\")"));
+    assert!(scene.contains("wgsl: format!(\"{}\", SIMPLE_SHADER.to_string()),"));
+    assert!(scene.contains("vertex_entry: \"vs_main\".to_string(),"));
+    assert!(scene.contains("fragment_entry: \"fs_main\".to_string(),"));
+    assert!(scene.contains(
+        "uniforms: vec![(\"u_time\".to_string(), ((angle) as f32)), (\"u_gain\".to_string(), ((1.25_f64) as f32))],"
+    ));
+
+    // 7. Report includes GPU Shaders count and section.
+    let report = find_file(&proj, "PORTING_REPORT.md");
+    assert!(report.contains("| GPU Shaders | 2 |"));
+    assert!(report.contains("## GPU Shaders"));
+    assert!(report.contains("| `PLASMA_SHADER` | `plasma` | `src/shaders/plasma.wgsl` |"));
+
+    // 8. Without shaders, src/shaders.rs and pub mod shaders are omitted.
+    let plain = generate_project(&build_todo_dashboard_ir(), &CodegenOptions::default())
+        .expect("generate plain project");
+    assert!(
+        !plain
+            .files
+            .iter()
+            .any(|f| f.relative_path == "src/shaders.rs")
+    );
+    assert!(!find_file(&plain, "src/lib.rs").contains("pub mod shaders;"));
+    assert!(!find_file(&plain, "PORTING_REPORT.md").contains("GPU Shaders"));
+}

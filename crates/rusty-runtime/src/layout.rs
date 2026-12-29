@@ -1,0 +1,1121 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rusty_style::{
+    AlignItems, AlignSelf, Color, Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap,
+    FontWeight, JustifyContent, NativeStyle, Overflow, Position, TextAlign,
+};
+use taffy::prelude::*;
+
+use crate::font::FontEngine;
+use crate::gpu::types::GpuSurface;
+use crate::vdom::VNode;
+
+/// Inheritable CSS typography and cursor properties propagated down the layout tree.
+#[derive(Debug, Clone)]
+pub struct InheritedStyle {
+    pub color: Color,
+    pub font_size: f32,
+    pub font_weight: FontWeight,
+    pub line_height: Option<f32>,
+    pub text_align: TextAlign,
+    pub letter_spacing: f32,
+    pub underline: bool,
+    pub line_through: bool,
+    pub cursor: Cursor,
+}
+
+impl Default for InheritedStyle {
+    fn default() -> Self {
+        Self {
+            color: Color::rgb(241, 245, 249),
+            font_size: 16.0,
+            font_weight: FontWeight::Normal,
+            line_height: None,
+            text_align: TextAlign::Left,
+            letter_spacing: 0.0,
+            underline: false,
+            line_through: false,
+            cursor: Cursor::Default,
+        }
+    }
+}
+
+impl InheritedStyle {
+    pub fn apply(&self, style: &NativeStyle) -> Self {
+        Self {
+            color: style.color.unwrap_or(self.color),
+            font_size: style.font_size.unwrap_or(self.font_size),
+            font_weight: style.font_weight.unwrap_or(self.font_weight),
+            line_height: style.line_height.or(self.line_height),
+            text_align: style.text_align.unwrap_or(self.text_align),
+            letter_spacing: style.letter_spacing.unwrap_or(self.letter_spacing),
+            underline: style.text_decoration_underline.unwrap_or(self.underline),
+            line_through: style
+                .text_decoration_line_through
+                .unwrap_or(self.line_through),
+            cursor: style.cursor.unwrap_or(self.cursor),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ComputedNodeKind {
+    Element { tag: String },
+    Text(String),
+}
+
+/// Flattened, laid-out node with absolute logical coordinates for hit-testing and painting.
+pub struct ComputedNode {
+    pub id: usize,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub content_x: f32,
+    pub content_y: f32,
+    pub content_width: f32,
+    pub kind: ComputedNodeKind,
+    pub style: NativeStyle,
+    pub inherited: InheritedStyle,
+    pub attrs: HashMap<String, String>,
+    pub disabled: bool,
+    pub on_click: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_submit: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_key_down: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub gpu_surface: Option<GpuSurface>,
+    pub input_value: Option<String>,
+    pub placeholder: Option<String>,
+    pub input_type: Option<String>,
+    pub text_lines: Vec<String>,
+    pub line_height: f32,
+    pub focus_key: String,
+    pub hidden: bool,
+}
+
+impl ComputedNode {
+    pub fn tag(&self) -> Option<&str> {
+        match &self.kind {
+            ComputedNodeKind::Element { tag } => Some(tag.as_str()),
+            ComputedNodeKind::Text(_) => None,
+        }
+    }
+
+    pub fn is_input(&self) -> bool {
+        matches!(self.tag(), Some("input" | "textarea"))
+    }
+
+    pub fn is_clips_children(&self) -> bool {
+        matches!(
+            self.style.overflow_x,
+            Some(Overflow::Hidden | Overflow::Scroll)
+        ) || matches!(
+            self.style.overflow_y,
+            Some(Overflow::Hidden | Overflow::Scroll)
+        )
+    }
+
+    pub fn contains_point(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+    }
+}
+
+/// Complete layout tree computed by Taffy for one frame.
+pub struct LayoutTree {
+    pub nodes: Vec<ComputedNode>,
+    pub root: Option<usize>,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub content_height: f32,
+    pub background_color: Color,
+}
+
+impl Default for LayoutTree {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            root: None,
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+            content_height: 0.0,
+            background_color: Color::rgb(15, 23, 42),
+        }
+    }
+}
+
+impl LayoutTree {
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn max_scroll_y(&self) -> f32 {
+        (self.content_height - self.viewport_height).max(0.0)
+    }
+
+    pub fn has_gpu_surface(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| !n.hidden && n.gpu_surface.is_some())
+    }
+
+    /// Hit-test a logical viewport coordinate `(x, y)` adjusted by `scroll_y`.
+    /// Returns the topmost visible node containing the point.
+    pub fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<usize> {
+        let root = self.root?;
+        let world_y = y + scroll_y;
+        self.hit_test_node(root, x, world_y, None)
+    }
+
+    fn hit_test_node(
+        &self,
+        node_id: usize,
+        px: f32,
+        py: f32,
+        clip: Option<[f32; 4]>,
+    ) -> Option<usize> {
+        let node = self.nodes.get(node_id)?;
+        if node.hidden {
+            return None;
+        }
+        if let Some([cx, cy, cw, ch]) = clip
+            && (px < cx || px > cx + cw || py < cy || py > cy + ch)
+        {
+            return None;
+        }
+        if !node.contains_point(px, py) {
+            return None;
+        }
+
+        let child_clip = if node.is_clips_children() {
+            let own = [node.x, node.y, node.width, node.height];
+            Some(match clip {
+                Some(parent) => intersect_rect(parent, own),
+                None => own,
+            })
+        } else {
+            clip
+        };
+
+        for &child_id in node.children.iter().rev() {
+            if let Some(hit) = self.hit_test_node(child_id, px, py, child_clip) {
+                return Some(hit);
+            }
+        }
+        Some(node_id)
+    }
+
+    /// Walk up from `node_id` to find the nearest interactive element (`on_click`, input, or
+    /// submit button inside a form).
+    pub fn find_interactive_ancestor(&self, node_id: usize) -> Option<usize> {
+        let mut cur = Some(node_id);
+        while let Some(id) = cur {
+            let node = self.nodes.get(id)?;
+            if !node.hidden
+                && (node.on_click.is_some() || node.is_input() || self.should_submit_form(id))
+            {
+                return Some(id);
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    /// Find the nearest enclosing `<form>` ancestor that has an `on_submit` handler.
+    pub fn find_enclosing_form(&self, node_id: usize) -> Option<usize> {
+        let mut cur = Some(node_id);
+        while let Some(id) = cur {
+            let node = self.nodes.get(id)?;
+            if node.tag() == Some("form") && node.on_submit.is_some() {
+                return Some(id);
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    /// Return true if clicking `node_id` should trigger its enclosing `<form>`'s `on_submit`.
+    pub fn should_submit_form(&self, node_id: usize) -> bool {
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if node.disabled || node.tag() != Some("button") {
+            return false;
+        }
+        if self.find_enclosing_form(node_id).is_none() {
+            return false;
+        }
+        let btn_type = node
+            .input_type
+            .as_deref()
+            .or_else(|| node.attrs.get("type").map(String::as_str))
+            .map(|s| s.trim().to_ascii_lowercase());
+        match btn_type.as_deref() {
+            Some("submit") => true,
+            Some("button" | "reset") => false,
+            Some(_) | None => node.on_click.is_none(),
+        }
+    }
+
+    /// Collect all visible non-empty text strings in document order.
+    pub fn text_content(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(root) = self.root {
+            self.collect_texts(root, &mut out);
+        }
+        out
+    }
+
+    fn collect_texts(&self, node_id: usize, out: &mut Vec<String>) {
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        if node.hidden {
+            return;
+        }
+        match &node.kind {
+            ComputedNodeKind::Text(t) => {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            ComputedNodeKind::Element { .. } => {
+                if let Some(ref val) = node.input_value
+                    && !val.is_empty()
+                {
+                    out.push(val.clone());
+                }
+                for &child in &node.children {
+                    self.collect_texts(child, out);
+                }
+            }
+        }
+    }
+
+    /// Concatenate all visible text inside `node_id` and its descendants.
+    pub fn collect_subtree_text(&self, node_id: usize) -> String {
+        let mut parts = Vec::new();
+        self.collect_texts(node_id, &mut parts);
+        parts.join(" ")
+    }
+
+    /// Find the most specific visible node whose text matches `needle`.
+    /// Prefers exact trimmed matches before substring matches.
+    pub fn find_node_by_text(&self, needle: &str) -> Option<usize> {
+        let target = needle.trim();
+        if target.is_empty() {
+            return None;
+        }
+
+        // First pass: exact match on text nodes
+        for node in &self.nodes {
+            if node.hidden {
+                continue;
+            }
+            if let ComputedNodeKind::Text(ref t) = node.kind
+                && t.trim() == target
+            {
+                return Some(node.id);
+            }
+        }
+
+        // Second pass: exact match on element subtree text (e.g. multi-span buttons/links)
+        for node in self.nodes.iter().rev() {
+            if node.hidden {
+                continue;
+            }
+            if node.tag().is_some()
+                && (node.on_click.is_some() || self.should_submit_form(node.id))
+                && self.collect_subtree_text(node.id).trim() == target
+            {
+                return Some(node.id);
+            }
+        }
+
+        // Third pass: substring match on text nodes
+        for node in &self.nodes {
+            if node.hidden {
+                continue;
+            }
+            if let ComputedNodeKind::Text(ref t) = node.kind
+                && t.contains(target)
+            {
+                return Some(node.id);
+            }
+        }
+
+        // Fourth pass: substring match on clickable element subtree text
+        for node in self.nodes.iter().rev() {
+            if node.hidden {
+                continue;
+            }
+            if node.tag().is_some()
+                && (node.on_click.is_some() || self.should_submit_form(node.id))
+                && self.collect_subtree_text(node.id).contains(target)
+            {
+                return Some(node.id);
+            }
+        }
+
+        None
+    }
+}
+
+pub(crate) fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x1 = a[0].max(b[0]);
+    let y1 = a[1].max(b[1]);
+    let x2 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y2 = (a[1] + a[3]).min(b[1] + b[3]);
+    [x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0)]
+}
+
+enum MeasureKind {
+    Text {
+        content: String,
+        font_size: f32,
+        font_weight: FontWeight,
+        line_height: Option<f32>,
+        letter_spacing: f32,
+    },
+    Input {
+        display_text: String,
+        font_size: f32,
+        font_weight: FontWeight,
+        line_height: Option<f32>,
+        letter_spacing: f32,
+        is_textarea: bool,
+    },
+}
+
+struct DraftNode {
+    kind: ComputedNodeKind,
+    style: NativeStyle,
+    inherited: InheritedStyle,
+    attrs: HashMap<String, String>,
+    disabled: bool,
+    on_click: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_submit: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_key_down: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    gpu_surface: Option<GpuSurface>,
+    input_value: Option<String>,
+    placeholder: Option<String>,
+    input_type: Option<String>,
+    focus_key: String,
+    hidden: bool,
+    children: Vec<NodeId>,
+}
+
+struct LayoutBuilder {
+    taffy: TaffyTree<MeasureKind>,
+    drafts: HashMap<NodeId, DraftNode>,
+    viewport_w: f32,
+    viewport_h: f32,
+}
+
+impl LayoutBuilder {
+    fn new(viewport_w: f32, viewport_h: f32) -> Self {
+        Self {
+            taffy: TaffyTree::new(),
+            drafts: HashMap::new(),
+            viewport_w,
+            viewport_h,
+        }
+    }
+
+    fn build_children(
+        &mut self,
+        children: &[VNode],
+        inherited: &InheritedStyle,
+        parent_path: &str,
+        parent_hidden: bool,
+        out: &mut Vec<NodeId>,
+    ) {
+        for (i, child) in children.iter().enumerate() {
+            match child {
+                VNode::Empty => {}
+                VNode::Fragment(items) => {
+                    let frag_path = format!("{parent_path}/f{i}");
+                    self.build_children(items, inherited, &frag_path, parent_hidden, out);
+                }
+                VNode::Element(_) | VNode::Text(_) => {
+                    if let Some(id) =
+                        self.build_node(child, inherited, parent_path, i, parent_hidden)
+                    {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_node(
+        &mut self,
+        node: &VNode,
+        parent_inherited: &InheritedStyle,
+        parent_path: &str,
+        index: usize,
+        parent_hidden: bool,
+    ) -> Option<NodeId> {
+        match node {
+            VNode::Empty | VNode::Fragment(_) => None,
+            VNode::Text(content) => {
+                let focus_key = format!("{parent_path}/t{index}");
+                let style = Style::default();
+                let ctx = MeasureKind::Text {
+                    content: content.clone(),
+                    font_size: parent_inherited.font_size,
+                    font_weight: parent_inherited.font_weight,
+                    line_height: parent_inherited.line_height,
+                    letter_spacing: parent_inherited.letter_spacing,
+                };
+                let taffy_id = self
+                    .taffy
+                    .new_leaf_with_context(style, ctx)
+                    .expect("failed to allocate taffy text leaf");
+                self.drafts.insert(
+                    taffy_id,
+                    DraftNode {
+                        kind: ComputedNodeKind::Text(content.clone()),
+                        style: NativeStyle::default(),
+                        inherited: parent_inherited.clone(),
+                        attrs: HashMap::new(),
+                        disabled: false,
+                        on_click: None,
+                        on_change: None,
+                        on_submit: None,
+                        on_key_down: None,
+                        gpu_surface: None,
+                        input_value: None,
+                        placeholder: None,
+                        input_type: None,
+                        focus_key,
+                        hidden: parent_hidden,
+                        children: Vec::new(),
+                    },
+                );
+                Some(taffy_id)
+            }
+            VNode::Element(elem) => {
+                let hidden = parent_hidden || elem.style.display == Some(Display::None);
+                let inherited = parent_inherited.apply(&elem.style);
+                let key_suffix = elem
+                    .key
+                    .as_deref()
+                    .or_else(|| elem.attrs.get("id").map(String::as_str))
+                    .or(elem.placeholder.as_deref());
+                let focus_key = match key_suffix {
+                    Some(k) => format!("{parent_path}/{}:{k}", elem.tag),
+                    None => format!("{parent_path}/{}:{index}", elem.tag),
+                };
+
+                let taffy_style = to_taffy_style(&elem.style, self.viewport_w, self.viewport_h);
+                let is_input = elem.tag == "input" || elem.tag == "textarea";
+
+                let (taffy_id, child_ids) = if is_input {
+                    let display_text = elem
+                        .value
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(elem.placeholder.as_deref())
+                        .unwrap_or(" ")
+                        .to_string();
+                    let ctx = MeasureKind::Input {
+                        display_text,
+                        font_size: inherited.font_size,
+                        font_weight: inherited.font_weight,
+                        line_height: inherited.line_height,
+                        letter_spacing: inherited.letter_spacing,
+                        is_textarea: elem.tag == "textarea",
+                    };
+                    let id = self
+                        .taffy
+                        .new_leaf_with_context(taffy_style, ctx)
+                        .expect("failed to allocate taffy input leaf");
+                    (id, Vec::new())
+                } else {
+                    let mut child_ids = Vec::new();
+                    self.build_children(
+                        &elem.children,
+                        &inherited,
+                        &focus_key,
+                        hidden,
+                        &mut child_ids,
+                    );
+                    let id = self
+                        .taffy
+                        .new_with_children(taffy_style, &child_ids)
+                        .expect("failed to allocate taffy element node");
+                    (id, child_ids)
+                };
+
+                self.drafts.insert(
+                    taffy_id,
+                    DraftNode {
+                        kind: ComputedNodeKind::Element {
+                            tag: elem.tag.clone(),
+                        },
+                        style: elem.style.clone(),
+                        inherited,
+                        attrs: elem.attrs.clone(),
+                        disabled: elem.disabled,
+                        on_click: elem.on_click.clone(),
+                        on_change: elem.on_change.clone(),
+                        on_submit: elem.on_submit.clone(),
+                        on_key_down: elem.on_key_down.clone(),
+                        gpu_surface: elem.gpu_surface.clone(),
+                        input_value: elem.value.clone(),
+                        placeholder: elem.placeholder.clone(),
+                        input_type: elem.input_type.clone(),
+                        focus_key,
+                        hidden,
+                        children: child_ids,
+                    },
+                );
+                Some(taffy_id)
+            }
+        }
+    }
+
+    fn flatten(
+        &mut self,
+        taffy_id: NodeId,
+        parent: Option<usize>,
+        offset_x: f32,
+        offset_y: f32,
+        font_engine: &FontEngine,
+        out: &mut Vec<ComputedNode>,
+    ) -> usize {
+        let layout = *self
+            .taffy
+            .layout(taffy_id)
+            .expect("taffy layout missing for node");
+        let draft = self
+            .drafts
+            .remove(&taffy_id)
+            .expect("draft node missing during flatten");
+
+        let abs_x = offset_x + layout.location.x;
+        let abs_y = offset_y + layout.location.y;
+        let content_x = abs_x + layout.padding.left + layout.border.left;
+        let content_y = abs_y + layout.padding.top + layout.border.top;
+        let content_width = (layout.size.width
+            - layout.padding.left
+            - layout.padding.right
+            - layout.border.left
+            - layout.border.right)
+            .max(0.0);
+
+        let line_height =
+            FontEngine::resolve_line_height(draft.inherited.font_size, draft.inherited.line_height);
+        let text_lines = match &draft.kind {
+            ComputedNodeKind::Text(content) => font_engine.wrap_text(
+                content,
+                draft.inherited.font_size,
+                draft.inherited.font_weight,
+                draft.inherited.letter_spacing,
+                Some((layout.size.width + 0.5).max(1.0)),
+            ),
+            ComputedNodeKind::Element { .. } => Vec::new(),
+        };
+
+        let id = out.len();
+        out.push(ComputedNode {
+            id,
+            parent,
+            children: Vec::new(),
+            x: abs_x,
+            y: abs_y,
+            width: layout.size.width,
+            height: layout.size.height,
+            content_x,
+            content_y,
+            content_width,
+            kind: draft.kind,
+            style: draft.style,
+            inherited: draft.inherited,
+            attrs: draft.attrs,
+            disabled: draft.disabled,
+            on_click: draft.on_click,
+            on_change: draft.on_change,
+            on_submit: draft.on_submit,
+            on_key_down: draft.on_key_down,
+            gpu_surface: draft.gpu_surface,
+            input_value: draft.input_value,
+            placeholder: draft.placeholder,
+            input_type: draft.input_type,
+            text_lines,
+            line_height,
+            focus_key: draft.focus_key,
+            hidden: draft.hidden,
+        });
+
+        let mut child_indices = Vec::with_capacity(draft.children.len());
+        for child_taffy_id in draft.children {
+            let child_idx = self.flatten(child_taffy_id, Some(id), abs_x, abs_y, font_engine, out);
+            child_indices.push(child_idx);
+        }
+        out[id].children = child_indices;
+        id
+    }
+}
+
+/// Lay out a [`VNode`] tree against `(viewport_width, viewport_height)` logical pixels using Taffy.
+pub fn compute_layout(
+    root: &VNode,
+    viewport_width: f32,
+    viewport_height: f32,
+    font_engine: &FontEngine,
+) -> LayoutTree {
+    let viewport_w = viewport_width.max(1.0);
+    let viewport_h = viewport_height.max(1.0);
+    let default_bg = Color::rgb(15, 23, 42);
+
+    let root_bg = match root {
+        VNode::Element(elem) => elem.style.background_color.unwrap_or(default_bg),
+        _ => default_bg,
+    };
+
+    let mut builder = LayoutBuilder::new(viewport_w, viewport_h);
+    let inherited = InheritedStyle::default();
+
+    let effective_root_id = match root {
+        VNode::Empty => None,
+        VNode::Fragment(items) => {
+            let mut children = Vec::new();
+            builder.build_children(items, &inherited, "root", false, &mut children);
+            if children.is_empty() {
+                None
+            } else {
+                let id = builder
+                    .taffy
+                    .new_with_children(
+                        Style {
+                            display: taffy::Display::Flex,
+                            flex_direction: taffy::FlexDirection::Column,
+                            size: Size {
+                                width: length(viewport_w),
+                                height: auto(),
+                            },
+                            ..Default::default()
+                        },
+                        &children,
+                    )
+                    .expect("failed to create synthetic fragment root");
+                builder.drafts.insert(
+                    id,
+                    DraftNode {
+                        kind: ComputedNodeKind::Element {
+                            tag: "div".to_string(),
+                        },
+                        style: NativeStyle::default(),
+                        inherited,
+                        attrs: HashMap::new(),
+                        disabled: false,
+                        on_click: None,
+                        on_change: None,
+                        on_submit: None,
+                        on_key_down: None,
+                        gpu_surface: None,
+                        input_value: None,
+                        placeholder: None,
+                        input_type: None,
+                        focus_key: "root".to_string(),
+                        hidden: false,
+                        children,
+                    },
+                );
+                Some(id)
+            }
+        }
+        _ => builder.build_node(root, &inherited, "root", 0, false),
+    };
+
+    let Some(root_taffy_id) = effective_root_id else {
+        return LayoutTree {
+            viewport_width: viewport_w,
+            viewport_height: viewport_h,
+            background_color: root_bg,
+            ..Default::default()
+        };
+    };
+
+    // Ensure root container fills viewport width when its width is unspecified.
+    if let Ok(mut root_style) = builder.taffy.style(root_taffy_id).cloned()
+        && root_style.size.width == auto()
+    {
+        root_style.size.width = length(viewport_w);
+        let _ = builder.taffy.set_style(root_taffy_id, root_style);
+    }
+
+    builder
+        .taffy
+        .compute_layout_with_measure(
+            root_taffy_id,
+            Size {
+                width: AvailableSpace::Definite(viewport_w),
+                height: AvailableSpace::Definite(viewport_h),
+            },
+            |known, available, _node_id, ctx, _style| {
+                let Some(ctx) = ctx else {
+                    return Size::ZERO;
+                };
+                match ctx {
+                    MeasureKind::Text {
+                        content,
+                        font_size,
+                        font_weight,
+                        line_height,
+                        letter_spacing,
+                    } => {
+                        let max_w = match known.width {
+                            Some(w) => Some(w),
+                            None => match available.width {
+                                AvailableSpace::Definite(w) => Some(w),
+                                AvailableSpace::MinContent => Some(1.0),
+                                AvailableSpace::MaxContent => None,
+                            },
+                        };
+                        let (measured_w, measured_h, _) = font_engine.measure_wrapped(
+                            content,
+                            *font_size,
+                            *font_weight,
+                            *line_height,
+                            *letter_spacing,
+                            max_w,
+                        );
+                        Size {
+                            width: known.width.unwrap_or(measured_w),
+                            height: known.height.unwrap_or(measured_h),
+                        }
+                    }
+                    MeasureKind::Input {
+                        display_text,
+                        font_size,
+                        font_weight,
+                        line_height,
+                        letter_spacing,
+                        is_textarea,
+                    } => {
+                        let lh = FontEngine::resolve_line_height(*font_size, *line_height);
+                        let text_w = font_engine.measure_line(
+                            display_text,
+                            *font_size,
+                            *font_weight,
+                            *letter_spacing,
+                        );
+                        let default_w = text_w.max(160.0).ceil();
+                        let default_h = if *is_textarea {
+                            (lh * 3.0).ceil()
+                        } else {
+                            lh.ceil()
+                        };
+                        Size {
+                            width: known.width.unwrap_or(default_w),
+                            height: known.height.unwrap_or(default_h),
+                        }
+                    }
+                }
+            },
+        )
+        .expect("taffy layout computation failed");
+
+    let mut nodes = Vec::new();
+    let root_idx = builder.flatten(root_taffy_id, None, 0.0, 0.0, font_engine, &mut nodes);
+    let content_height = nodes
+        .iter()
+        .filter(|n| !n.hidden)
+        .map(|n| n.y + n.height)
+        .fold(0.0f32, f32::max);
+
+    LayoutTree {
+        nodes,
+        root: Some(root_idx),
+        viewport_width: viewport_w,
+        viewport_height: viewport_h,
+        content_height,
+        background_color: root_bg,
+    }
+}
+
+fn to_taffy_style(native: &NativeStyle, viewport_w: f32, viewport_h: f32) -> Style {
+    let display = match native.display {
+        Some(Display::None) => taffy::Display::None,
+        Some(Display::Flex) => taffy::Display::Flex,
+        Some(Display::Grid) => taffy::Display::Grid,
+        Some(Display::Block) => taffy::Display::Block,
+        Some(Display::Inline) => taffy::Display::Flex,
+        None => {
+            if native.grid_columns.is_some() {
+                taffy::Display::Grid
+            } else if native.flex_direction.is_some()
+                || native.justify_content.is_some()
+                || native.align_items.is_some()
+                || native.gap.is_some()
+                || native.flex_wrap.is_some()
+            {
+                taffy::Display::Flex
+            } else {
+                taffy::Display::Block
+            }
+        }
+    };
+    let mut style = Style {
+        display,
+        ..Default::default()
+    };
+
+    if let Some(dir) = native.flex_direction {
+        style.flex_direction = match dir {
+            FlexDirection::Row => taffy::FlexDirection::Row,
+            FlexDirection::Column => taffy::FlexDirection::Column,
+            FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
+            FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
+        };
+    }
+
+    if let Some(wrap) = native.flex_wrap {
+        style.flex_wrap = match wrap {
+            FlexWrap::NoWrap => taffy::FlexWrap::NoWrap,
+            FlexWrap::Wrap => taffy::FlexWrap::Wrap,
+            FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
+        };
+    }
+
+    if let Some(jc) = native.justify_content {
+        style.justify_content = Some(match jc {
+            JustifyContent::FlexStart => taffy::JustifyContent::FlexStart,
+            JustifyContent::FlexEnd => taffy::JustifyContent::FlexEnd,
+            JustifyContent::Center => taffy::JustifyContent::Center,
+            JustifyContent::SpaceBetween => taffy::JustifyContent::SpaceBetween,
+            JustifyContent::SpaceAround => taffy::JustifyContent::SpaceAround,
+            JustifyContent::SpaceEvenly => taffy::JustifyContent::SpaceEvenly,
+        });
+    }
+
+    if let Some(ai) = native.align_items {
+        style.align_items = Some(match ai {
+            AlignItems::Stretch => taffy::AlignItems::Stretch,
+            AlignItems::FlexStart => taffy::AlignItems::FlexStart,
+            AlignItems::FlexEnd => taffy::AlignItems::FlexEnd,
+            AlignItems::Center => taffy::AlignItems::Center,
+            AlignItems::Baseline => taffy::AlignItems::Baseline,
+        });
+    }
+
+    if let Some(aself) = native.align_self {
+        style.align_self = match aself {
+            AlignSelf::Auto => None,
+            AlignSelf::Stretch => Some(taffy::AlignItems::Stretch),
+            AlignSelf::FlexStart => Some(taffy::AlignItems::FlexStart),
+            AlignSelf::FlexEnd => Some(taffy::AlignItems::FlexEnd),
+            AlignSelf::Center => Some(taffy::AlignItems::Center),
+            AlignSelf::Baseline => Some(taffy::AlignItems::Baseline),
+        };
+    }
+
+    if let Some(grow) = native.flex_grow {
+        style.flex_grow = grow;
+    }
+    if let Some(shrink) = native.flex_shrink {
+        style.flex_shrink = shrink;
+    }
+    if let Some(basis) = native.flex_basis {
+        style.flex_basis = dim_to_taffy(basis, viewport_w, viewport_h);
+    }
+
+    let gap_x = native.column_gap.or(native.gap).unwrap_or(0.0);
+    let gap_y = native.row_gap.or(native.gap).unwrap_or(0.0);
+    style.gap = Size {
+        width: length(gap_x),
+        height: length(gap_y),
+    };
+
+    if let Some(cols) = native.grid_columns {
+        let count = cols.max(1) as usize;
+        style.grid_template_columns = (0..count)
+            .map(|_| minmax(length(0.0_f32), fr(1.0_f32)))
+            .collect();
+    }
+
+    style.position = match native.position {
+        Some(Position::Absolute) => taffy::Position::Absolute,
+        Some(Position::Relative) | None => taffy::Position::Relative,
+    };
+
+    style.inset = edges_to_lpa(&native.inset, viewport_w, viewport_h);
+    style.margin = edges_to_lpa(&native.margin, viewport_w, viewport_h);
+    style.padding = edges_to_lp(&native.padding, viewport_w, viewport_h);
+
+    if let Some(bw) = native.border_width {
+        let b = length(bw.max(0.0));
+        style.border = Rect {
+            left: b,
+            right: b,
+            top: b,
+            bottom: b,
+        };
+    }
+
+    if let Some(w) = native.width {
+        style.size.width = dim_to_taffy(w, viewport_w, viewport_h);
+    }
+    if let Some(h) = native.height {
+        style.size.height = dim_to_taffy(h, viewport_w, viewport_h);
+    }
+    if let Some(mw) = native.min_width {
+        style.min_size.width = dim_to_taffy(mw, viewport_w, viewport_h);
+    }
+    if let Some(mh) = native.min_height {
+        style.min_size.height = dim_to_taffy(mh, viewport_w, viewport_h);
+    }
+    if let Some(mw) = native.max_width {
+        style.max_size.width = dim_to_taffy(mw, viewport_w, viewport_h);
+    }
+    if let Some(mh) = native.max_height {
+        style.max_size.height = dim_to_taffy(mh, viewport_w, viewport_h);
+    }
+
+    if let Some(ox) = native.overflow_x {
+        style.overflow.x = match ox {
+            Overflow::Visible => taffy::Overflow::Visible,
+            Overflow::Hidden => taffy::Overflow::Hidden,
+            Overflow::Scroll => taffy::Overflow::Scroll,
+        };
+    }
+    if let Some(oy) = native.overflow_y {
+        style.overflow.y = match oy {
+            Overflow::Visible => taffy::Overflow::Visible,
+            Overflow::Hidden => taffy::Overflow::Hidden,
+            Overflow::Scroll => taffy::Overflow::Scroll,
+        };
+    }
+
+    style
+}
+
+fn dim_to_taffy(dim: Dimension, viewport_w: f32, viewport_h: f32) -> taffy::Dimension {
+    match dim {
+        Dimension::Auto => auto(),
+        Dimension::Px(v) => length(v),
+        Dimension::Percent(p) => percent(p / 100.0),
+        Dimension::Vw(v) => length(v / 100.0 * viewport_w),
+        Dimension::Vh(v) => length(v / 100.0 * viewport_h),
+    }
+}
+
+fn dim_to_lp(dim: Option<Dimension>, viewport_w: f32, viewport_h: f32) -> LengthPercentage {
+    match dim {
+        Some(Dimension::Px(v)) => length(v),
+        Some(Dimension::Percent(p)) => percent(p / 100.0),
+        Some(Dimension::Vw(v)) => length(v / 100.0 * viewport_w),
+        Some(Dimension::Vh(v)) => length(v / 100.0 * viewport_h),
+        Some(Dimension::Auto) | None => length(0.0_f32),
+    }
+}
+
+fn dim_to_lpa(dim: Option<Dimension>, viewport_w: f32, viewport_h: f32) -> LengthPercentageAuto {
+    match dim {
+        Some(Dimension::Auto) => auto(),
+        Some(Dimension::Px(v)) => length(v),
+        Some(Dimension::Percent(p)) => percent(p / 100.0),
+        Some(Dimension::Vw(v)) => length(v / 100.0 * viewport_w),
+        Some(Dimension::Vh(v)) => length(v / 100.0 * viewport_h),
+        None => length(0.0_f32),
+    }
+}
+
+fn edges_to_lp(edges: &Edges, viewport_w: f32, viewport_h: f32) -> Rect<LengthPercentage> {
+    Rect {
+        left: dim_to_lp(edges.left, viewport_w, viewport_h),
+        right: dim_to_lp(edges.right, viewport_w, viewport_h),
+        top: dim_to_lp(edges.top, viewport_w, viewport_h),
+        bottom: dim_to_lp(edges.bottom, viewport_w, viewport_h),
+    }
+}
+
+fn edges_to_lpa(edges: &Edges, viewport_w: f32, viewport_h: f32) -> Rect<LengthPercentageAuto> {
+    Rect {
+        left: dim_to_lpa(edges.left, viewport_w, viewport_h),
+        right: dim_to_lpa(edges.right, viewport_w, viewport_h),
+        top: dim_to_lpa(edges.top, viewport_w, viewport_h),
+        bottom: dim_to_lpa(edges.bottom, viewport_w, viewport_h),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vdom::{el, text};
+
+    #[test]
+    fn flexbox_row_and_column_layout() {
+        let engine = FontEngine::bitmap_only();
+        let tree = el("div")
+            .style(NativeStyle {
+                display: Some(Display::Flex),
+                flex_direction: Some(FlexDirection::Row),
+                width: Some(Dimension::Px(400.0)),
+                padding: Edges::all(Dimension::Px(10.0)),
+                gap: Some(20.0),
+                ..Default::default()
+            })
+            .child(el("div").style(NativeStyle {
+                width: Some(Dimension::Px(100.0)),
+                height: Some(Dimension::Px(50.0)),
+                ..Default::default()
+            }))
+            .child(el("div").style(NativeStyle {
+                flex_grow: Some(1.0),
+                height: Some(Dimension::Px(60.0)),
+                ..Default::default()
+            }))
+            .build();
+
+        let layout = compute_layout(&tree, 800.0, 600.0, &engine);
+        assert_eq!(layout.node_count(), 3);
+        let first = &layout.nodes[1];
+        let second = &layout.nodes[2];
+        assert!((first.x - 10.0).abs() < 0.1);
+        assert!((first.y - 10.0).abs() < 0.1);
+        assert!((first.width - 100.0).abs() < 0.1);
+        assert!((second.x - 130.0).abs() < 0.1);
+        assert!((second.width - 260.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn grid_three_column_layout() {
+        let engine = FontEngine::bitmap_only();
+        let tree = el("div")
+            .style(NativeStyle {
+                display: Some(Display::Grid),
+                grid_columns: Some(3),
+                width: Some(Dimension::Px(320.0)),
+                gap: Some(10.0),
+                ..Default::default()
+            })
+            .children((0..3).map(|i| {
+                el("div")
+                    .style(NativeStyle {
+                        height: Some(Dimension::Px(40.0)),
+                        ..Default::default()
+                    })
+                    .child(text(format!("Cell {i}")))
+                    .build()
+            }))
+            .build();
+
+        let layout = compute_layout(&tree, 800.0, 600.0, &engine);
+        let c0 = &layout.nodes[1];
+        let c1 = &layout.nodes[3];
+        let c2 = &layout.nodes[5];
+        assert!((c0.width - 100.0).abs() < 0.5);
+        assert!((c1.width - 100.0).abs() < 0.5);
+        assert!((c2.width - 100.0).abs() < 0.5);
+        assert!((c1.x - 110.0).abs() < 0.5);
+        assert!((c2.x - 220.0).abs() < 0.5);
+    }
+}

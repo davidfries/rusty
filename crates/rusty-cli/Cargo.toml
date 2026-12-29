@@ -1,0 +1,18 @@
+[package]
+name = "rusty-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for checking, porting, building, and running React+TypeScript apps as native Rust apps"
+
+[[bin]]
+name = "rusty"
+path = "src/main.rs"
+
+[dependencies]
+rusty-ir.workspace = true
+rusty-frontend.workspace = true
+rusty-codegen.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

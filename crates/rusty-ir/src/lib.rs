@@ -1,0 +1,485 @@
+pub mod component;
+pub mod diagnostics;
+pub mod expr;
+pub mod gpu;
+pub mod types_ir;
+
+pub use component::*;
+pub use diagnostics::*;
+pub use expr::*;
+pub use gpu::*;
+pub use types_ir::*;
+
+use rusty_style::CssStylesheet;
+use serde::{Deserialize, Serialize};
+
+/// Complete typed IR for a React/TypeScript application ready for Rust codegen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppIR {
+    pub name: String,
+    pub title: String,
+    pub entry_file: String,
+    pub root_component: String,
+    pub source_files: Vec<String>,
+    pub types: Vec<TypeDef>,
+    pub constants: Vec<LocalBindingIR>,
+    #[serde(default)]
+    pub shaders: Vec<ShaderAssetIR>,
+    pub components: Vec<ComponentIR>,
+    pub routes: Vec<RouteIR>,
+    pub stylesheet: CssStylesheet,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl AppIR {
+    /// Total number of hook invocations across all components.
+    pub fn count_hooks(&self) -> usize {
+        self.components.iter().map(|c| c.hooks.len()).sum()
+    }
+
+    /// Total number of escape hatches (`ViewNodeIR::EscapeHatch` + `@rusty-native` directives).
+    pub fn count_escape_hatches(&self) -> usize {
+        self.components
+            .iter()
+            .map(|c| c.body.count_escape_hatches() + c.native_directives.len())
+            .sum()
+    }
+
+    /// Return `true` if any diagnostic has [`Severity::Error`].
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    }
+
+    /// Build a [`PortabilityReport`] summarizing this application.
+    pub fn portability_report(&self) -> PortabilityReport {
+        PortabilityReport::from_app(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_style::{Color, Display as StyleDisplay, NativeStyle};
+
+    fn sample_app() -> AppIR {
+        let mut stylesheet = CssStylesheet::default();
+        stylesheet.classes.insert(
+            "btn".to_string(),
+            NativeStyle {
+                display: Some(StyleDisplay::Flex),
+                background_color: Some(Color::rgb(37, 99, 235)),
+                ..NativeStyle::default()
+            },
+        );
+
+        let todo_type = TypeDef::Struct {
+            name: "Todo".to_string(),
+            exported: true,
+            fields: vec![
+                FieldDef {
+                    name: "id".to_string(),
+                    rust_name: "id".to_string(),
+                    ty: TypeIR::Number,
+                    optional: false,
+                },
+                FieldDef {
+                    name: "type".to_string(),
+                    rust_name: sanitize_rust_ident("type"),
+                    ty: TypeIR::String,
+                    optional: false,
+                },
+                FieldDef {
+                    name: "done".to_string(),
+                    rust_name: "done".to_string(),
+                    ty: TypeIR::Bool,
+                    optional: true,
+                },
+            ],
+        };
+
+        let status_enum = TypeDef::Enum {
+            name: "Status".to_string(),
+            variants: vec!["Idle".to_string(), "Loading".to_string()],
+            exported: true,
+        };
+
+        let alias = TypeDef::Alias {
+            name: "TodoMap".to_string(),
+            target: TypeIR::Map(
+                Box::new(TypeIR::String),
+                Box::new(TypeIR::Option(Box::new(TypeIR::Named("Todo".to_string())))),
+            ),
+            exported: false,
+        };
+
+        let app_component = ComponentIR {
+            name: "App".to_string(),
+            source_file: "src/App.tsx".to_string(),
+            exported: true,
+            is_default_export: true,
+            props: vec![PropDef {
+                name: "initialTitle".to_string(),
+                rust_name: to_snake_case("initialTitle"),
+                ty: TypeIR::String,
+                optional: true,
+                default_value: Some(ExprIR::StringLit("Tasks".to_string())),
+            }],
+            hooks: vec![
+                HookIR::UseState {
+                    state_var: "items".to_string(),
+                    setter_var: "set_items".to_string(),
+                    value_type: TypeIR::Array(Box::new(TypeIR::Named("Todo".to_string()))),
+                    initial: ExprIR::ArrayLit(vec![]),
+                },
+                HookIR::UseEffect {
+                    body: vec![
+                        StmtIR::Let {
+                            name: "res".to_string(),
+                            ty: Some(TypeIR::JsonValue),
+                            init: ExprIR::Await(Box::new(ExprIR::Fetch {
+                                url: Box::new(ExprIR::Template(vec![
+                                    TemplatePart::Literal("/api/todos?q=".to_string()),
+                                    TemplatePart::Expr(ExprIR::Ident("query".to_string())),
+                                ])),
+                                method: Some("GET".to_string()),
+                                body: None,
+                            })),
+                            mutable: false,
+                        },
+                        StmtIR::TryCatch {
+                            try_body: vec![StmtIR::Expr(ExprIR::MethodCall {
+                                receiver: Box::new(ExprIR::Ident("set_items".to_string())),
+                                method: "call".to_string(),
+                                args: vec![ExprIR::Ident("res".to_string())],
+                            })],
+                            catch_param: Some("err".to_string()),
+                            catch_body: vec![StmtIR::NativeRust(
+                                "tracing::error!(\"failed\");".to_string(),
+                            )],
+                        },
+                    ],
+                    deps: Some(vec![]),
+                    is_async: true,
+                },
+            ],
+            locals: vec![LocalBindingIR {
+                name: "count".to_string(),
+                ty: Some(TypeIR::Number),
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("items".to_string())),
+                    property: "length".to_string(),
+                },
+            }],
+            handlers: vec![HandlerIR {
+                name: "on_submit".to_string(),
+                params: vec![ParamIR {
+                    name: "e".to_string(),
+                    ty: Some(TypeIR::Any),
+                }],
+                body: vec![
+                    StmtIR::PreventDefault,
+                    StmtIR::If {
+                        test: ExprIR::Binary {
+                            op: BinaryOp::Gt,
+                            left: Box::new(ExprIR::Ident("count".to_string())),
+                            right: Box::new(ExprIR::NumberLit(0.0)),
+                        },
+                        consequent: vec![StmtIR::Assign {
+                            target: ExprIR::Ident("count".to_string()),
+                            op: AssignOp::AddAssign,
+                            value: ExprIR::NumberLit(1.0),
+                        }],
+                        alternate: Some(vec![StmtIR::Return(None)]),
+                    },
+                ],
+                is_async: false,
+            }],
+            native_directives: vec![],
+            body: ViewNodeIR::Router {
+                children: vec![
+                    ViewNodeIR::Link {
+                        to: ExprIR::StringLit("/home".to_string()),
+                        style: NativeStyle::default(),
+                        dynamic_class: None,
+                        children: vec![ViewNodeIR::Text("Home".to_string())],
+                    },
+                    ViewNodeIR::Routes {
+                        routes: vec![RouteNode {
+                            path: "/".to_string(),
+                            element: Box::new(ViewNodeIR::Element(ElementNode {
+                                tag: "form".to_string(),
+                                style: NativeStyle::default(),
+                                dynamic_class: Some(ExprIR::Conditional {
+                                    test: Box::new(ExprIR::Ident("active".to_string())),
+                                    consequent: Box::new(ExprIR::StringLit("on".to_string())),
+                                    alternate: Box::new(ExprIR::StringLit("off".to_string())),
+                                }),
+                                dynamic_style: vec![(
+                                    "opacity".to_string(),
+                                    ExprIR::NumberLit(1.0),
+                                )],
+                                key: Some(ExprIR::StringLit("root".to_string())),
+                                attrs: vec![
+                                    ("id".to_string(), AttrValue::Static("main".to_string())),
+                                    ("disabled".to_string(), AttrValue::Bool(false)),
+                                    (
+                                        "title".to_string(),
+                                        AttrValue::Dynamic(ExprIR::Ident("title".to_string())),
+                                    ),
+                                ],
+                                events: vec![
+                                    EventBinding {
+                                        event: EventKind::Submit,
+                                        handler: ExprIR::Ident("on_submit".to_string()),
+                                    },
+                                    EventBinding {
+                                        event: EventKind::Change,
+                                        handler: ExprIR::ArrowFn {
+                                            params: vec![ParamIR {
+                                                name: "e".to_string(),
+                                                ty: None,
+                                            }],
+                                            body: ArrowBody::Expr(Box::new(ExprIR::Call {
+                                                callee: Box::new(ExprIR::Ident(
+                                                    "set_text".to_string(),
+                                                )),
+                                                args: vec![ExprIR::EventTargetValue],
+                                            })),
+                                            is_async: false,
+                                        },
+                                    },
+                                ],
+                                children: vec![
+                                    ViewNodeIR::List {
+                                        iterable: ExprIR::Ident("items".to_string()),
+                                        item_var: "item".to_string(),
+                                        index_var: Some("idx".to_string()),
+                                        key_expr: Some(ExprIR::Member {
+                                            object: Box::new(ExprIR::Ident("item".to_string())),
+                                            property: "id".to_string(),
+                                        }),
+                                        item_view: Box::new(ViewNodeIR::ComponentCall {
+                                            name: "TodoRow".to_string(),
+                                            props: vec![(
+                                                "todo".to_string(),
+                                                ExprIR::ObjectLit {
+                                                    type_hint: Some("Todo".to_string()),
+                                                    spread: Some(Box::new(ExprIR::Ident(
+                                                        "item".to_string(),
+                                                    ))),
+                                                    fields: vec![ObjectFieldIR {
+                                                        key: "done".to_string(),
+                                                        value: ExprIR::Unary {
+                                                            op: UnaryOp::Not,
+                                                            operand: Box::new(ExprIR::BoolLit(
+                                                                false,
+                                                            )),
+                                                        },
+                                                    }],
+                                                },
+                                            )],
+                                            children: vec![ViewNodeIR::ExprText(ExprIR::Ident(
+                                                "idx".to_string(),
+                                            ))],
+                                            key: None,
+                                        }),
+                                    },
+                                    ViewNodeIR::Conditional {
+                                        test: ExprIR::Ident("show_chart".to_string()),
+                                        consequent: Box::new(ViewNodeIR::EscapeHatch {
+                                            label: "Chart".to_string(),
+                                            rust_code: None,
+                                            fallback_note: "Unsupported canvas library".to_string(),
+                                        }),
+                                        alternate: Some(Box::new(ViewNodeIR::Empty)),
+                                    },
+                                    ViewNodeIR::Fragment(vec![ViewNodeIR::EscapeHatch {
+                                        label: "Map".to_string(),
+                                        rust_code: Some("render_map()".to_string()),
+                                        fallback_note: "Native map widget".to_string(),
+                                    }]),
+                                ],
+                            })),
+                        }],
+                    },
+                ],
+            },
+        };
+
+        let header_component = ComponentIR {
+            name: "Header".to_string(),
+            source_file: "src/Header.tsx".to_string(),
+            exported: true,
+            is_default_export: false,
+            props: vec![],
+            hooks: vec![HookIR::UseNavigate {
+                var_name: "navigate".to_string(),
+            }],
+            locals: vec![],
+            handlers: vec![],
+            native_directives: vec![],
+            body: ViewNodeIR::EscapeHatch {
+                label: "HeaderWidget".to_string(),
+                rust_code: None,
+                fallback_note: "Manual override".to_string(),
+            },
+        };
+
+        AppIR {
+            name: "todo-app".to_string(),
+            title: "Todo App".to_string(),
+            entry_file: "src/main.tsx".to_string(),
+            root_component: "App".to_string(),
+            source_files: vec![
+                "src/main.tsx".to_string(),
+                "src/App.tsx".to_string(),
+                "src/Header.tsx".to_string(),
+            ],
+            types: vec![todo_type, status_enum, alias],
+            constants: vec![],
+            shaders: vec![],
+            components: vec![app_component, header_component],
+            routes: vec![RouteIR {
+                path: "/".to_string(),
+                component: "App".to_string(),
+            }],
+            stylesheet,
+            diagnostics: vec![
+                Diagnostic::warning("W001", "Dynamic style fallback")
+                    .with_span(SourceSpan {
+                        file: "src/App.tsx".to_string(),
+                        line: 42,
+                        column: 9,
+                        length: 14,
+                    })
+                    .with_snippet("style={{ opacity: value }}")
+                    .with_suggestion("Use a CSS class instead"),
+                Diagnostic::info("I001", "Inferred root route"),
+            ],
+        }
+    }
+
+    #[test]
+    fn app_ir_serde_roundtrip() {
+        let app = sample_app();
+        let json = serde_json::to_string_pretty(&app).expect("serialize AppIR");
+        let decoded: AppIR = serde_json::from_str(&json).expect("deserialize AppIR");
+        assert_eq!(app, decoded);
+    }
+
+    #[test]
+    fn test_to_snake_case() {
+        assert_eq!(to_snake_case("helloWorld"), "hello_world");
+        assert_eq!(to_snake_case("HelloWorld"), "hello_world");
+        assert_eq!(to_snake_case("HTTPServer"), "http_server");
+        assert_eq!(to_snake_case("userID"), "user_id");
+        assert_eq!(
+            to_snake_case("getHTTPResponseCode"),
+            "get_http_response_code"
+        );
+        assert_eq!(to_snake_case("foo-bar"), "foo_bar");
+        assert_eq!(to_snake_case("foo  __  bar"), "foo_bar");
+        assert_eq!(to_snake_case("already_snake"), "already_snake");
+        assert_eq!(to_snake_case("item2Count"), "item2_count");
+        assert_eq!(to_snake_case("_leading_trailing_"), "leading_trailing");
+        assert_eq!(to_snake_case("A"), "a");
+        assert_eq!(to_snake_case(""), "");
+        assert_eq!(to_snake_case("---"), "");
+    }
+
+    #[test]
+    fn test_to_pascal_case() {
+        assert_eq!(to_pascal_case("hello_world"), "HelloWorld");
+        assert_eq!(to_pascal_case("hello-world"), "HelloWorld");
+        assert_eq!(to_pascal_case("helloWorld"), "HelloWorld");
+        assert_eq!(to_pascal_case("hello world"), "HelloWorld");
+        assert_eq!(to_pascal_case("HTTPServer"), "HttpServer");
+        assert_eq!(to_pascal_case("TodoList"), "TodoList");
+        assert_eq!(to_pascal_case("a"), "A");
+        assert_eq!(to_pascal_case(""), "");
+    }
+
+    #[test]
+    fn test_sanitize_rust_ident() {
+        let keywords = [
+            "type", "match", "in", "ref", "mod", "fn", "let", "loop", "move", "self", "Self",
+            "super", "crate", "async", "await", "where", "impl", "trait", "struct", "enum", "use",
+            "pub", "mut", "const", "static", "return", "if", "else", "for", "while", "break",
+            "continue", "as", "dyn", "true", "false", "gen", "try",
+        ];
+        for kw in keywords {
+            assert_eq!(sanitize_rust_ident(kw), format!("{kw}_"));
+        }
+        assert_eq!(sanitize_rust_ident("user_name"), "user_name");
+        assert_eq!(sanitize_rust_ident("myVar"), "myVar");
+        assert_eq!(sanitize_rust_ident("0item"), "_0item");
+        assert_eq!(sanitize_rust_ident("foo-bar"), "foo_bar");
+        assert_eq!(sanitize_rust_ident(""), "_");
+    }
+
+    #[test]
+    fn portability_report_counts_and_score() {
+        let app = sample_app();
+        assert_eq!(app.count_hooks(), 3);
+        assert_eq!(app.count_escape_hatches(), 3);
+        assert!(!app.has_errors());
+
+        let report = app.portability_report();
+        assert_eq!(report.app_name, "todo-app");
+        assert_eq!(report.total_files, 3);
+        assert_eq!(report.total_components, 2);
+        assert_eq!(report.total_routes, 1);
+        assert_eq!(report.total_hooks, 3);
+        assert_eq!(report.escape_hatches, 3);
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 1);
+        assert_eq!(report.info_count, 1);
+        assert_eq!(report.portability_score, 98.0);
+    }
+
+    #[test]
+    fn portability_report_clamps_and_detects_errors() {
+        let mut app = sample_app();
+        app.diagnostics = vec![];
+        assert_eq!(app.portability_report().portability_score, 100.0);
+
+        app.diagnostics = (0..15)
+            .map(|i| Diagnostic::error(format!("E{i:03}"), "Unsupported syntax"))
+            .collect();
+        assert!(app.has_errors());
+        let report = app.portability_report();
+        assert_eq!(report.error_count, 15);
+        assert_eq!(report.portability_score, 0.0);
+    }
+
+    #[test]
+    fn diagnostic_and_report_display_formatting() {
+        let diag = Diagnostic::error("E042", "Cannot lower class component")
+            .with_span(SourceSpan {
+                file: "src/Legacy.tsx".to_string(),
+                line: 10,
+                column: 1,
+                length: 25,
+            })
+            .with_snippet("class Legacy extends React.Component {}")
+            .with_suggestion("Convert to a function component");
+
+        let rendered = diag.to_string();
+        assert!(rendered.contains("error[E042]: Cannot lower class component"));
+        assert!(rendered.contains("--> src/Legacy.tsx:10:1"));
+        assert!(rendered.contains("| class Legacy extends React.Component {}"));
+        assert!(rendered.contains("= help: Convert to a function component"));
+
+        let report_rendered = sample_app().portability_report().to_string();
+        assert!(report_rendered.contains("Portability Report: todo-app (98.0%)"));
+        assert!(
+            report_rendered
+                .contains("Files: 3 | Components: 2 | Routes: 1 | Hooks: 3 | Escape hatches: 3")
+        );
+        assert!(report_rendered.contains("Diagnostics: 0 error(s), 1 warning(s), 1 info"));
+        assert!(report_rendered.contains("warning[W001]: Dynamic style fallback"));
+        assert!(report_rendered.contains("info[I001]: Inferred root route"));
+    }
+}

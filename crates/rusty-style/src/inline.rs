@@ -1,0 +1,61 @@
+use crate::css::apply_css_property;
+use crate::types::NativeStyle;
+
+/// Parse React inline style entries (camelCase keys, bare numeric lengths in px).
+pub fn parse_inline_style(entries: &[(String, String)]) -> (NativeStyle, Vec<String>) {
+    let mut style = NativeStyle::new();
+    let mut warnings = Vec::new();
+
+    for (raw_key, raw_val) in entries {
+        let kebab = camel_to_kebab(raw_key.trim());
+        let val = normalize_inline_value(&kebab, raw_val.trim());
+
+        if !apply_css_property(&mut style, &kebab, &val) {
+            warnings.push(format!(
+                "unsupported inline style property or value: {}: {}",
+                raw_key.trim(),
+                raw_val.trim()
+            ));
+        }
+    }
+
+    (style, warnings)
+}
+
+fn camel_to_kebab(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 4);
+    for ch in key.chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn normalize_inline_value(kebab_prop: &str, value: &str) -> String {
+    if !is_unitless_property(kebab_prop)
+        && let Ok(num) = value.parse::<f32>()
+        && num.is_finite()
+    {
+        return format!("{value}px");
+    }
+    value.to_string()
+}
+
+fn is_unitless_property(kebab: &str) -> bool {
+    matches!(
+        kebab,
+        "opacity"
+            | "flex-grow"
+            | "flex-shrink"
+            | "flex"
+            | "font-weight"
+            | "line-height"
+            | "z-index"
+    )
+}

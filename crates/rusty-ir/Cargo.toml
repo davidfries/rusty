@@ -1,0 +1,13 @@
+[package]
+name = "rusty-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed Intermediate Representation and diagnostics for React-to-Rust transpilation"
+
+[dependencies]
+rusty-style.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

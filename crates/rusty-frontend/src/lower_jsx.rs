@@ -1,0 +1,1408 @@
+use std::collections::HashMap;
+
+use oxc_ast::ast::{
+    BindingPatternKind, Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
+    JSXChild, JSXElement, JSXElementName, JSXExpression, JSXMemberExpressionObject,
+    LogicalOperator, ObjectPropertyKind, Statement,
+};
+use rusty_ir::{
+    AttrValue, CameraIR, Canvas3DNode, Diagnostic, ElementNode, EventBinding, EventKind, ExprIR,
+    GeometryIR, MaterialIR, RouteIR, RouteNode, SceneNodeIR, Vec3IR, ViewNodeIR, WgslCanvasNode,
+};
+use rusty_style::{
+    Color, CssStylesheet, NativeStyle, default_tag_style, parse_color, resolve_element_style,
+};
+
+use crate::lower_expr::{ExprLowerer, unwrap_expr};
+use crate::lower_types::property_key_name;
+use crate::parser::SourceFile;
+
+/// Context for lowering JSX trees into `ViewNodeIR` and collecting discovered routes.
+pub struct JsxLowerer<'a, 'b> {
+    pub source_file: &'a SourceFile<'a>,
+    pub stylesheet: &'a CssStylesheet,
+    pub diagnostics: &'b mut Vec<Diagnostic>,
+    pub routes: &'b mut Vec<RouteIR>,
+    shader_imports: Option<&'b HashMap<String, String>>,
+}
+
+type InlineStyleEntries = (Vec<(String, String)>, Vec<(String, ExprIR)>);
+
+impl<'a, 'b> JsxLowerer<'a, 'b> {
+    pub fn new(
+        source_file: &'a SourceFile<'a>,
+        stylesheet: &'a CssStylesheet,
+        diagnostics: &'b mut Vec<Diagnostic>,
+        routes: &'b mut Vec<RouteIR>,
+    ) -> Self {
+        Self {
+            source_file,
+            stylesheet,
+            diagnostics,
+            routes,
+            shader_imports: None,
+        }
+    }
+
+    /// Attach imported WGSL shader identifier mappings (`local_ident -> SHADER_CONST`).
+    pub fn with_shader_imports(mut self, imports: &'b HashMap<String, String>) -> Self {
+        self.shader_imports = Some(imports);
+        self
+    }
+
+    /// Lower an expression known to represent a JSX view (e.g. a component's return expression).
+    pub fn lower_view_expr(&mut self, expr: &Expression<'a>) -> ViewNodeIR {
+        let expr = unwrap_expr(expr);
+        match expr {
+            Expression::JSXElement(el) => self.lower_element(el),
+            Expression::JSXFragment(frag) => {
+                let children = self.lower_children(&frag.children);
+                ViewNodeIR::Fragment(children)
+            }
+            Expression::NullLiteral(_) | Expression::BooleanLiteral(_) => ViewNodeIR::Empty,
+            Expression::Identifier(id) if id.name == "undefined" => ViewNodeIR::Empty,
+            Expression::StringLiteral(s) => ViewNodeIR::Text(s.value.to_string()),
+            Expression::ConditionalExpression(cond) => {
+                if expr_contains_jsx(&cond.consequent)
+                    || expr_contains_jsx(&cond.alternate)
+                    || is_nullish_expr(&cond.consequent)
+                    || is_nullish_expr(&cond.alternate)
+                {
+                    let test = self.lower_expr(&cond.test);
+                    let consequent = Box::new(self.lower_view_expr(&cond.consequent));
+                    let alternate = Box::new(self.lower_view_expr(&cond.alternate));
+                    ViewNodeIR::Conditional {
+                        test,
+                        consequent,
+                        alternate: Some(alternate),
+                    }
+                } else {
+                    ViewNodeIR::ExprText(self.lower_expr(expr))
+                }
+            }
+            Expression::LogicalExpression(log) if log.operator == LogicalOperator::And => {
+                let test = self.lower_expr(&log.left);
+                let consequent = Box::new(self.lower_view_expr(&log.right));
+                ViewNodeIR::Conditional {
+                    test,
+                    consequent,
+                    alternate: None,
+                }
+            }
+            Expression::CallExpression(call) => {
+                if let Some(list_node) = self.try_lower_map_call(call) {
+                    list_node
+                } else {
+                    ViewNodeIR::ExprText(self.lower_expr(expr))
+                }
+            }
+            other => ViewNodeIR::ExprText(self.lower_expr(other)),
+        }
+    }
+
+    fn lower_element(&mut self, el: &JSXElement<'a>) -> ViewNodeIR {
+        let name = jsx_element_name(&el.opening_element.name);
+
+        match name.as_str() {
+            "BrowserRouter" | "HashRouter" | "MemoryRouter" => {
+                let children = self.lower_children(&el.children);
+                return ViewNodeIR::Router { children };
+            }
+            "Routes" => {
+                let mut routes = Vec::new();
+                for child in &el.children {
+                    if let JSXChild::Element(child_el) = child
+                        && jsx_element_name(&child_el.opening_element.name) == "Route"
+                        && let Some(route_node) = self.lower_route_element(child_el)
+                    {
+                        routes.push(route_node);
+                    }
+                }
+                return ViewNodeIR::Routes { routes };
+            }
+            "Link" | "NavLink" => {
+                return self.lower_link_element(el);
+            }
+            "Canvas" => {
+                return self.lower_canvas3d_element(el);
+            }
+            "WgslCanvas" | "WebGPUCanvas" => {
+                return self.lower_wgsl_canvas_element(el);
+            }
+            "canvas" if element_has_attr(el, "data-wgsl") => {
+                return self.lower_wgsl_canvas_element(el);
+            }
+            _ => {}
+        }
+
+        if is_component_name(&name) {
+            return self.lower_component_call(name, el);
+        }
+
+        self.lower_intrinsic_element(name, el)
+    }
+
+    fn lower_route_element(&mut self, el: &JSXElement<'a>) -> Option<RouteNode> {
+        let mut path = None;
+        let mut element = None;
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let attr_name = jsx_attr_name(&a.name);
+            match attr_name.as_str() {
+                "path" => {
+                    if let Some(JSXAttributeValue::StringLiteral(s)) = &a.value {
+                        path = Some(s.value.to_string());
+                    }
+                }
+                "element" => {
+                    if let Some(val) = &a.value {
+                        element = Some(match val {
+                            JSXAttributeValue::ExpressionContainer(c) => {
+                                match c.expression.as_expression() {
+                                    Some(expr) => self.lower_view_expr(expr),
+                                    None => ViewNodeIR::Empty,
+                                }
+                            }
+                            JSXAttributeValue::Element(inner) => self.lower_element(inner),
+                            JSXAttributeValue::Fragment(frag) => {
+                                ViewNodeIR::Fragment(self.lower_children(&frag.children))
+                            }
+                            JSXAttributeValue::StringLiteral(s) => {
+                                ViewNodeIR::Text(s.value.to_string())
+                            }
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path = path?;
+        let element_node = element.unwrap_or(ViewNodeIR::Empty);
+
+        if let Some(component_name) = extract_route_component(&element_node) {
+            self.routes.push(RouteIR {
+                path: path.clone(),
+                component: component_name,
+            });
+        }
+
+        Some(RouteNode {
+            path,
+            element: Box::new(element_node),
+        })
+    }
+
+    fn lower_link_element(&mut self, el: &JSXElement<'a>) -> ViewNodeIR {
+        let mut to = ExprIR::StringLit("/".to_string());
+        let mut static_class: Option<String> = None;
+        let mut dynamic_class: Option<ExprIR> = None;
+        let mut static_inline: Vec<(String, String)> = Vec::new();
+        let mut class_span = el.opening_element.span;
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let attr_name = jsx_attr_name(&a.name);
+            match attr_name.as_str() {
+                "to" => {
+                    if let Some(val) = &a.value {
+                        to = self.lower_attr_expr(val);
+                    }
+                }
+                "className" | "class" => {
+                    class_span = a.span;
+                    match &a.value {
+                        Some(JSXAttributeValue::StringLiteral(s)) => {
+                            static_class = Some(s.value.to_string());
+                        }
+                        Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                            if let Some(expr) = c.expression.as_expression() {
+                                if let Expression::StringLiteral(s) = unwrap_expr(expr) {
+                                    static_class = Some(s.value.to_string());
+                                } else {
+                                    dynamic_class = Some(self.lower_expr(expr));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "style" => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                        && let Some(expr) = c.expression.as_expression()
+                    {
+                        let (s, _) = self.extract_inline_style(expr);
+                        static_inline.extend(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let style = if dynamic_class.is_some() && static_class.is_none() {
+            let mut base = base_tag_style("a", self.stylesheet);
+            if !static_inline.is_empty() {
+                let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
+                self.emit_style_warnings(warnings, class_span);
+                base = base.merge(&inline_style);
+            }
+            base
+        } else {
+            let (resolved, warnings) = resolve_element_style(
+                "a",
+                static_class.as_deref(),
+                &static_inline,
+                Some(self.stylesheet),
+            );
+            self.emit_style_warnings(warnings, class_span);
+            resolved
+        };
+
+        let children = self.lower_children(&el.children);
+        ViewNodeIR::Link {
+            to,
+            style,
+            dynamic_class,
+            children,
+        }
+    }
+
+    fn resolve_canvas_style(&mut self, el: &JSXElement<'a>) -> (NativeStyle, Option<ExprIR>) {
+        let mut static_class: Option<String> = None;
+        let mut dynamic_class: Option<ExprIR> = None;
+        let mut static_inline: Vec<(String, String)> = Vec::new();
+        let mut class_span = el.opening_element.span;
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let attr_name = jsx_attr_name(&a.name);
+            match attr_name.as_str() {
+                "className" | "class" => {
+                    class_span = a.span;
+                    match &a.value {
+                        Some(JSXAttributeValue::StringLiteral(s)) => {
+                            static_class = Some(s.value.to_string());
+                        }
+                        Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                            if let Some(expr) = c.expression.as_expression() {
+                                if let Expression::StringLiteral(s) = unwrap_expr(expr) {
+                                    static_class = Some(s.value.to_string());
+                                } else {
+                                    dynamic_class = Some(self.lower_expr(expr));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "style" => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                        && let Some(expr) = c.expression.as_expression()
+                    {
+                        let (statics, _) = self.extract_inline_style(expr);
+                        static_inline.extend(statics);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let style = if dynamic_class.is_some() && static_class.is_none() {
+            let mut base = base_tag_style("canvas", self.stylesheet);
+            if !static_inline.is_empty() {
+                let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
+                self.emit_style_warnings(warnings, class_span);
+                base = base.merge(&inline_style);
+            }
+            base
+        } else {
+            let (resolved, warnings) = resolve_element_style(
+                "canvas",
+                static_class.as_deref(),
+                &static_inline,
+                Some(self.stylesheet),
+            );
+            self.emit_style_warnings(warnings, class_span);
+            resolved
+        };
+
+        (style, dynamic_class)
+    }
+
+    fn lower_canvas3d_element(&mut self, el: &JSXElement<'a>) -> ViewNodeIR {
+        let (style, dynamic_class) = self.resolve_canvas_style(el);
+        let mut camera = CameraIR::default();
+        let mut background: Option<Color> = None;
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let attr_name = jsx_attr_name(&a.name);
+            match attr_name.as_str() {
+                "camera" => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                        && let Some(expr) = c.expression.as_expression()
+                    {
+                        camera = self.extract_camera(expr);
+                    }
+                }
+                "background" => {
+                    if let Some(val) = &a.value
+                        && let Some(color_str) = extract_static_string_attr(val)
+                    {
+                        background = parse_color(&color_str);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut orbit_controls = false;
+        let children =
+            self.lower_scene_children(&el.children, &mut orbit_controls, &mut background);
+
+        self.diagnostics.push(
+            Diagnostic::info(
+                "RUSTY_GPU_SCENE",
+                "Lowered <Canvas> 3D scene to native wgpu scene graph",
+            )
+            .with_span(self.source_file.source_span(el.opening_element.span))
+            .with_snippet(self.source_file.line_snippet(el.opening_element.span)),
+        );
+
+        ViewNodeIR::Canvas3D(Canvas3DNode {
+            style,
+            dynamic_class,
+            camera,
+            background,
+            orbit_controls,
+            children,
+        })
+    }
+
+    fn lower_wgsl_canvas_element(&mut self, el: &JSXElement<'a>) -> ViewNodeIR {
+        let (style, dynamic_class) = self.resolve_canvas_style(el);
+        let mut wgsl = ExprIR::StringLit(String::new());
+        let mut vertex_entry = "vs_main".to_string();
+        let mut fragment_entry = "fs_main".to_string();
+        let mut uniforms = Vec::new();
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let attr_name = jsx_attr_name(&a.name);
+            match attr_name.as_str() {
+                "wgsl" | "data-wgsl" => {
+                    if let Some(val) = &a.value {
+                        wgsl = self.lower_attr_expr(val);
+                    }
+                }
+                "vertexEntry" | "data-vertex-entry" => {
+                    if let Some(val) = &a.value
+                        && let Some(entry) = extract_static_string_attr(val)
+                    {
+                        vertex_entry = entry;
+                    }
+                }
+                "fragmentEntry" | "data-fragment-entry" => {
+                    if let Some(val) = &a.value
+                        && let Some(entry) = extract_static_string_attr(val)
+                    {
+                        fragment_entry = entry;
+                    }
+                }
+                "uniforms" | "data-uniforms" => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                        && let Some(expr) = c.expression.as_expression()
+                    {
+                        uniforms = self.extract_uniforms(expr);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.diagnostics.push(
+            Diagnostic::info(
+                "RUSTY_GPU_SCENE",
+                "Lowered custom WGSL shader canvas to native wgpu pipeline",
+            )
+            .with_span(self.source_file.source_span(el.opening_element.span))
+            .with_snippet(self.source_file.line_snippet(el.opening_element.span)),
+        );
+
+        ViewNodeIR::WgslCanvas(WgslCanvasNode {
+            style,
+            dynamic_class,
+            wgsl,
+            vertex_entry,
+            fragment_entry,
+            uniforms,
+        })
+    }
+
+    fn lower_scene_children(
+        &mut self,
+        children: &[JSXChild<'a>],
+        orbit_controls: &mut bool,
+        background: &mut Option<Color>,
+    ) -> Vec<SceneNodeIR> {
+        let mut nodes = Vec::new();
+        for child in children {
+            match child {
+                JSXChild::Element(el) => {
+                    if let Some(node) = self.lower_scene_element(el, orbit_controls, background) {
+                        nodes.push(node);
+                    }
+                }
+                JSXChild::Fragment(frag) => {
+                    nodes.extend(self.lower_scene_children(
+                        &frag.children,
+                        orbit_controls,
+                        background,
+                    ));
+                }
+                JSXChild::ExpressionContainer(_) | JSXChild::Text(_) | JSXChild::Spread(_) => {}
+            }
+        }
+        nodes
+    }
+
+    fn lower_scene_element(
+        &mut self,
+        el: &JSXElement<'a>,
+        orbit_controls: &mut bool,
+        background: &mut Option<Color>,
+    ) -> Option<SceneNodeIR> {
+        let name = jsx_element_name(&el.opening_element.name);
+        match name.as_str() {
+            "OrbitControls" | "orbitControls" => {
+                *orbit_controls = true;
+                None
+            }
+            "color" => {
+                if let Some(color) = extract_background_color_child(el) {
+                    *background = Some(color);
+                }
+                None
+            }
+            "ambientLight" => {
+                let mut color = None;
+                let mut intensity = None;
+                for attr in &el.opening_element.attributes {
+                    let JSXAttributeItem::Attribute(a) = attr else {
+                        continue;
+                    };
+                    match jsx_attr_name(&a.name).as_str() {
+                        "color" => color = Some(self.lower_optional_attr_expr(a.value.as_ref())),
+                        "intensity" => {
+                            intensity = Some(self.lower_optional_attr_expr(a.value.as_ref()))
+                        }
+                        _ => {}
+                    }
+                }
+                Some(SceneNodeIR::AmbientLight { color, intensity })
+            }
+            "directionalLight" => {
+                let (color, intensity, position) = self.extract_positioned_light_attrs(el);
+                Some(SceneNodeIR::DirectionalLight {
+                    color,
+                    intensity,
+                    position,
+                })
+            }
+            "pointLight" => {
+                let (color, intensity, position) = self.extract_positioned_light_attrs(el);
+                Some(SceneNodeIR::PointLight {
+                    color,
+                    intensity,
+                    position,
+                })
+            }
+            "group" => {
+                let (position, rotation, scale, _) = self.extract_transform_attrs(el);
+                let children = self.lower_scene_children(&el.children, orbit_controls, background);
+                Some(SceneNodeIR::Group {
+                    position,
+                    rotation,
+                    scale,
+                    children,
+                })
+            }
+            "mesh" => {
+                let (position, rotation, scale, spin) = self.extract_transform_attrs(el);
+                let mut geometry = None;
+                let mut material = None;
+                self.extract_mesh_parts(&el.children, &mut geometry, &mut material);
+                Some(SceneNodeIR::Mesh {
+                    geometry: geometry.unwrap_or(GeometryIR::Box { args: Vec::new() }),
+                    material: material.unwrap_or(MaterialIR::Standard {
+                        color: None,
+                        roughness: None,
+                        metalness: None,
+                        wireframe: None,
+                    }),
+                    position,
+                    rotation,
+                    scale,
+                    spin,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_positioned_light_attrs(
+        &mut self,
+        el: &JSXElement<'a>,
+    ) -> (Option<ExprIR>, Option<ExprIR>, Option<Vec3IR>) {
+        let mut color = None;
+        let mut intensity = None;
+        let mut position = None;
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            match jsx_attr_name(&a.name).as_str() {
+                "color" => color = Some(self.lower_optional_attr_expr(a.value.as_ref())),
+                "intensity" => intensity = Some(self.lower_optional_attr_expr(a.value.as_ref())),
+                "position" => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                        && let Some(expr) = c.expression.as_expression()
+                    {
+                        position = self.lower_vec3_expr(expr, 0.0, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        (color, intensity, position)
+    }
+
+    fn extract_transform_attrs(
+        &mut self,
+        el: &JSXElement<'a>,
+    ) -> (
+        Option<Vec3IR>,
+        Option<Vec3IR>,
+        Option<Vec3IR>,
+        Option<Vec3IR>,
+    ) {
+        let mut position = None;
+        let mut rotation = None;
+        let mut scale = None;
+        let mut spin = None;
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value else {
+                continue;
+            };
+            let Some(expr) = c.expression.as_expression() else {
+                continue;
+            };
+            match jsx_attr_name(&a.name).as_str() {
+                "position" => position = self.lower_vec3_expr(expr, 0.0, false),
+                "rotation" => rotation = self.lower_vec3_expr(expr, 0.0, false),
+                "scale" => scale = self.lower_vec3_expr(expr, 1.0, true),
+                "spin" => spin = self.lower_vec3_expr(expr, 0.0, false),
+                _ => {}
+            }
+        }
+
+        (position, rotation, scale, spin)
+    }
+
+    fn extract_mesh_parts(
+        &mut self,
+        children: &[JSXChild<'a>],
+        geometry: &mut Option<GeometryIR>,
+        material: &mut Option<MaterialIR>,
+    ) {
+        for child in children {
+            match child {
+                JSXChild::Element(el) => {
+                    let name = jsx_element_name(&el.opening_element.name);
+                    if let Some(geom) = self.try_lower_geometry(&name, el) {
+                        *geometry = Some(geom);
+                    } else if let Some(mat) = self.try_lower_material(&name, el) {
+                        *material = Some(mat);
+                    }
+                }
+                JSXChild::Fragment(frag) => {
+                    self.extract_mesh_parts(&frag.children, geometry, material);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn try_lower_geometry(&mut self, name: &str, el: &JSXElement<'a>) -> Option<GeometryIR> {
+        let args = self.extract_args_attr(el);
+        match name {
+            "boxGeometry" => Some(GeometryIR::Box { args }),
+            "sphereGeometry" => Some(GeometryIR::Sphere { args }),
+            "planeGeometry" => Some(GeometryIR::Plane { args }),
+            "torusGeometry" => Some(GeometryIR::Torus { args }),
+            "cylinderGeometry" => Some(GeometryIR::Cylinder { args }),
+            _ => None,
+        }
+    }
+
+    fn try_lower_material(&mut self, name: &str, el: &JSXElement<'a>) -> Option<MaterialIR> {
+        match name {
+            "meshStandardMaterial" => {
+                let mut color = None;
+                let mut roughness = None;
+                let mut metalness = None;
+                let mut wireframe = None;
+                for attr in &el.opening_element.attributes {
+                    let JSXAttributeItem::Attribute(a) = attr else {
+                        continue;
+                    };
+                    match jsx_attr_name(&a.name).as_str() {
+                        "color" => color = Some(self.lower_optional_attr_expr(a.value.as_ref())),
+                        "roughness" => {
+                            roughness = Some(self.lower_optional_attr_expr(a.value.as_ref()))
+                        }
+                        "metalness" => {
+                            metalness = Some(self.lower_optional_attr_expr(a.value.as_ref()))
+                        }
+                        "wireframe" => {
+                            wireframe = Some(self.lower_optional_attr_expr(a.value.as_ref()))
+                        }
+                        _ => {}
+                    }
+                }
+                Some(MaterialIR::Standard {
+                    color,
+                    roughness,
+                    metalness,
+                    wireframe,
+                })
+            }
+            "meshBasicMaterial" => {
+                let mut color = None;
+                let mut wireframe = None;
+                for attr in &el.opening_element.attributes {
+                    let JSXAttributeItem::Attribute(a) = attr else {
+                        continue;
+                    };
+                    match jsx_attr_name(&a.name).as_str() {
+                        "color" => color = Some(self.lower_optional_attr_expr(a.value.as_ref())),
+                        "wireframe" => {
+                            wireframe = Some(self.lower_optional_attr_expr(a.value.as_ref()))
+                        }
+                        _ => {}
+                    }
+                }
+                Some(MaterialIR::Basic { color, wireframe })
+            }
+            "shaderMaterial" => {
+                let mut wgsl = None;
+                let mut vertex_shader = None;
+                let mut fragment_shader = None;
+                let mut uniforms = Vec::new();
+                for attr in &el.opening_element.attributes {
+                    let JSXAttributeItem::Attribute(a) = attr else {
+                        continue;
+                    };
+                    match jsx_attr_name(&a.name).as_str() {
+                        "wgsl" => wgsl = Some(self.lower_optional_attr_expr(a.value.as_ref())),
+                        "vertexShader" => {
+                            vertex_shader = Some(self.lower_optional_attr_expr(a.value.as_ref()))
+                        }
+                        "fragmentShader" => {
+                            fragment_shader = Some(self.lower_optional_attr_expr(a.value.as_ref()))
+                        }
+                        "uniforms" => {
+                            if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                                && let Some(expr) = c.expression.as_expression()
+                            {
+                                uniforms = self.extract_uniforms(expr);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let wgsl = wgsl
+                    .or(fragment_shader)
+                    .or(vertex_shader)
+                    .unwrap_or_else(|| ExprIR::StringLit(String::new()));
+                Some(MaterialIR::Shader { wgsl, uniforms })
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_camera(&mut self, expr: &Expression<'a>) -> CameraIR {
+        let mut camera = CameraIR::default();
+        let Expression::ObjectExpression(obj) = unwrap_expr(expr) else {
+            return camera;
+        };
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            let Some(key) = property_key_name(&p.key) else {
+                continue;
+            };
+            match key.as_str() {
+                "fov" => camera.fov = Some(self.lower_expr(&p.value)),
+                "position" => camera.position = self.lower_vec3_expr(&p.value, 0.0, false),
+                "target" => camera.target = self.lower_vec3_expr(&p.value, 0.0, false),
+                _ => {}
+            }
+        }
+        camera
+    }
+
+    fn extract_args_attr(&mut self, el: &JSXElement<'a>) -> Vec<ExprIR> {
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            if jsx_attr_name(&a.name) == "args"
+                && let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                && let Some(expr) = c.expression.as_expression()
+                && let Expression::ArrayExpression(arr) = unwrap_expr(expr)
+            {
+                return arr
+                    .elements
+                    .iter()
+                    .filter_map(|elem| elem.as_expression().map(|e| self.lower_expr(e)))
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    fn extract_uniforms(&mut self, expr: &Expression<'a>) -> Vec<(String, ExprIR)> {
+        let mut uniforms = Vec::new();
+        let Expression::ObjectExpression(obj) = unwrap_expr(expr) else {
+            return uniforms;
+        };
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            let Some(key) = property_key_name(&p.key) else {
+                continue;
+            };
+            uniforms.push((key, self.lower_expr(&p.value)));
+        }
+        uniforms
+    }
+
+    fn lower_vec3_expr(
+        &mut self,
+        expr: &Expression<'a>,
+        default_missing: f64,
+        allow_scalar: bool,
+    ) -> Option<Vec3IR> {
+        let unwrapped = unwrap_expr(expr);
+        if let Expression::ArrayExpression(arr) = unwrapped {
+            let elems: Vec<&Expression<'a>> = arr
+                .elements
+                .iter()
+                .filter_map(|elem| elem.as_expression())
+                .collect();
+            if elems.is_empty() {
+                return None;
+            }
+            let x = elems
+                .first()
+                .map(|e| self.lower_expr(e))
+                .unwrap_or(ExprIR::NumberLit(default_missing));
+            let y = elems
+                .get(1)
+                .map(|e| self.lower_expr(e))
+                .unwrap_or(ExprIR::NumberLit(default_missing));
+            let z = elems
+                .get(2)
+                .map(|e| self.lower_expr(e))
+                .unwrap_or(ExprIR::NumberLit(default_missing));
+            Some(Vec3IR { x, y, z })
+        } else if allow_scalar {
+            let scalar = self.lower_expr(unwrapped);
+            Some(Vec3IR {
+                x: scalar.clone(),
+                y: scalar.clone(),
+                z: scalar,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn lower_optional_attr_expr(&mut self, val: Option<&JSXAttributeValue<'a>>) -> ExprIR {
+        match val {
+            None => ExprIR::BoolLit(true),
+            Some(v) => self.lower_attr_expr(v),
+        }
+    }
+
+    fn lower_component_call(&mut self, name: String, el: &JSXElement<'a>) -> ViewNodeIR {
+        let mut props = Vec::new();
+        let mut key = None;
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let attr_name = jsx_attr_name(&a.name);
+            let value = match &a.value {
+                None => ExprIR::BoolLit(true),
+                Some(val) => self.lower_attr_expr(val),
+            };
+            if attr_name == "key" {
+                key = Some(value);
+            } else {
+                props.push((attr_name, value));
+            }
+        }
+
+        let children = self.lower_children(&el.children);
+        ViewNodeIR::ComponentCall {
+            name,
+            props,
+            children,
+            key,
+        }
+    }
+
+    fn lower_intrinsic_element(&mut self, tag: String, el: &JSXElement<'a>) -> ViewNodeIR {
+        let mut static_class: Option<String> = None;
+        let mut dynamic_class: Option<ExprIR> = None;
+        let mut class_span = el.opening_element.span;
+        let mut static_inline: Vec<(String, String)> = Vec::new();
+        let mut dynamic_style: Vec<(String, ExprIR)> = Vec::new();
+        let mut key: Option<ExprIR> = None;
+        let mut attrs: Vec<(String, AttrValue)> = Vec::new();
+        let mut events: Vec<EventBinding> = Vec::new();
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let attr_name = jsx_attr_name(&a.name);
+
+            if attr_name == "key" {
+                if let Some(val) = &a.value {
+                    key = Some(self.lower_attr_expr(val));
+                }
+                continue;
+            }
+
+            if attr_name == "className" || attr_name == "class" {
+                class_span = a.span;
+                match &a.value {
+                    Some(JSXAttributeValue::StringLiteral(s)) => {
+                        static_class = Some(s.value.to_string());
+                    }
+                    Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                        if let Some(expr) = c.expression.as_expression() {
+                            if let Expression::StringLiteral(s) = unwrap_expr(expr) {
+                                static_class = Some(s.value.to_string());
+                            } else {
+                                dynamic_class = Some(self.lower_expr(expr));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if attr_name == "style" {
+                if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                    && let Some(expr) = c.expression.as_expression()
+                {
+                    let (statics, dynamics) = self.extract_inline_style(expr);
+                    static_inline.extend(statics);
+                    dynamic_style.extend(dynamics);
+                }
+                continue;
+            }
+
+            if let Some(event_kind) = match_event_kind(&attr_name) {
+                if let Some(val) = &a.value {
+                    let handler = self.lower_attr_expr(val);
+                    events.push(EventBinding {
+                        event: event_kind,
+                        handler,
+                    });
+                }
+                continue;
+            }
+
+            let attr_val = match &a.value {
+                None => AttrValue::Bool(true),
+                Some(JSXAttributeValue::StringLiteral(s)) => AttrValue::Static(s.value.to_string()),
+                Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                    match c.expression.as_expression() {
+                        Some(expr) => match unwrap_expr(expr) {
+                            Expression::BooleanLiteral(b) => AttrValue::Bool(b.value),
+                            Expression::StringLiteral(s) => AttrValue::Static(s.value.to_string()),
+                            other => AttrValue::Dynamic(self.lower_expr(other)),
+                        },
+                        None => AttrValue::Bool(true),
+                    }
+                }
+                Some(other) => AttrValue::Dynamic(self.lower_attr_expr(other)),
+            };
+            attrs.push((attr_name, attr_val));
+        }
+
+        let style = if dynamic_class.is_some() && static_class.is_none() {
+            let mut base = base_tag_style(&tag, self.stylesheet);
+            if !static_inline.is_empty() {
+                let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
+                self.emit_style_warnings(warnings, class_span);
+                base = base.merge(&inline_style);
+            }
+            base
+        } else {
+            let (resolved, warnings) = resolve_element_style(
+                &tag,
+                static_class.as_deref(),
+                &static_inline,
+                Some(self.stylesheet),
+            );
+            self.emit_style_warnings(warnings, class_span);
+            resolved
+        };
+
+        let children = self.lower_children(&el.children);
+
+        ViewNodeIR::Element(ElementNode {
+            tag,
+            style,
+            dynamic_class,
+            dynamic_style,
+            key,
+            attrs,
+            events,
+            children,
+        })
+    }
+
+    fn lower_children(&mut self, children: &[JSXChild<'a>]) -> Vec<ViewNodeIR> {
+        let mut out = Vec::new();
+        for child in children {
+            match child {
+                JSXChild::Text(text) => {
+                    let normalized = normalize_jsx_text(text.value.as_str());
+                    if !normalized.is_empty() {
+                        out.push(ViewNodeIR::Text(normalized));
+                    }
+                }
+                JSXChild::Element(el) => {
+                    out.push(self.lower_element(el));
+                }
+                JSXChild::Fragment(frag) => {
+                    out.push(ViewNodeIR::Fragment(self.lower_children(&frag.children)));
+                }
+                JSXChild::ExpressionContainer(container) => match &container.expression {
+                    JSXExpression::EmptyExpression(_) => {}
+                    other => {
+                        if let Some(expr) = other.as_expression() {
+                            let node = self.lower_view_expr(expr);
+                            if node != ViewNodeIR::Empty {
+                                out.push(node);
+                            }
+                        }
+                    }
+                },
+                JSXChild::Spread(spread) => {
+                    out.push(ViewNodeIR::ExprText(self.lower_expr(&spread.expression)));
+                }
+            }
+        }
+        out
+    }
+
+    fn try_lower_map_call(
+        &mut self,
+        call: &oxc_ast::ast::CallExpression<'a>,
+    ) -> Option<ViewNodeIR> {
+        let Expression::StaticMemberExpression(member) = unwrap_expr(&call.callee) else {
+            return None;
+        };
+        if member.property.name != "map" {
+            return None;
+        }
+        let callback = call.arguments.first()?.as_expression()?;
+        let Expression::ArrowFunctionExpression(arrow) = unwrap_expr(callback) else {
+            return None;
+        };
+
+        let body_expr = if arrow.expression {
+            match arrow.body.statements.first()? {
+                Statement::ExpressionStatement(s) => &s.expression,
+                _ => return None,
+            }
+        } else {
+            match arrow.body.statements.last()? {
+                Statement::ReturnStatement(r) => r.argument.as_ref()?,
+                _ => return None,
+            }
+        };
+
+        if !expr_contains_jsx(body_expr) {
+            return None;
+        }
+
+        let item_var = arrow
+            .params
+            .items
+            .first()
+            .and_then(|p| match &p.pattern.kind {
+                BindingPatternKind::BindingIdentifier(id) => Some(id.name.to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "item".to_string());
+
+        let index_var = arrow
+            .params
+            .items
+            .get(1)
+            .and_then(|p| match &p.pattern.kind {
+                BindingPatternKind::BindingIdentifier(id) => Some(id.name.to_string()),
+                _ => None,
+            });
+
+        let iterable = self.lower_expr(&member.object);
+        let item_view = self.lower_view_expr(body_expr);
+        let key_expr = match &item_view {
+            ViewNodeIR::Element(el) => el.key.clone(),
+            ViewNodeIR::ComponentCall { key, .. } => key.clone(),
+            _ => None,
+        };
+
+        Some(ViewNodeIR::List {
+            iterable,
+            item_var,
+            index_var,
+            key_expr,
+            item_view: Box::new(item_view),
+        })
+    }
+
+    fn extract_inline_style(&mut self, expr: &Expression<'a>) -> InlineStyleEntries {
+        let mut statics = Vec::new();
+        let mut dynamics = Vec::new();
+
+        let Expression::ObjectExpression(obj) = unwrap_expr(expr) else {
+            return (statics, dynamics);
+        };
+
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            let Some(key) = property_key_name(&p.key) else {
+                continue;
+            };
+            match unwrap_expr(&p.value) {
+                Expression::StringLiteral(s) => statics.push((key, s.value.to_string())),
+                Expression::NumericLiteral(n) => statics.push((key, format!("{}", n.value))),
+                other => {
+                    let lowered = self.lower_expr(other);
+                    dynamics.push((key, lowered));
+                }
+            }
+        }
+
+        (statics, dynamics)
+    }
+
+    fn lower_attr_expr(&mut self, val: &JSXAttributeValue<'a>) -> ExprIR {
+        match val {
+            JSXAttributeValue::StringLiteral(s) => ExprIR::StringLit(s.value.to_string()),
+            JSXAttributeValue::ExpressionContainer(c) => match c.expression.as_expression() {
+                Some(expr) => self.lower_expr(expr),
+                None => ExprIR::BoolLit(true),
+            },
+            JSXAttributeValue::Element(el) => ExprIR::Unsupported {
+                source: self.source_file.slice_span(el.span).to_string(),
+                reason: "JSX element used as attribute value".to_string(),
+            },
+            JSXAttributeValue::Fragment(frag) => ExprIR::Unsupported {
+                source: self.source_file.slice_span(frag.span).to_string(),
+                reason: "JSX fragment used as attribute value".to_string(),
+            },
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &Expression<'a>) -> ExprIR {
+        let mut lowerer = ExprLowerer::new(self.source_file, self.diagnostics);
+        if let Some(imports) = self.shader_imports {
+            lowerer = lowerer.with_shader_imports(imports);
+        }
+        lowerer.lower_expr(expr)
+    }
+
+    fn emit_style_warnings(&mut self, warnings: Vec<String>, span: oxc_span::Span) {
+        for warning in warnings {
+            self.diagnostics.push(
+                Diagnostic::warning("RUSTY_STYLE", warning)
+                    .with_span(self.source_file.source_span(span))
+                    .with_snippet(self.source_file.line_snippet(span)),
+            );
+        }
+    }
+}
+
+fn base_tag_style(tag: &str, stylesheet: &CssStylesheet) -> NativeStyle {
+    let mut style = default_tag_style(tag);
+    if let Some(tag_style) = stylesheet.tags.get(&tag.trim().to_ascii_lowercase()) {
+        style = style.merge(tag_style);
+    }
+    style
+}
+
+fn element_has_attr(el: &JSXElement<'_>, target: &str) -> bool {
+    el.opening_element.attributes.iter().any(|attr| {
+        matches!(
+            attr,
+            JSXAttributeItem::Attribute(a) if jsx_attr_name(&a.name) == target
+        )
+    })
+}
+
+fn extract_static_string_attr(val: &JSXAttributeValue<'_>) -> Option<String> {
+    match val {
+        JSXAttributeValue::StringLiteral(s) => Some(s.value.to_string()),
+        JSXAttributeValue::ExpressionContainer(c) => {
+            c.expression
+                .as_expression()
+                .and_then(|expr| match unwrap_expr(expr) {
+                    Expression::StringLiteral(s) => Some(s.value.to_string()),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
+}
+
+fn extract_background_color_child(el: &JSXElement<'_>) -> Option<Color> {
+    let mut is_background = false;
+    let mut color = None;
+    for attr in &el.opening_element.attributes {
+        let JSXAttributeItem::Attribute(a) = attr else {
+            continue;
+        };
+        match jsx_attr_name(&a.name).as_str() {
+            "attach" => {
+                is_background = a
+                    .value
+                    .as_ref()
+                    .and_then(extract_static_string_attr)
+                    .is_some_and(|s| s == "background");
+            }
+            "args" => {
+                if let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                    && let Some(expr) = c.expression.as_expression()
+                    && let Expression::ArrayExpression(arr) = unwrap_expr(expr)
+                    && let Some(first) = arr.elements.first().and_then(|e| e.as_expression())
+                    && let Expression::StringLiteral(s) = unwrap_expr(first)
+                {
+                    color = parse_color(s.value.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_background { color } else { None }
+}
+
+fn extract_route_component(node: &ViewNodeIR) -> Option<String> {
+    match node {
+        ViewNodeIR::ComponentCall { name, .. } => Some(name.clone()),
+        ViewNodeIR::Fragment(children) if children.len() == 1 => {
+            extract_route_component(&children[0])
+        }
+        _ => None,
+    }
+}
+
+fn match_event_kind(attr_name: &str) -> Option<EventKind> {
+    match attr_name {
+        "onClick" => Some(EventKind::Click),
+        "onChange" => Some(EventKind::Change),
+        "onInput" => Some(EventKind::Input),
+        "onSubmit" => Some(EventKind::Submit),
+        "onKeyDown" => Some(EventKind::KeyDown),
+        _ => None,
+    }
+}
+
+fn is_component_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn is_nullish_expr(expr: &Expression<'_>) -> bool {
+    match unwrap_expr(expr) {
+        Expression::NullLiteral(_) | Expression::BooleanLiteral(_) => true,
+        Expression::Identifier(id) => id.name == "undefined",
+        _ => false,
+    }
+}
+
+/// Normalize JSX text whitespace following React's JSX whitespace rules.
+pub fn normalize_jsx_text(raw: &str) -> String {
+    if !raw.contains(['\n', '\r']) {
+        return raw.to_string();
+    }
+
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let last_non_empty = lines.iter().rposition(|line| {
+        !line
+            .trim_matches(|c: char| c == '\r' || c.is_whitespace())
+            .is_empty()
+    });
+
+    let Some(last_idx) = last_non_empty else {
+        return String::new();
+    };
+
+    let mut out = String::new();
+    for (i, raw_line) in lines.iter().enumerate() {
+        let mut line = raw_line.trim_end_matches('\r');
+        let is_first = i == 0;
+        let is_last = i == lines.len() - 1;
+
+        if !is_first {
+            line = line.trim_start_matches([' ', '\t']);
+        }
+        if !is_last {
+            line = line.trim_end_matches([' ', '\t']);
+        }
+
+        if line.is_empty() {
+            continue;
+        }
+
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in line.chars() {
+            if ch == '\t' {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+
+        if i == last_idx {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Return `true` if `expr` contains a JSX element or fragment at its view position.
+pub fn expr_contains_jsx(expr: &Expression<'_>) -> bool {
+    match unwrap_expr(expr) {
+        Expression::JSXElement(_) | Expression::JSXFragment(_) => true,
+        Expression::ConditionalExpression(cond) => {
+            expr_contains_jsx(&cond.consequent) || expr_contains_jsx(&cond.alternate)
+        }
+        Expression::LogicalExpression(log) => {
+            expr_contains_jsx(&log.left) || expr_contains_jsx(&log.right)
+        }
+        _ => false,
+    }
+}
+
+/// Return the root JSX element name string (e.g. `"div"`, `"TodoItem"`, `"React.Fragment"`).
+pub fn jsx_element_name(name: &JSXElementName<'_>) -> String {
+    match name {
+        JSXElementName::Identifier(id) => id.name.to_string(),
+        JSXElementName::IdentifierReference(id) => id.name.to_string(),
+        JSXElementName::NamespacedName(ns) => format!("{}:{}", ns.namespace.name, ns.property.name),
+        JSXElementName::MemberExpression(member) => {
+            format!(
+                "{}.{}",
+                jsx_member_obj(&member.object),
+                member.property.name
+            )
+        }
+        JSXElementName::ThisExpression(_) => "this".to_string(),
+    }
+}
+
+fn jsx_member_obj(obj: &JSXMemberExpressionObject<'_>) -> String {
+    match obj {
+        JSXMemberExpressionObject::IdentifierReference(id) => id.name.to_string(),
+        JSXMemberExpressionObject::MemberExpression(m) => {
+            format!("{}.{}", jsx_member_obj(&m.object), m.property.name)
+        }
+        JSXMemberExpressionObject::ThisExpression(_) => "this".to_string(),
+    }
+}
+
+fn jsx_attr_name(name: &JSXAttributeName<'_>) -> String {
+    match name {
+        JSXAttributeName::Identifier(id) => id.name.to_string(),
+        JSXAttributeName::NamespacedName(ns) => {
+            format!("{}:{}", ns.namespace.name, ns.property.name)
+        }
+    }
+}
+
+/// Extract the rendered component name from a `createRoot(...).render(<App />)` statement.
+pub fn find_rendered_root_component(expr: &Expression<'_>) -> Option<String> {
+    let Expression::CallExpression(call) = unwrap_expr(expr) else {
+        return None;
+    };
+    let callee = unwrap_expr(&call.callee);
+
+    let is_render = match callee {
+        Expression::StaticMemberExpression(m) => m.property.name == "render",
+        _ => false,
+    };
+    if !is_render {
+        return None;
+    }
+
+    let first_arg = call.arguments.first()?.as_expression()?;
+    extract_root_jsx_component(first_arg)
+}
+
+fn extract_root_jsx_component(expr: &Expression<'_>) -> Option<String> {
+    let Expression::JSXElement(el) = unwrap_expr(expr) else {
+        return None;
+    };
+    let name = jsx_element_name(&el.opening_element.name);
+    if matches!(name.as_str(), "StrictMode" | "React.StrictMode") {
+        for child in &el.children {
+            if let JSXChild::Element(inner) = child {
+                let inner_name = jsx_element_name(&inner.opening_element.name);
+                if is_component_name(&inner_name) {
+                    return Some(inner_name);
+                }
+            }
+        }
+        None
+    } else if is_component_name(&name) {
+        Some(name)
+    } else {
+        None
+    }
+}

@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rusty-style",
+    "crates/rusty-ir",
+    "crates/rusty-frontend",
+    "crates/rusty-codegen",
+    "crates/rusty-runtime",
+    "crates/rusty-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+rusty-style = { path = "crates/rusty-style" }
+rusty-ir = { path = "crates/rusty-ir" }
+rusty-frontend = { path = "crates/rusty-frontend" }
+rusty-codegen = { path = "crates/rusty-codegen" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+walkdir = "2"
+clap = { version = "4", features = ["derive"] }
+
+oxc_allocator = "0.56"
+oxc_ast = "0.56"
+oxc_parser = "0.56"
+oxc_span = "0.56"
+
+taffy = "0.7"
+winit = "0.30"
+softbuffer = "0.4"
+tiny-skia = "0.11"
+fontdue = "0.9"
+fontdb = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+wgpu = "24"
+glam = "0.29"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"

@@ -1,0 +1,398 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use rusty_runtime::prelude::*;
+
+fn distinct_quantized_colors(pixels: &[u8]) -> usize {
+    let mut seen = HashSet::new();
+    for px in pixels.as_chunks::<4>().0 {
+        // Quantize slightly so subtle shading gradients still count as distinct colors.
+        seen.insert((px[0] / 4, px[1] / 4, px[2] / 4));
+    }
+    seen.len()
+}
+
+#[test]
+fn scene_3d_renders_rich_frame_and_animates() {
+    let root = |_cx: &mut Cx| {
+        let scene = Scene3D {
+            camera: Camera3D {
+                fov_deg: 45.0,
+                position: [0.0, 2.0, 6.5],
+                target: [0.0, 0.0, 0.0],
+            },
+            background: parse_color("#0b1120").unwrap(),
+            orbit_controls: true,
+            nodes: vec![
+                SceneObject::AmbientLight {
+                    color: Color::rgb(255, 255, 255),
+                    intensity: 0.35,
+                },
+                SceneObject::DirectionalLight {
+                    color: Color::rgb(255, 244, 214),
+                    intensity: 1.25,
+                    position: [4.0, 6.0, 5.0],
+                },
+                SceneObject::PointLight {
+                    color: Color::rgb(56, 189, 248),
+                    intensity: 1.0,
+                    position: [-3.5, 2.0, 3.0],
+                },
+                SceneObject::Mesh {
+                    geometry: Geometry3D::Box {
+                        width: 1.4,
+                        height: 1.4,
+                        depth: 1.4,
+                    },
+                    material: Material3D::Standard {
+                        color: parse_color("#ef4444").unwrap(),
+                        roughness: 0.35,
+                        metalness: 0.2,
+                        wireframe: false,
+                    },
+                    position: [-2.1, 0.0, 0.0],
+                    rotation: [0.3, 0.4, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.4, 1.1, 0.0],
+                },
+                SceneObject::Mesh {
+                    geometry: Geometry3D::Sphere {
+                        radius: 0.9,
+                        width_segments: 24,
+                        height_segments: 16,
+                    },
+                    material: Material3D::Standard {
+                        color: parse_color("#22c55e").unwrap(),
+                        roughness: 0.25,
+                        metalness: 0.35,
+                        wireframe: false,
+                    },
+                    position: [0.0, 0.2, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.0, 0.5, 0.0],
+                },
+                SceneObject::Mesh {
+                    geometry: Geometry3D::Torus {
+                        radius: 0.8,
+                        tube: 0.28,
+                        radial_segments: 16,
+                        tubular_segments: 32,
+                    },
+                    material: Material3D::Standard {
+                        color: parse_color("#3b82f6").unwrap(),
+                        roughness: 0.2,
+                        metalness: 0.7,
+                        wireframe: false,
+                    },
+                    position: [2.1, 0.0, 0.0],
+                    rotation: [0.5, 0.2, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.9, 0.7, 0.2],
+                },
+                SceneObject::Mesh {
+                    geometry: Geometry3D::Plane {
+                        width: 10.0,
+                        height: 6.0,
+                    },
+                    material: Material3D::Standard {
+                        color: parse_color("#1e293b").unwrap(),
+                        roughness: 0.8,
+                        metalness: 0.05,
+                        wireframe: false,
+                    },
+                    position: [0.0, -1.6, -1.0],
+                    rotation: [-1.25, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.0, 0.0, 0.0],
+                },
+            ],
+        };
+
+        canvas_3d(
+            NativeStyle {
+                width: Some(Dimension::Px(480.0)),
+                height: Some(Dimension::Px(320.0)),
+                border_radius: Some(12.0),
+                border_width: Some(2.0),
+                border_color: Some(Color::rgb(51, 65, 85)),
+                ..NativeStyle::default()
+            },
+            scene,
+        )
+    };
+
+    let mut app = HeadlessApp::new(
+        AppConfig {
+            title: "3D Test".to_string(),
+            width: 480,
+            height: 320,
+            ..Default::default()
+        },
+        root,
+    );
+
+    let backend = app.gpu_backend_name();
+    let info = app.gpu_adapter_info();
+    println!(
+        "3D test GPU backend: {backend} ({} / {} / {})",
+        info.name, info.backend, info.device_type
+    );
+    assert!(backend == "wgpu" || backend == "software-3d");
+    assert!(!info.backend.is_empty());
+
+    let frame0 = app.pixels().to_vec();
+    let colors = distinct_quantized_colors(&frame0);
+    println!("3D frame0 distinct quantized colors: {colors}");
+    assert!(
+        colors >= 24,
+        "expected rich multi-colored 3D scene pixels, got only {colors} colors"
+    );
+
+    app.advance_time(0.5);
+    let frame1 = app.pixels();
+    assert_ne!(
+        frame0.as_slice(),
+        frame1,
+        "advancing time should animate spinning 3D meshes"
+    );
+}
+
+const CUSTOM_SHADER_WGSL: &str = r#"
+struct Uniforms {
+    time: f32,
+    width: f32,
+    height: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+    u4: f32,
+    u5: f32,
+    u6: f32,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let p = positions[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = p * 0.5 + vec2<f32>(0.5, 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let r = 0.5 + 0.5 * sin(in.uv.x * 6.2831 + u.time * 2.5 + u.u0);
+    let g = 0.5 + 0.5 * cos(in.uv.y * 6.2831 - u.time * 1.7 + u.u1);
+    let b = 0.5 + 0.5 * sin((in.uv.x + in.uv.y) * 5.0 + u.time);
+    return vec4<f32>(r, g, b, 1.0);
+}
+"#;
+
+#[test]
+fn wgsl_program_compiles_renders_and_updates_on_time_and_uniforms() {
+    {
+        let engine = GpuEngine::global().lock().unwrap();
+        assert!(
+            engine.validate_wgsl(CUSTOM_SHADER_WGSL).is_ok(),
+            "custom WGSL shader should validate cleanly"
+        );
+        assert!(
+            engine.validate_wgsl("this is not valid wgsl @@@").is_err(),
+            "invalid WGSL must return Err instead of panicking"
+        );
+    }
+
+    let phase = Arc::new(Mutex::new(0.0f32));
+    let phase_root = Arc::clone(&phase);
+    let frame_ticks = Arc::new(Mutex::new(Vec::<(f32, f32)>::new()));
+    let ticks_root = Arc::clone(&frame_ticks);
+
+    let mut app = HeadlessApp::new(
+        AppConfig {
+            title: "WGSL Test".to_string(),
+            width: 320,
+            height: 240,
+            ..Default::default()
+        },
+        move |cx| {
+            let ticks = Arc::clone(&ticks_root);
+            cx.use_frame(move |dt, elapsed| {
+                ticks.lock().unwrap().push((dt, elapsed));
+            });
+            let u0 = *phase_root.lock().unwrap();
+            let program = WgslProgram {
+                wgsl: CUSTOM_SHADER_WGSL.to_string(),
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "fs_main".to_string(),
+                uniforms: vec![("phase".to_string(), u0), ("offset".to_string(), 0.7)],
+            };
+            wgsl_canvas(
+                NativeStyle {
+                    width: Some(Dimension::Px(320.0)),
+                    height: Some(Dimension::Px(240.0)),
+                    ..NativeStyle::default()
+                },
+                program,
+            )
+        },
+    );
+
+    println!("WGSL test GPU backend: {}", app.gpu_backend_name());
+    let frame0 = app.pixels().to_vec();
+    let colors = distinct_quantized_colors(&frame0);
+    println!("WGSL frame0 distinct quantized colors: {colors}");
+    assert!(
+        colors >= 32,
+        "expected rich WGSL shader gradient, got only {colors} colors"
+    );
+
+    // Advance time -> frame callback runs and pixels update.
+    app.advance_time(0.4);
+    let frame1 = app.pixels().to_vec();
+    assert_ne!(
+        frame0, frame1,
+        "WGSL shader pixels should update after advance_time"
+    );
+    let recorded = frame_ticks.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert!((recorded[0].0 - 0.4).abs() < 1e-4);
+    assert!((recorded[0].1 - 0.4).abs() < 1e-4);
+
+    // Change uniform u0 at the same elapsed time -> pixels update.
+    *phase.lock().unwrap() = 2.1;
+    app.render();
+    let frame2 = app.pixels().to_vec();
+    assert_ne!(
+        frame1, frame2,
+        "WGSL shader pixels should update when uniforms change"
+    );
+}
+
+#[test]
+fn invalid_wgsl_never_panics_and_mesh_shader_fallback_works() {
+    let mut app = HeadlessApp::new(
+        AppConfig {
+            width: 160,
+            height: 120,
+            ..Default::default()
+        },
+        |_cx| {
+            let bad = WgslProgram {
+                wgsl: "fn broken( { !!!".to_string(),
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "fs_main".to_string(),
+                uniforms: Vec::new(),
+            };
+            let scene = Scene3D {
+                nodes: vec![SceneObject::Mesh {
+                    geometry: Geometry3D::Cylinder {
+                        radius_top: 0.5,
+                        radius_bottom: 0.9,
+                        height: 1.6,
+                        radial_segments: 16,
+                    },
+                    material: Material3D::Shader {
+                        wgsl: "invalid mesh wgsl !!!".to_string(),
+                        uniforms: Vec::new(),
+                    },
+                    position: [0.0, 0.0, 0.0],
+                    rotation: [0.2, 0.3, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    spin: [0.0, 0.5, 0.0],
+                }],
+                ..Scene3D::default()
+            };
+            el("div")
+                .style(NativeStyle {
+                    display: Some(Display::Flex),
+                    flex_direction: Some(FlexDirection::Row),
+                    width: Some(Dimension::Px(160.0)),
+                    height: Some(Dimension::Px(120.0)),
+                    ..NativeStyle::default()
+                })
+                .child(wgsl_canvas(
+                    NativeStyle {
+                        width: Some(Dimension::Px(80.0)),
+                        height: Some(Dimension::Px(120.0)),
+                        ..NativeStyle::default()
+                    },
+                    bad,
+                ))
+                .child(canvas_3d(
+                    NativeStyle {
+                        width: Some(Dimension::Px(80.0)),
+                        height: Some(Dimension::Px(120.0)),
+                        ..NativeStyle::default()
+                    },
+                    scene,
+                ))
+                .build()
+        },
+    );
+    assert!(distinct_quantized_colors(app.pixels()) >= 4);
+    app.advance_time(0.1);
+}
+
+const DOUBLE_PLUS_ONE_COMPUTE_WGSL: &str = r#"
+@group(0) @binding(0)
+var<storage, read_write> data: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let idx = id.x;
+    if (idx < arrayLength(&data)) {
+        data[idx] = data[idx] * 2.0 + 1.0;
+    }
+}
+"#;
+
+#[test]
+fn wgsl_compute_shader_executes_natively_on_gpu() {
+    let engine = GpuEngine::global().lock().unwrap();
+    let info = engine.gpu_adapter_info();
+    println!(
+        "GPU adapter: name={:?} backend={} device_type={} hw_accel={}",
+        info.name, info.backend, info.device_type, info.hardware_accelerated
+    );
+    assert!(!info.name.is_empty());
+    assert!(!info.backend.is_empty());
+    assert!(!info.device_type.is_empty());
+
+    let input: Vec<f32> = (0..128).map(|i| i as f32 * 0.5).collect();
+    let res = engine.run_wgsl_compute(DOUBLE_PLUS_ONE_COMPUTE_WGSL, "main", &input);
+    if engine.backend_name() == "wgpu" {
+        let output = res.expect("WGSL compute shader should succeed on active wgpu adapter");
+        assert_eq!(output.len(), input.len());
+        for (inp, out) in input.iter().zip(output.iter()) {
+            let expected = inp * 2.0 + 1.0;
+            assert!(
+                (out - expected).abs() < 1e-4,
+                "expected {expected} for input {inp}, got {out}"
+            );
+        }
+        assert!(
+            engine
+                .run_wgsl_compute("invalid compute wgsl !!!", "main", &input)
+                .is_err()
+        );
+    } else {
+        assert!(res.is_err());
+    }
+}

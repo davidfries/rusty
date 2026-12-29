@@ -1,0 +1,9 @@
+[package]
+name = "rusty-style"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified CSS, Tailwind CSS, and inline React style model and parser for Rusty"
+
+[dependencies]
+serde.workspace = true

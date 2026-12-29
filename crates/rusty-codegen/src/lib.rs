@@ -1,0 +1,204 @@
+mod emit_component;
+mod emit_expr;
+mod emit_style;
+mod emit_types;
+mod emit_view;
+mod report;
+mod util;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use rusty_ir::{AppIR, ShaderAssetIR};
+
+pub use emit_style::emit_style_expr;
+
+use emit_component::{emit_component_file, emit_components_mod};
+use emit_expr::CodegenCtx;
+use emit_style::emit_styles_rs;
+use emit_types::emit_types_rs;
+use report::emit_porting_report;
+use util::{
+    component_fn_name, crate_ident, escape_rust_string, rust_raw_string, sanitize_crate_name,
+    type_ident,
+};
+
+/// Options controlling standalone native Rust project generation.
+#[derive(Debug, Clone)]
+pub struct CodegenOptions {
+    pub runtime_path: Option<PathBuf>,
+    pub runtime_version: Option<String>,
+    pub window_width: u32,
+    pub window_height: u32,
+}
+
+impl Default for CodegenOptions {
+    fn default() -> Self {
+        Self {
+            runtime_path: None,
+            runtime_version: None,
+            window_width: 1100,
+            window_height: 760,
+        }
+    }
+}
+
+/// A single generated source or configuration file inside a ported Rust project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedFile {
+    pub relative_path: String,
+    pub content: String,
+}
+
+/// Complete set of generated files for a standalone native Rust application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedProject {
+    pub files: Vec<GeneratedFile>,
+}
+
+impl GeneratedProject {
+    /// Write all generated files under `out_dir`, creating parent directories as needed.
+    pub fn write_to_dir(&self, out_dir: &Path) -> anyhow::Result<()> {
+        for file in &self.files {
+            let dest = out_dir.join(&file.relative_path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating directory {}", parent.display()))?;
+            }
+            fs::write(&dest, &file.content)
+                .with_context(|| format!("writing {}", dest.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Generate a standalone native Rust crate targeting `rusty-runtime` from an [`AppIR`].
+pub fn generate_project(app: &AppIR, opts: &CodegenOptions) -> anyhow::Result<GeneratedProject> {
+    let ctx = CodegenCtx::from_app(app);
+    let crate_name = sanitize_crate_name(&app.name);
+    let crate_id = crate_ident(&crate_name);
+
+    let mut files = vec![
+        GeneratedFile {
+            relative_path: "Cargo.toml".to_string(),
+            content: emit_cargo_toml(&crate_name, opts),
+        },
+        GeneratedFile {
+            relative_path: "src/types.rs".to_string(),
+            content: emit_types_rs(app, &ctx),
+        },
+        GeneratedFile {
+            relative_path: "src/styles.rs".to_string(),
+            content: emit_styles_rs(&app.stylesheet)?,
+        },
+        GeneratedFile {
+            relative_path: "src/components/mod.rs".to_string(),
+            content: emit_components_mod(app),
+        },
+    ];
+
+    if !app.shaders.is_empty() {
+        files.push(GeneratedFile {
+            relative_path: "src/shaders.rs".to_string(),
+            content: emit_shaders_rs(&app.shaders),
+        });
+    }
+
+    for comp in &app.components {
+        let fn_name = component_fn_name(&comp.name);
+        files.push(GeneratedFile {
+            relative_path: format!("src/components/{fn_name}.rs"),
+            content: emit_component_file(comp, &ctx),
+        });
+    }
+
+    files.push(GeneratedFile {
+        relative_path: "src/lib.rs".to_string(),
+        content: emit_lib_rs(app, &ctx, opts),
+    });
+    files.push(GeneratedFile {
+        relative_path: "src/main.rs".to_string(),
+        content: emit_main_rs(&crate_id),
+    });
+    files.push(GeneratedFile {
+        relative_path: "PORTING_REPORT.md".to_string(),
+        content: emit_porting_report(app),
+    });
+
+    Ok(GeneratedProject { files })
+}
+
+fn emit_cargo_toml(crate_name: &str, opts: &CodegenOptions) -> String {
+    let runtime_dep = if let Some(path) = &opts.runtime_path {
+        let escaped = escape_rust_string(&path.to_string_lossy());
+        format!("rusty-runtime = {{ path = \"{escaped}\" }}")
+    } else {
+        let version = opts.runtime_version.as_deref().unwrap_or("0.1.0");
+        format!("rusty-runtime = \"{}\"", escape_rust_string(version))
+    };
+
+    format!(
+        "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{runtime_dep}\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\nanyhow = \"1\"\n"
+    )
+}
+
+fn emit_lib_rs(app: &AppIR, ctx: &CodegenCtx, opts: &CodegenOptions) -> String {
+    let title = escape_rust_string(&app.title);
+    let root_call = match ctx.component_sigs.get(&app.root_component) {
+        Some(sig) => match &sig.props_struct_name {
+            None => format!("crate::components::{}(cx)", sig.fn_name),
+            Some(props_name) => {
+                let has_cb = ctx.callback_types.contains(props_name)
+                    || sig
+                        .props
+                        .iter()
+                        .any(|p| matches!(p.ty, rusty_ir::TypeIR::Callback { .. }));
+                if has_cb {
+                    "escape_hatch(\"RootComponent\", \"Root component requires callback props\")"
+                        .to_string()
+                } else {
+                    format!(
+                        "crate::components::{}(cx, {props_name}::default())",
+                        sig.fn_name
+                    )
+                }
+            }
+        },
+        None => "empty()".to_string(),
+    };
+
+    let shaders_mod = if app.shaders.is_empty() {
+        ""
+    } else {
+        "pub mod shaders;\n"
+    };
+
+    format!(
+        "#![allow(dead_code, unused_imports, unused_mut, unused_parens, unused_variables)]\n\npub mod components;\n{shaders_mod}pub mod styles;\npub mod types;\n\nuse rusty_runtime::prelude::*;\n\npub fn build_app_config() -> AppConfig {{\n    AppConfig {{\n        title: \"{title}\".to_string(),\n        width: {},\n        height: {},\n        stylesheet: styles::app_stylesheet(),\n    }}\n}}\n\npub fn root_view(cx: &mut Cx) -> VNode {{\n    {root_call}\n}}\n",
+        opts.window_width, opts.window_height
+    )
+}
+
+fn emit_shaders_rs(shaders: &[ShaderAssetIR]) -> String {
+    let mut out = String::new();
+    for shader in shaders {
+        let const_name = type_ident(&shader.const_name);
+        let raw = rust_raw_string(&shader.wgsl);
+        let name = shader.name.replace(['\r', '\n'], " ");
+        let source = shader.source_file.replace(['\r', '\n'], " ");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "/// Bundled WGSL shader `{name}` from `{source}`.\npub const {const_name}: &str = {raw};\n"
+        ));
+    }
+    out
+}
+
+fn emit_main_rs(crate_id: &str) -> String {
+    format!(
+        "fn main() -> anyhow::Result<()> {{\n    rusty_runtime::launch_app({crate_id}::build_app_config(), {crate_id}::root_view)\n}}\n"
+    )
+}

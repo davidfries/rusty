@@ -1,0 +1,973 @@
+use std::collections::HashSet;
+
+use rusty_ir::{
+    ArrowBody, AttrValue, Canvas3DNode, ElementNode, EventBinding, EventKind, ExprIR, GeometryIR,
+    MaterialIR, SceneNodeIR, TypeIR, Vec3IR, ViewNodeIR, WgslCanvasNode,
+};
+
+use crate::emit_expr::{
+    BindingInfo, CodegenCtx, Scope, VarKind, clone_preamble, collect_free_vars_expr,
+    collect_free_vars_stmts, collect_free_vars_view, emit_bool_expr, emit_expr, emit_expr_as_str,
+    emit_expr_owned, emit_stmts, find_reassigned_locals, infer_expr_type, wrap_optional_value,
+};
+use crate::emit_style::{dynamic_style_field, emit_color, emit_style_expr};
+use crate::util::{escape_rust_string, format_f32, indent, var_ident};
+
+/// Emit a [`ViewNodeIR`] tree as a valid Rust expression evaluating to `VNode`.
+pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usize) -> String {
+    let pad = indent(depth);
+    match node {
+        ViewNodeIR::Element(el) => emit_element(el, ctx, scope, depth),
+        ViewNodeIR::Text(s) => format!("{pad}text(\"{}\")", escape_rust_string(s)),
+        ViewNodeIR::ExprText(e) => {
+            format!("{pad}text(format!(\"{{}}\", {}))", emit_expr(e, ctx, scope))
+        }
+        ViewNodeIR::ComponentCall {
+            name,
+            props,
+            children,
+            key,
+        } => emit_component_call(name, props, children, key.as_ref(), ctx, scope, depth),
+        ViewNodeIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            let cond = emit_bool_expr(test, ctx, scope);
+            let cons = emit_view(consequent, ctx, scope, depth + 1);
+            let alt = alternate
+                .as_deref()
+                .map(|a| emit_view(a, ctx, scope, depth + 1))
+                .unwrap_or_else(|| format!("{}empty()", indent(depth + 1)));
+            format!("{pad}if {cond} {{\n{cons}\n{pad}}} else {{\n{alt}\n{pad}}}")
+        }
+        ViewNodeIR::List {
+            iterable,
+            item_var,
+            index_var,
+            key_expr,
+            item_view,
+        } => emit_list(
+            iterable,
+            item_var,
+            index_var.as_deref(),
+            key_expr.as_ref(),
+            item_view,
+            ctx,
+            scope,
+            depth,
+        ),
+        ViewNodeIR::Fragment(children) => {
+            if children.is_empty() {
+                format!("{pad}empty()")
+            } else {
+                let items = children
+                    .iter()
+                    .map(|c| emit_view(c, ctx, scope, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",\n");
+                format!("{pad}fragment(vec![\n{items},\n{pad}])")
+            }
+        }
+        ViewNodeIR::Router { children } => {
+            let items = children
+                .iter()
+                .map(|c| emit_view(c, ctx, scope, depth + 1))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            format!("{pad}router(vec![\n{items},\n{pad}])")
+        }
+        ViewNodeIR::Routes { routes } => {
+            let items = routes
+                .iter()
+                .map(|r| {
+                    let r_pad = indent(depth + 1);
+                    let path = escape_rust_string(&r.path);
+                    let free = collect_free_vars_view(&r.element, ctx, scope, &HashSet::new());
+                    let clones = clone_preamble(&free, scope);
+                    let body = emit_view(&r.element, ctx, scope, depth + 2);
+                    if clones.is_empty() {
+                        format!("{r_pad}route(\"{path}\", move |cx| {{\n{body}\n{r_pad}}})")
+                    } else {
+                        let clone_lines = clones
+                            .iter()
+                            .map(|c| format!("{}{c}", indent(depth + 2)))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let body_pad = indent(depth + 2);
+                        format!(
+                            "{r_pad}route(\"{path}\", {{\n{clone_lines}\n{body_pad}move |cx| {{\n{body}\n{body_pad}}}\n{r_pad}}})"
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",\n");
+            format!("{pad}routes(cx, vec![\n{items},\n{pad}])")
+        }
+        ViewNodeIR::Link {
+            to,
+            style,
+            dynamic_class,
+            children,
+        } => {
+            let to_str = emit_expr_as_str(to, ctx, scope);
+            let style_expr = emit_container_style("a", style, dynamic_class.as_ref(), ctx, scope);
+            if children.is_empty() {
+                format!("{pad}link(cx, {to_str}, {style_expr}, vec![])")
+            } else {
+                let items = children
+                    .iter()
+                    .map(|c| emit_view(c, ctx, scope, depth + 1))
+                    .collect::<Vec<_>>()
+                    .join(",\n");
+                format!("{pad}link(cx, {to_str}, {style_expr}, vec![\n{items},\n{pad}])")
+            }
+        }
+        ViewNodeIR::EscapeHatch {
+            label,
+            rust_code,
+            fallback_note,
+        } => {
+            if let Some(code) = rust_code.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!(
+                    "{pad}{{ /* escape hatch: {} */ {code} }}",
+                    escape_rust_string(label)
+                )
+            } else {
+                format!(
+                    "{pad}escape_hatch(\"{}\", \"{}\")",
+                    escape_rust_string(label),
+                    escape_rust_string(fallback_note)
+                )
+            }
+        }
+        ViewNodeIR::Canvas3D(node) => emit_canvas_3d(node, ctx, scope, depth),
+        ViewNodeIR::WgslCanvas(node) => emit_wgsl_canvas(node, ctx, scope, depth),
+        ViewNodeIR::Empty => format!("{pad}empty()"),
+    }
+}
+
+fn emit_container_style(
+    tag: &str,
+    style: &rusty_style::NativeStyle,
+    dynamic_class: Option<&ExprIR>,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    let base_style = emit_style_expr(style);
+    if let Some(dc) = dynamic_class {
+        let dc_str = emit_expr_as_str(dc, ctx, scope);
+        if style.is_default() {
+            format!("cx.style_classes(\"{tag}\", {dc_str})")
+        } else {
+            format!("{base_style}.merge(&cx.style_classes(\"{tag}\", {dc_str}))")
+        }
+    } else {
+        base_style
+    }
+}
+
+fn emit_f32_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    format!("(({}) as f32)", emit_expr(expr, ctx, scope))
+}
+
+fn emit_f32_arg(
+    args: &[ExprIR],
+    idx: usize,
+    default: f32,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    args.get(idx)
+        .map(|e| emit_f32_expr(e, ctx, scope))
+        .unwrap_or_else(|| format_f32(default))
+}
+
+fn emit_u32_arg(
+    args: &[ExprIR],
+    idx: usize,
+    default: u32,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    args.get(idx)
+        .map(|e| format!("(({}) as u32)", emit_expr(e, ctx, scope)))
+        .unwrap_or_else(|| format!("{default}_u32"))
+}
+
+fn emit_vec3(vec: Option<&Vec3IR>, default: [f32; 3], ctx: &CodegenCtx, scope: &Scope) -> String {
+    if let Some(v) = vec {
+        format!(
+            "[{}, {}, {}]",
+            emit_f32_expr(&v.x, ctx, scope),
+            emit_f32_expr(&v.y, ctx, scope),
+            emit_f32_expr(&v.z, ctx, scope),
+        )
+    } else {
+        format!(
+            "[{}, {}, {}]",
+            format_f32(default[0]),
+            format_f32(default[1]),
+            format_f32(default[2]),
+        )
+    }
+}
+
+fn emit_color_expr(expr: Option<&ExprIR>, ctx: &CodegenCtx, scope: &Scope) -> String {
+    match expr {
+        None => "Color::WHITE".to_string(),
+        Some(ExprIR::StringLit(s)) => {
+            format!(
+                "parse_color(\"{}\").unwrap_or(Color::WHITE)",
+                escape_rust_string(s)
+            )
+        }
+        Some(other) => {
+            format!(
+                "parse_color(&format!(\"{{}}\", {})).unwrap_or(Color::WHITE)",
+                emit_expr(other, ctx, scope)
+            )
+        }
+    }
+}
+
+fn emit_uniforms(uniforms: &[(String, ExprIR)], ctx: &CodegenCtx, scope: &Scope) -> String {
+    if uniforms.is_empty() {
+        return "vec![]".to_string();
+    }
+    let items = uniforms
+        .iter()
+        .map(|(name, expr)| {
+            format!(
+                "(\"{}\".to_string(), {})",
+                escape_rust_string(name),
+                emit_f32_expr(expr, ctx, scope)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("vec![{items}]")
+}
+
+fn emit_geometry(geometry: &GeometryIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    match geometry {
+        GeometryIR::Box { args } => format!(
+            "Geometry3D::Box {{ width: {}, height: {}, depth: {} }}",
+            emit_f32_arg(args, 0, 1.0, ctx, scope),
+            emit_f32_arg(args, 1, 1.0, ctx, scope),
+            emit_f32_arg(args, 2, 1.0, ctx, scope),
+        ),
+        GeometryIR::Sphere { args } => format!(
+            "Geometry3D::Sphere {{ radius: {}, width_segments: {}, height_segments: {} }}",
+            emit_f32_arg(args, 0, 1.0, ctx, scope),
+            emit_u32_arg(args, 1, 24, ctx, scope),
+            emit_u32_arg(args, 2, 16, ctx, scope),
+        ),
+        GeometryIR::Plane { args } => format!(
+            "Geometry3D::Plane {{ width: {}, height: {} }}",
+            emit_f32_arg(args, 0, 10.0, ctx, scope),
+            emit_f32_arg(args, 1, 10.0, ctx, scope),
+        ),
+        GeometryIR::Torus { args } => format!(
+            "Geometry3D::Torus {{ radius: {}, tube: {}, radial_segments: {}, tubular_segments: {} }}",
+            emit_f32_arg(args, 0, 1.0, ctx, scope),
+            emit_f32_arg(args, 1, 0.35, ctx, scope),
+            emit_u32_arg(args, 2, 16, ctx, scope),
+            emit_u32_arg(args, 3, 48, ctx, scope),
+        ),
+        GeometryIR::Cylinder { args } => format!(
+            "Geometry3D::Cylinder {{ radius_top: {}, radius_bottom: {}, height: {}, radial_segments: {} }}",
+            emit_f32_arg(args, 0, 0.5, ctx, scope),
+            emit_f32_arg(args, 1, 0.5, ctx, scope),
+            emit_f32_arg(args, 2, 1.5, ctx, scope),
+            emit_u32_arg(args, 3, 24, ctx, scope),
+        ),
+    }
+}
+
+fn emit_material(material: &MaterialIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    match material {
+        MaterialIR::Standard {
+            color,
+            roughness,
+            metalness,
+            wireframe,
+        } => format!(
+            "Material3D::Standard {{ color: {}, roughness: {}, metalness: {}, wireframe: {} }}",
+            emit_color_expr(color.as_ref(), ctx, scope),
+            roughness
+                .as_ref()
+                .map(|e| emit_f32_expr(e, ctx, scope))
+                .unwrap_or_else(|| format_f32(0.5)),
+            metalness
+                .as_ref()
+                .map(|e| emit_f32_expr(e, ctx, scope))
+                .unwrap_or_else(|| format_f32(0.1)),
+            wireframe
+                .as_ref()
+                .map(|e| emit_bool_expr(e, ctx, scope))
+                .unwrap_or_else(|| "false".to_string()),
+        ),
+        MaterialIR::Basic { color, wireframe } => format!(
+            "Material3D::Basic {{ color: {}, wireframe: {} }}",
+            emit_color_expr(color.as_ref(), ctx, scope),
+            wireframe
+                .as_ref()
+                .map(|e| emit_bool_expr(e, ctx, scope))
+                .unwrap_or_else(|| "false".to_string()),
+        ),
+        MaterialIR::Shader { wgsl, uniforms } => format!(
+            "Material3D::Shader {{ wgsl: format!(\"{{}}\", {}), uniforms: {} }}",
+            emit_expr(wgsl, ctx, scope),
+            emit_uniforms(uniforms, ctx, scope),
+        ),
+    }
+}
+
+fn emit_scene_node(node: &SceneNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usize) -> String {
+    let pad = indent(depth);
+    match node {
+        SceneNodeIR::AmbientLight { color, intensity } => format!(
+            "{pad}SceneObject::AmbientLight {{ color: {}, intensity: {} }}",
+            emit_color_expr(color.as_ref(), ctx, scope),
+            intensity
+                .as_ref()
+                .map(|e| emit_f32_expr(e, ctx, scope))
+                .unwrap_or_else(|| format_f32(0.5)),
+        ),
+        SceneNodeIR::DirectionalLight {
+            color,
+            intensity,
+            position,
+        } => format!(
+            "{pad}SceneObject::DirectionalLight {{ color: {}, intensity: {}, position: {} }}",
+            emit_color_expr(color.as_ref(), ctx, scope),
+            intensity
+                .as_ref()
+                .map(|e| emit_f32_expr(e, ctx, scope))
+                .unwrap_or_else(|| format_f32(1.0)),
+            emit_vec3(position.as_ref(), [5.0, 8.0, 5.0], ctx, scope),
+        ),
+        SceneNodeIR::PointLight {
+            color,
+            intensity,
+            position,
+        } => format!(
+            "{pad}SceneObject::PointLight {{ color: {}, intensity: {}, position: {} }}",
+            emit_color_expr(color.as_ref(), ctx, scope),
+            intensity
+                .as_ref()
+                .map(|e| emit_f32_expr(e, ctx, scope))
+                .unwrap_or_else(|| format_f32(1.0)),
+            emit_vec3(position.as_ref(), [0.0, 0.0, 0.0], ctx, scope),
+        ),
+        SceneNodeIR::Mesh {
+            geometry,
+            material,
+            position,
+            rotation,
+            scale,
+            spin,
+        } => format!(
+            "{pad}SceneObject::Mesh {{ geometry: {}, material: {}, position: {}, rotation: {}, scale: {}, spin: {} }}",
+            emit_geometry(geometry, ctx, scope),
+            emit_material(material, ctx, scope),
+            emit_vec3(position.as_ref(), [0.0, 0.0, 0.0], ctx, scope),
+            emit_vec3(rotation.as_ref(), [0.0, 0.0, 0.0], ctx, scope),
+            emit_vec3(scale.as_ref(), [1.0, 1.0, 1.0], ctx, scope),
+            emit_vec3(spin.as_ref(), [0.0, 0.0, 0.0], ctx, scope),
+        ),
+        SceneNodeIR::Group {
+            position,
+            rotation,
+            scale,
+            children,
+        } => {
+            let pos = emit_vec3(position.as_ref(), [0.0, 0.0, 0.0], ctx, scope);
+            let rot = emit_vec3(rotation.as_ref(), [0.0, 0.0, 0.0], ctx, scope);
+            let scl = emit_vec3(scale.as_ref(), [1.0, 1.0, 1.0], ctx, scope);
+            if children.is_empty() {
+                format!(
+                    "{pad}SceneObject::Group {{ position: {pos}, rotation: {rot}, scale: {scl}, children: vec![] }}"
+                )
+            } else {
+                let inner_pad = indent(depth + 1);
+                let items = children
+                    .iter()
+                    .map(|c| emit_scene_node(c, ctx, scope, depth + 2))
+                    .collect::<Vec<_>>()
+                    .join(",\n");
+                format!(
+                    "{pad}SceneObject::Group {{\n{inner_pad}position: {pos},\n{inner_pad}rotation: {rot},\n{inner_pad}scale: {scl},\n{inner_pad}children: vec![\n{items},\n{inner_pad}],\n{pad}}}"
+                )
+            }
+        }
+    }
+}
+
+fn emit_canvas_3d(node: &Canvas3DNode, ctx: &CodegenCtx, scope: &Scope, depth: usize) -> String {
+    let pad = indent(depth);
+    let inner_pad = indent(depth + 1);
+    let style_expr = emit_container_style(
+        "canvas",
+        &node.style,
+        node.dynamic_class.as_ref(),
+        ctx,
+        scope,
+    );
+    let fov = node
+        .camera
+        .fov
+        .as_ref()
+        .map(|e| emit_f32_expr(e, ctx, scope))
+        .unwrap_or_else(|| format_f32(50.0));
+    let cam_pos = emit_vec3(node.camera.position.as_ref(), [0.0, 0.0, 5.0], ctx, scope);
+    let cam_target = emit_vec3(node.camera.target.as_ref(), [0.0, 0.0, 0.0], ctx, scope);
+    let bg = node
+        .background
+        .map(emit_color)
+        .unwrap_or_else(|| "Color::BLACK".to_string());
+    let nodes = if node.children.is_empty() {
+        "vec![]".to_string()
+    } else {
+        let items = node
+            .children
+            .iter()
+            .map(|c| emit_scene_node(c, ctx, scope, depth + 2))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        format!("vec![\n{items},\n{inner_pad}]")
+    };
+    format!(
+        "{pad}canvas_3d(\n{inner_pad}{style_expr},\n{inner_pad}Scene3D {{\n{inner_pad}    camera: Camera3D {{ fov_deg: {fov}, position: {cam_pos}, target: {cam_target} }},\n{inner_pad}    background: {bg},\n{inner_pad}    orbit_controls: {},\n{inner_pad}    nodes: {nodes},\n{inner_pad}}},\n{pad})",
+        node.orbit_controls
+    )
+}
+
+fn emit_wgsl_canvas(
+    node: &WgslCanvasNode,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    depth: usize,
+) -> String {
+    let pad = indent(depth);
+    let inner_pad = indent(depth + 1);
+    let style_expr = emit_container_style(
+        "canvas",
+        &node.style,
+        node.dynamic_class.as_ref(),
+        ctx,
+        scope,
+    );
+    let wgsl = emit_expr(&node.wgsl, ctx, scope);
+    let vertex = escape_rust_string(&node.vertex_entry);
+    let fragment = escape_rust_string(&node.fragment_entry);
+    let uniforms = emit_uniforms(&node.uniforms, ctx, scope);
+    format!(
+        "{pad}wgsl_canvas(\n{inner_pad}{style_expr},\n{inner_pad}WgslProgram {{\n{inner_pad}    wgsl: format!(\"{{}}\", {wgsl}),\n{inner_pad}    vertex_entry: \"{vertex}\".to_string(),\n{inner_pad}    fragment_entry: \"{fragment}\".to_string(),\n{inner_pad}    uniforms: {uniforms},\n{inner_pad}}},\n{pad})"
+    )
+}
+
+fn emit_element(el: &ElementNode, ctx: &CodegenCtx, scope: &Scope, depth: usize) -> String {
+    let pad = indent(depth);
+    let inner_pad = indent(depth + 1);
+    let mut lines = vec![format!("{pad}el(\"{}\")", escape_rust_string(&el.tag))];
+
+    if !el.style.is_default() {
+        lines.push(format!("{inner_pad}.style({})", emit_style_expr(&el.style)));
+    }
+
+    if let Some(dc) = &el.dynamic_class {
+        let dc_str = emit_expr_as_str(dc, ctx, scope);
+        lines.push(format!(
+            "{inner_pad}.merge_style(cx.style_classes(\"{}\", {dc_str}))",
+            escape_rust_string(&el.tag)
+        ));
+    }
+
+    let mut dyn_style_fields = Vec::new();
+    let mut dyn_style_comments = Vec::new();
+    for (prop, val) in &el.dynamic_style {
+        let val_code = emit_expr(val, ctx, scope);
+        if let Some(field) = dynamic_style_field(prop, &val_code) {
+            dyn_style_fields.push(field);
+        } else {
+            dyn_style_comments.push(format!("{prop}: {val_code}"));
+        }
+    }
+    if !dyn_style_fields.is_empty() {
+        lines.push(format!(
+            "{inner_pad}.merge_style(NativeStyle {{ {}, ..NativeStyle::default() }})",
+            dyn_style_fields.join(", ")
+        ));
+    }
+    if !dyn_style_comments.is_empty() {
+        lines.push(format!(
+            "{inner_pad}// dynamic style fallback: {}",
+            dyn_style_comments.join(", ")
+        ));
+    }
+
+    if let Some(key) = &el.key {
+        let key_expr = emit_expr(key, ctx, scope);
+        lines.push(format!(
+            "{inner_pad}.key(format!(\"{{}}\", {key_expr}).as_str())"
+        ));
+    }
+
+    for (attr_name, attr_val) in &el.attrs {
+        lines.push(format!(
+            "{inner_pad}{}",
+            emit_attr(attr_name, attr_val, ctx, scope)
+        ));
+    }
+
+    for ev in &el.events {
+        lines.push(format!(
+            "{inner_pad}{}",
+            emit_event(ev, ctx, scope, depth + 1)
+        ));
+    }
+
+    if !el.children.is_empty() {
+        let children_code = el
+            .children
+            .iter()
+            .map(|c| emit_view(c, ctx, scope, depth + 2))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        lines.push(format!(
+            "{inner_pad}.children(vec![\n{children_code},\n{inner_pad}])"
+        ));
+    }
+
+    lines.push(format!("{inner_pad}.build()"));
+    lines.join("\n")
+}
+
+fn emit_attr(name: &str, value: &AttrValue, ctx: &CodegenCtx, scope: &Scope) -> String {
+    match name {
+        "value" => match value {
+            AttrValue::Static(s) => format!(".value(\"{}\")", escape_rust_string(s)),
+            AttrValue::Dynamic(e) => format!(".value({})", emit_expr_as_str(e, ctx, scope)),
+            AttrValue::Bool(b) => format!(".value(\"{b}\")"),
+        },
+        "placeholder" => match value {
+            AttrValue::Static(s) => format!(".placeholder(\"{}\")", escape_rust_string(s)),
+            AttrValue::Dynamic(e) => format!(".placeholder({})", emit_expr_as_str(e, ctx, scope)),
+            AttrValue::Bool(b) => format!(".placeholder(\"{b}\")"),
+        },
+        "type" => match value {
+            AttrValue::Static(s) => format!(".input_type(\"{}\")", escape_rust_string(s)),
+            AttrValue::Dynamic(e) => format!(".input_type({})", emit_expr_as_str(e, ctx, scope)),
+            AttrValue::Bool(b) => format!(".input_type(\"{b}\")"),
+        },
+        "disabled" => match value {
+            AttrValue::Bool(b) => format!(".disabled({b})"),
+            AttrValue::Dynamic(e) => format!(".disabled({})", emit_bool_expr(e, ctx, scope)),
+            AttrValue::Static(_) => ".disabled(true)".to_string(),
+        },
+        _ => {
+            let k = escape_rust_string(name);
+            match value {
+                AttrValue::Static(s) => format!(".attr(\"{k}\", \"{}\")", escape_rust_string(s)),
+                AttrValue::Bool(b) => format!(".attr(\"{k}\", \"{b}\")"),
+                AttrValue::Dynamic(e) => {
+                    format!(".attr(\"{k}\", {})", emit_expr_as_str(e, ctx, scope))
+                }
+            }
+        }
+    }
+}
+
+fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) -> String {
+    let builder_method = match ev.event {
+        EventKind::Click => "on_click",
+        EventKind::Submit => "on_submit",
+        EventKind::Change | EventKind::Input => "on_change",
+        EventKind::KeyDown => "on_key_down",
+    };
+    let takes_string = matches!(
+        ev.event,
+        EventKind::Change | EventKind::Input | EventKind::KeyDown
+    );
+    let arg_name = if matches!(ev.event, EventKind::KeyDown) {
+        "__key"
+    } else {
+        "__val"
+    };
+
+    let closure = match &ev.handler {
+        ExprIR::ArrowFn { params, body, .. } => {
+            let mut bound = HashSet::new();
+            let mut inner_scope = scope.child();
+            if takes_string {
+                inner_scope.event_value_var = Some(arg_name.to_string());
+                if let Some(p) = params.first() {
+                    bound.insert(p.name.clone());
+                    bound.insert(var_ident(&p.name));
+                    inner_scope.insert(
+                        p.name.clone(),
+                        BindingInfo {
+                            rust_name: arg_name.to_string(),
+                            kind: VarKind::LambdaParam,
+                            ty: Some(TypeIR::String),
+                            is_fetch_response: false,
+                        },
+                    );
+                }
+            }
+            let free = match body {
+                ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &bound),
+                ArrowBody::Block(stmts) => collect_free_vars_stmts(stmts, ctx, scope, &bound),
+            };
+            let clones = clone_preamble(&free, scope);
+            let body_code = match body {
+                ArrowBody::Expr(e) => format!("{};", emit_expr(e, ctx, &inner_scope)),
+                ArrowBody::Block(stmts) => {
+                    let mutables = find_reassigned_locals(stmts);
+                    emit_stmts(stmts, ctx, &mut inner_scope, &mutables, 0)
+                }
+            };
+            let sig = if takes_string {
+                format!("move |{arg_name}: String|")
+            } else {
+                "move ||".to_string()
+            };
+            if clones.is_empty() {
+                format!("{sig} {{ {body_code} }}")
+            } else {
+                format!("{{ {} {sig} {{ {body_code} }} }}", clones.join(" "))
+            }
+        }
+        ExprIR::Ident(name) => {
+            let rust_name = scope
+                .get(name)
+                .map(|b| b.rust_name.clone())
+                .unwrap_or_else(|| var_ident(name));
+            let call_stmt = if takes_string {
+                format!("{rust_name}.call({arg_name});")
+            } else {
+                format!("{rust_name}.call(());")
+            };
+            let sig = if takes_string {
+                format!("move |{arg_name}: String|")
+            } else {
+                "move ||".to_string()
+            };
+            if scope.get(name).is_some() {
+                format!("{{ let {rust_name} = {rust_name}.clone(); {sig} {{ {call_stmt} }} }}")
+            } else {
+                format!("{sig} {{ {call_stmt} }}")
+            }
+        }
+        other => {
+            let free = collect_free_vars_expr(other, ctx, scope, &HashSet::new());
+            let clones = clone_preamble(&free, scope);
+            let mut inner_scope = scope.child();
+            if takes_string {
+                inner_scope.event_value_var = Some(arg_name.to_string());
+            }
+            let code = emit_expr(other, ctx, &inner_scope);
+            let sig = if takes_string {
+                format!("move |{arg_name}: String|")
+            } else {
+                "move ||".to_string()
+            };
+            if clones.is_empty() {
+                format!("{sig} {{ {code}; }}")
+            } else {
+                format!("{{ {} {sig} {{ {code}; }} }}", clones.join(" "))
+            }
+        }
+    };
+
+    let _ = depth;
+    format!(".{builder_method}({closure})")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_list(
+    iterable: &ExprIR,
+    item_var: &str,
+    index_var: Option<&str>,
+    key_expr: Option<&ExprIR>,
+    item_view: &ViewNodeIR,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    depth: usize,
+) -> String {
+    let pad = indent(depth);
+    let inner_pad = indent(depth + 1);
+    let iter_expr = emit_expr(iterable, ctx, scope);
+    let elem_ty = match infer_expr_type(iterable, ctx, scope) {
+        Some(TypeIR::Array(inner)) => Some(*inner),
+        _ => None,
+    };
+
+    let mut inner_scope = scope.child();
+    let item_rust = var_ident(item_var);
+    inner_scope.insert(
+        item_var.to_string(),
+        BindingInfo {
+            rust_name: item_rust.clone(),
+            kind: VarKind::Local,
+            ty: elem_ty,
+            is_fetch_response: false,
+        },
+    );
+
+    let idx_binding = if let Some(idx_name) = index_var {
+        let idx_rust = var_ident(idx_name);
+        inner_scope.insert(
+            idx_name.to_string(),
+            BindingInfo {
+                rust_name: idx_rust.clone(),
+                kind: VarKind::Local,
+                ty: Some(TypeIR::Number),
+                is_fetch_response: false,
+            },
+        );
+        Some(idx_rust)
+    } else {
+        None
+    };
+
+    let idx_param = if idx_binding.is_some() {
+        "__idx"
+    } else {
+        "_idx"
+    };
+
+    // Forward list key into ComponentCall when the item view doesn't already carry its own key.
+    let body_view =
+        if let (Some(k), ViewNodeIR::ComponentCall { key: None, .. }) = (key_expr, item_view) {
+            let mut cloned = item_view.clone();
+            if let ViewNodeIR::ComponentCall { key, .. } = &mut cloned {
+                *key = Some(k.clone());
+            }
+            emit_view(&cloned, ctx, &inner_scope, depth + 2)
+        } else if let Some(k) = key_expr {
+            let k_code = emit_expr(k, ctx, &inner_scope);
+            let view_code = emit_view(item_view, ctx, &inner_scope, depth + 3);
+            format!(
+                "{}cx.component(&format!(\"item:{{}}\", {k_code}), |cx| {{\n{view_code}\n{}}})",
+                indent(depth + 2),
+                indent(depth + 2)
+            )
+        } else {
+            emit_view(item_view, ctx, &inner_scope, depth + 2)
+        };
+
+    let mut setup_lines = vec![format!(
+        "{}let {item_rust} = __{item_rust}.clone();",
+        indent(depth + 2)
+    )];
+    if let Some(idx_rust) = idx_binding {
+        setup_lines.push(format!(
+            "{}let {idx_rust} = __idx as f64;",
+            indent(depth + 2)
+        ));
+    }
+
+    format!(
+        "{pad}fragment(\n{inner_pad}{iter_expr}.iter().enumerate().map(|({idx_param}, __{item_rust})| {{\n{}\n{body_view}\n{inner_pad}}}).collect::<Vec<VNode>>(),\n{pad})",
+        setup_lines.join("\n")
+    )
+}
+
+fn emit_component_call(
+    name: &str,
+    props: &[(String, ExprIR)],
+    children: &[ViewNodeIR],
+    key: Option<&ExprIR>,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    depth: usize,
+) -> String {
+    let pad = indent(depth);
+    let Some(sig) = ctx.component_sigs.get(name) else {
+        return format!(
+            "{pad}escape_hatch(\"{}\", \"Component not found in IR\")",
+            escape_rust_string(name)
+        );
+    };
+
+    let call_expr = if let Some(props_struct) = &sig.props_struct_name {
+        let mut emitted_fields = Vec::new();
+        let mut provided = HashSet::new();
+
+        for (js_name, expr) in props {
+            let prop_info = sig
+                .props
+                .iter()
+                .find(|p| p.js_name == *js_name || p.rust_name == *js_name);
+            let Some(info) = prop_info else {
+                continue;
+            };
+            provided.insert(info.rust_name.clone());
+
+            let val_code = emit_prop_value(expr, &info.ty, info.optional, ctx, scope);
+            emitted_fields.push(format!("{}: {val_code}", info.rust_name));
+        }
+
+        for info in &sig.props {
+            if provided.contains(&info.rust_name) {
+                continue;
+            }
+            if info.optional {
+                emitted_fields.push(format!("{}: None", info.rust_name));
+            } else {
+                let default_expr = info
+                    .default_value
+                    .as_ref()
+                    .map(|d| emit_expr_owned(d, ctx, scope))
+                    .unwrap_or_else(|| "Default::default()".to_string());
+                emitted_fields.push(format!("{}: {default_expr}", info.rust_name));
+            }
+        }
+
+        let _ = children;
+        format!(
+            "crate::components::{}(cx, {props_struct} {{ {} }})",
+            sig.fn_name,
+            emitted_fields.join(", ")
+        )
+    } else {
+        format!("crate::components::{}(cx)", sig.fn_name)
+    };
+
+    if let Some(k) = key {
+        let k_code = emit_expr(k, ctx, scope);
+        format!(
+            "{pad}cx.component(&format!(\"{}:{{}}\", {k_code}), |cx| {call_expr})",
+            escape_rust_string(name)
+        )
+    } else {
+        format!(
+            "{pad}cx.component(\"{}\", |cx| {call_expr})",
+            escape_rust_string(name)
+        )
+    }
+}
+
+fn emit_prop_value(
+    expr: &ExprIR,
+    ty: &TypeIR,
+    optional: bool,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    let raw = if matches!(ty, TypeIR::Callback { .. }) {
+        emit_callback_prop_value(expr, ty, ctx, scope)
+    } else {
+        let prop_scope = scope.with_expected_type(Some(ty.clone()));
+        emit_expr_owned(expr, ctx, &prop_scope)
+    };
+    wrap_optional_value(expr, raw, optional, ty, ctx, scope)
+}
+
+fn emit_callback_prop_value(expr: &ExprIR, ty: &TypeIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let expected_params = match ty {
+        TypeIR::Callback { params, .. } => params,
+        _ => return emit_expr_owned(expr, ctx, scope),
+    };
+
+    match expr {
+        ExprIR::Ident(name) => {
+            if let Some(binding) = scope.get(name) {
+                match binding.kind {
+                    VarKind::CallbackVar { param_count } | VarKind::Handler { param_count, .. }
+                        if param_count == expected_params.len()
+                            || (param_count == 0 && expected_params.is_empty()) =>
+                    {
+                        return format!("{}.clone()", binding.rust_name);
+                    }
+                    _ => {
+                        let rust_name = &binding.rust_name;
+                        if expected_params.is_empty() {
+                            return format!(
+                                "Callback::new({{ let {rust_name} = {rust_name}.clone(); move |_: ()| {rust_name}.call(()) }})"
+                            );
+                        }
+                        return format!(
+                            "Callback::new({{ let {rust_name} = {rust_name}.clone(); move |__arg| {rust_name}.call(__arg) }})"
+                        );
+                    }
+                }
+            }
+            emit_expr_owned(expr, ctx, scope)
+        }
+        ExprIR::ArrowFn { params, body, .. } => {
+            let mut bound = HashSet::new();
+            let mut inner_scope = scope.child();
+            let param_pat = if expected_params.is_empty() && params.is_empty() {
+                "_: ()".to_string()
+            } else if params.len() == 1 {
+                let p = &params[0];
+                let rp = var_ident(&p.name);
+                bound.insert(p.name.clone());
+                bound.insert(rp.clone());
+                inner_scope.insert(
+                    p.name.clone(),
+                    BindingInfo {
+                        rust_name: rp.clone(),
+                        kind: VarKind::LambdaParam,
+                        ty: p.ty.clone().or_else(|| expected_params.first().cloned()),
+                        is_fetch_response: false,
+                    },
+                );
+                rp
+            } else if params.is_empty() {
+                "_: ()".to_string()
+            } else {
+                let names = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let rp = var_ident(&p.name);
+                        bound.insert(p.name.clone());
+                        bound.insert(rp.clone());
+                        inner_scope.insert(
+                            p.name.clone(),
+                            BindingInfo {
+                                rust_name: rp.clone(),
+                                kind: VarKind::LambdaParam,
+                                ty: p.ty.clone().or_else(|| expected_params.get(i).cloned()),
+                                is_fetch_response: false,
+                            },
+                        );
+                        rp
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({names})")
+            };
+
+            let free = match body {
+                ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &bound),
+                ArrowBody::Block(stmts) => collect_free_vars_stmts(stmts, ctx, scope, &bound),
+            };
+            let clones = clone_preamble(&free, scope);
+            let body_code = match body {
+                ArrowBody::Expr(e) => format!("{};", emit_expr(e, ctx, &inner_scope)),
+                ArrowBody::Block(stmts) => {
+                    let mutables = find_reassigned_locals(stmts);
+                    emit_stmts(stmts, ctx, &mut inner_scope, &mutables, 0)
+                }
+            };
+            if clones.is_empty() {
+                format!("Callback::new(move |{param_pat}| {{ {body_code} }})")
+            } else {
+                format!(
+                    "Callback::new({{ {} move |{param_pat}| {{ {body_code} }} }})",
+                    clones.join(" ")
+                )
+            }
+        }
+        other => format!(
+            "Callback::new(move |_| {{ {}; }})",
+            emit_expr(other, ctx, scope)
+        ),
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "rusty-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "React + TypeScript parser and AST-to-IR frontend powered by oxc"
+
+[dependencies]
+rusty-ir.workspace = true
+rusty-style.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+walkdir.workspace = true
+anyhow.workspace = true

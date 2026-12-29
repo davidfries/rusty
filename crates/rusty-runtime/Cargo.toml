@@ -1,0 +1,24 @@
+[package]
+name = "rusty-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform pure-Rust native UI runtime (taffy + tiny-skia + winit + hooks + router + async HTTP)"
+
+[dependencies]
+rusty-style.workspace = true
+taffy.workspace = true
+winit.workspace = true
+softbuffer.workspace = true
+tiny-skia.workspace = true
+fontdue.workspace = true
+fontdb.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
