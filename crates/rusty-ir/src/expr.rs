@@ -130,7 +130,11 @@ pub enum ExprIR {
     ObjectLit {
         type_hint: Option<String>,
         spread: Option<Box<ExprIR>>,
+        #[serde(default)]
+        extra_spreads: Vec<ExprIR>,
         fields: Vec<ObjectFieldIR>,
+        #[serde(default)]
+        computed_fields: Vec<(ExprIR, ExprIR)>,
     },
     Call {
         callee: Box<ExprIR>,
@@ -167,6 +171,8 @@ pub enum ExprIR {
     EventKey,
     /// Represents `e.stopPropagation()`.
     StopPropagation,
+    /// JSX view expression passed as a prop (e.g. `header={<h2>Title</h2>}`).
+    Jsx(Box<crate::component::ViewNodeIR>),
     /// Inline native Rust expression escape hatch.
     NativeRust(String),
     Unsupported {

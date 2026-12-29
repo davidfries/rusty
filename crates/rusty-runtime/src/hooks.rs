@@ -568,6 +568,17 @@ impl Cx {
         self.use_effect(deps, effect);
     }
 
+    /// Transition hook returning `(is_pending, start_transition)`.
+    /// Runs the transition callback immediately in synchronous native rendering.
+    pub fn use_transition(&mut self) -> (bool, Callback<Arc<dyn Fn() + Send + Sync>>) {
+        (false, Callback::new(|f: Arc<dyn Fn() + Send + Sync>| f()))
+    }
+
+    /// Deferred value hook returning `value` unchanged in synchronous native rendering.
+    pub fn use_deferred_value<T: Clone>(&self, value: T) -> T {
+        value
+    }
+
     /// Provide a scoped context value for `key` while executing `f`.
     pub fn provide_context<T, R>(&mut self, key: &str, value: T, f: impl FnOnce(&mut Cx) -> R) -> R
     where

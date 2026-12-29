@@ -53,9 +53,7 @@ pub fn resolve_element_style_with_id(
                 warnings.push(format!("unknown class: {token}"));
             }
         }
-        if let Some(gradient) = grad.finish() {
-            style.background_gradient = Some(gradient);
-        }
+        grad.apply_to(&mut style);
     }
 
     if let Some(raw_id) = id

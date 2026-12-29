@@ -1,8 +1,9 @@
 use rusty_style::{
     AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint, Color,
-    Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap, FontFamily, FontWeight,
-    GradientStop, GridTrack, JustifyContent, LinearGradient, NativeStyle, Overflow, PointerEvents,
-    Position, TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace, apply_css_property,
+    CssCombinator, CssRule, CssSelectorPart, Cursor, Dimension, Display, Edges, FlexDirection,
+    FlexWrap, FontFamily, FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient,
+    NativeStyle, ObjectFit, Overflow, PointerEvents, Position, PseudoSelector, RadialGradient,
+    TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace, apply_css_property,
     default_tag_style, parse_color, parse_css, parse_dimension, parse_inline_style,
     parse_tailwind_class, parse_tailwind_classes, resolve_element_style,
     resolve_element_style_with_id, tailwind_color,
@@ -205,6 +206,7 @@ fn applies_css_properties_and_shorthands() {
             blur: 6.0,
             spread: -1.0,
             color: Color::rgba(0, 0, 0, 64),
+            inset: false,
         })
     );
     assert_eq!(s.cursor, Some(Cursor::Pointer));
@@ -307,6 +309,32 @@ fn parses_css_stylesheet_with_comments_hover_ids_and_warnings() {
 
     assert_eq!(sheet.warnings.len(), 1);
     assert!(sheet.warnings[0].contains("backdrop-filter"));
+    assert_eq!(sheet.rules.len(), 1);
+    assert_eq!(
+        sheet.rules[0].segments,
+        vec![
+            (
+                CssSelectorPart {
+                    tag: None,
+                    id: None,
+                    classes: vec!["parent".to_string()],
+                    pseudo: None,
+                },
+                Some(CssCombinator::Descendant),
+            ),
+            (
+                CssSelectorPart {
+                    tag: None,
+                    id: None,
+                    classes: vec!["child".to_string()],
+                    pseudo: None,
+                },
+                None,
+            ),
+        ]
+    );
+    assert_eq!(sheet.rules[0].specificity, (0, 2, 0));
+    assert_eq!(sheet.rules[0].style.color, Some(Color::rgb(255, 0, 0)));
 }
 
 #[test]
@@ -670,7 +698,11 @@ fn parses_per_side_borders_radii_gradients_transforms_and_grid_tracks() {
     assert_eq!(tw.disabled.as_ref().and_then(|s| s.opacity), Some(0.5));
     assert_eq!(tw.padding, Edges::all(Dimension::Px(16.0)));
     assert_eq!(tw.background_color, tailwind_color("slate-900"));
-    assert_eq!(tw.hover.as_ref().and_then(|s| s.color), Some(Color::WHITE));
+    assert_eq!(tw.hover, None);
+    assert_eq!(
+        tw.group_hover.as_ref().and_then(|s| s.color),
+        Some(Color::WHITE)
+    );
     assert_eq!(tw.cursor, Some(Cursor::ZoomIn));
 
     let mut css = NativeStyle::new();
@@ -849,4 +881,518 @@ fn resolves_element_style_cascade() {
     assert!(div_warnings.is_empty());
     assert_eq!(div_flex.display, Some(Display::Flex));
     assert_eq!(div_flex.flex_direction, None);
+}
+
+#[test]
+fn parses_multilayer_and_inset_box_shadows() {
+    let mut s = NativeStyle::new();
+    assert!(apply_css_property(
+        &mut s,
+        "box-shadow",
+        "inset 0 2px 4px rgba(0, 0, 0, 0.2), 0 8px 16px -2px rgba(15, 23, 42, 0.5), 1px 1px black inset"
+    ));
+
+    let expected = vec![
+        BoxShadow {
+            offset_x: 0.0,
+            offset_y: 2.0,
+            blur: 4.0,
+            spread: 0.0,
+            color: Color::rgba(0, 0, 0, 51),
+            inset: true,
+        },
+        BoxShadow {
+            offset_x: 0.0,
+            offset_y: 8.0,
+            blur: 16.0,
+            spread: -2.0,
+            color: Color::rgba(15, 23, 42, 128),
+            inset: false,
+        },
+        BoxShadow {
+            offset_x: 1.0,
+            offset_y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: Color::BLACK,
+            inset: true,
+        },
+    ];
+    assert_eq!(s.box_shadow, Some(expected[0]));
+    assert_eq!(s.box_shadows, expected);
+    assert_eq!(s.effective_box_shadows(), expected);
+
+    // Merging a single `box_shadow` override (e.g. `shadow-none`) clears inherited `box_shadows`.
+    let shadow_none = parse_tailwind_class("shadow-none").unwrap();
+    let overridden = s.merge(&shadow_none);
+    assert!(overridden.box_shadows.is_empty());
+    assert_eq!(
+        overridden.effective_box_shadows(),
+        vec![BoxShadow {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: Color::TRANSPARENT,
+            inset: false,
+        }]
+    );
+
+    // Merging an unrelated style preserves `box_shadows`.
+    let unrelated = parse_tailwind_class("p-4").unwrap();
+    assert_eq!(s.merge(&unrelated).effective_box_shadows(), expected);
+
+    // CSS `box-shadow: none` clears `box_shadows` as well.
+    assert!(apply_css_property(&mut s, "box-shadow", "none"));
+    assert!(s.box_shadows.is_empty());
+    assert_eq!(s.effective_box_shadows().len(), 1);
+    assert_eq!(s.effective_box_shadows()[0].color, Color::TRANSPARENT);
+
+    // Tailwind `shadow-inner`
+    let inner = parse_tailwind_class("shadow-inner").unwrap();
+    let expected_inner = BoxShadow {
+        offset_x: 0.0,
+        offset_y: 2.0,
+        blur: 4.0,
+        spread: 0.0,
+        color: Color::rgba(0, 0, 0, 15),
+        inset: true,
+    };
+    assert_eq!(inner.box_shadow, Some(expected_inner));
+    assert_eq!(inner.effective_box_shadows(), vec![expected_inner]);
+}
+
+#[test]
+fn parses_radial_gradients_object_fit_and_overline() {
+    let mut s = NativeStyle::new();
+    assert!(apply_css_property(
+        &mut s,
+        "background",
+        "radial-gradient(circle at center, #0ea5e9 0%, #1e293b 100%)"
+    ));
+    assert_eq!(
+        s.background_radial_gradient,
+        Some(RadialGradient {
+            stops: vec![
+                GradientStop {
+                    color: Color::rgb(14, 165, 233),
+                    position: Some(0.0),
+                },
+                GradientStop {
+                    color: Color::rgb(30, 41, 59),
+                    position: Some(1.0),
+                },
+            ],
+        })
+    );
+
+    let mut s2 = NativeStyle::new();
+    assert!(apply_css_property(
+        &mut s2,
+        "background-image",
+        "radial-gradient(red, blue)"
+    ));
+    assert_eq!(
+        s2.background_radial_gradient,
+        Some(RadialGradient {
+            stops: vec![
+                GradientStop {
+                    color: Color::rgb(255, 0, 0),
+                    position: None,
+                },
+                GradientStop {
+                    color: Color::rgb(0, 0, 255),
+                    position: None,
+                },
+            ],
+        })
+    );
+    assert!(!apply_css_property(
+        &mut s2,
+        "background-image",
+        "radial-gradient(not-a-prelude, red, blue)"
+    ));
+
+    // CSS object-fit and text-decoration overline
+    for (css_val, expected) in [
+        ("fill", ObjectFit::Fill),
+        ("contain", ObjectFit::Contain),
+        ("cover", ObjectFit::Cover),
+        ("none", ObjectFit::None),
+        ("scale-down", ObjectFit::ScaleDown),
+    ] {
+        let mut fit_style = NativeStyle::new();
+        assert!(apply_css_property(&mut fit_style, "object-fit", css_val));
+        assert_eq!(fit_style.object_fit, Some(expected));
+    }
+    assert!(!apply_css_property(
+        &mut NativeStyle::new(),
+        "object-fit",
+        "bogus"
+    ));
+
+    assert!(apply_css_property(
+        &mut s2,
+        "text-decoration-line",
+        "overline"
+    ));
+    assert_eq!(s2.text_decoration_overline, Some(true));
+    assert!(apply_css_property(&mut s2, "text-decoration", "none"));
+    assert_eq!(s2.text_decoration_overline, Some(false));
+
+    // Tailwind bg-radial, object-*, overline, ring-offset-*, divide-*
+    let (tw, unknown) = parse_tailwind_classes(
+        "bg-radial from-sky-500 via-indigo-500 to-purple-600 \
+         overline object-cover object-center \
+         ring-offset-4 ring-offset-slate-900 \
+         divide-x divide-y-2 divide-slate-700",
+    );
+    assert!(unknown.is_empty(), "unexpected unknown: {unknown:?}");
+    assert_eq!(tw.background_gradient, None);
+    assert_eq!(
+        tw.background_radial_gradient,
+        Some(RadialGradient {
+            stops: vec![
+                GradientStop {
+                    color: tailwind_color("sky-500").unwrap(),
+                    position: None,
+                },
+                GradientStop {
+                    color: tailwind_color("indigo-500").unwrap(),
+                    position: None,
+                },
+                GradientStop {
+                    color: tailwind_color("purple-600").unwrap(),
+                    position: None,
+                },
+            ],
+        })
+    );
+    assert_eq!(tw.text_decoration_overline, Some(true));
+    assert_eq!(tw.object_fit, Some(ObjectFit::Cover));
+    assert_eq!(tw.ring_offset_width, Some(4.0));
+    assert_eq!(tw.ring_offset_color, tailwind_color("slate-900"));
+    assert_eq!(tw.divide_x_width, Some(1.0));
+    assert_eq!(tw.divide_y_width, Some(2.0));
+    assert_eq!(tw.divide_color, tailwind_color("slate-700"));
+
+    // Arbitrary bracket widths and all object-fit variants
+    let (tw2, unknown2) = parse_tailwind_classes(
+        "ring-offset-[3px] divide-x-[5px] divide-y-[6px] object-scale-down object-none object-contain object-fill",
+    );
+    assert!(unknown2.is_empty(), "unexpected unknown: {unknown2:?}");
+    assert_eq!(tw2.ring_offset_width, Some(3.0));
+    assert_eq!(tw2.divide_x_width, Some(5.0));
+    assert_eq!(tw2.divide_y_width, Some(6.0));
+    assert_eq!(tw2.object_fit, Some(ObjectFit::Fill));
+    assert_eq!(parse_tailwind_class("object-bogus"), None);
+    assert_eq!(parse_tailwind_class("divide-bogus"), None);
+    assert_eq!(parse_tailwind_class("ring-offset-bogus"), None);
+
+    // Radial gradient assembly also works through resolve_element_style_with_id
+    let (resolved, warnings) = resolve_element_style_with_id(
+        "div",
+        None,
+        Some("bg-radial from-sky-500 to-indigo-500"),
+        &[],
+        None,
+    );
+    assert!(warnings.is_empty());
+    assert!(resolved.background_radial_gradient.is_some());
+}
+
+#[test]
+fn parses_tailwind_group_hover_and_structural_variants() {
+    let (tw, unknown) = parse_tailwind_classes(
+        "group hover:opacity-90 group-hover:text-white \
+         first:pt-0 last:pb-0 odd:bg-slate-800 even:bg-slate-900",
+    );
+    assert!(unknown.is_empty(), "unexpected unknown: {unknown:?}");
+    assert_eq!(tw.group, Some(true));
+    assert_eq!(tw.hover.as_ref().and_then(|s| s.opacity), Some(0.9));
+    assert_eq!(
+        tw.group_hover.as_ref().and_then(|s| s.color),
+        Some(Color::WHITE)
+    );
+    assert_eq!(
+        tw.first_child.as_ref().and_then(|s| s.padding.top),
+        Some(Dimension::Px(0.0))
+    );
+    assert_eq!(
+        tw.last_child.as_ref().and_then(|s| s.padding.bottom),
+        Some(Dimension::Px(0.0))
+    );
+    assert_eq!(
+        tw.odd_child.as_ref().and_then(|s| s.background_color),
+        tailwind_color("slate-800")
+    );
+    assert_eq!(
+        tw.even_child.as_ref().and_then(|s| s.background_color),
+        tailwind_color("slate-900")
+    );
+
+    // Merging combines nested variant slots rather than replacing them wholesale.
+    let extra = parse_tailwind_classes(
+        "group-hover:opacity-50 first:pl-2 last:pr-2 odd:text-white even:text-slate-200",
+    )
+    .0;
+    let merged = tw.merge(&extra);
+    assert_eq!(
+        merged.group_hover.as_ref().and_then(|s| s.color),
+        Some(Color::WHITE)
+    );
+    assert_eq!(
+        merged.group_hover.as_ref().and_then(|s| s.opacity),
+        Some(0.5)
+    );
+    assert_eq!(
+        merged.first_child.as_ref().and_then(|s| s.padding.left),
+        Some(Dimension::Px(8.0))
+    );
+    assert_eq!(
+        merged.last_child.as_ref().and_then(|s| s.padding.right),
+        Some(Dimension::Px(8.0))
+    );
+    assert_eq!(
+        merged.odd_child.as_ref().and_then(|s| s.color),
+        Some(Color::WHITE)
+    );
+    assert_eq!(
+        merged.even_child.as_ref().and_then(|s| s.color),
+        tailwind_color("slate-200")
+    );
+
+    assert_eq!(parse_tailwind_class("group-hover:not-a-class"), None);
+    assert_eq!(parse_tailwind_class("last:not-a-class"), None);
+    assert_eq!(parse_tailwind_class("odd:not-a-class"), None);
+    assert_eq!(parse_tailwind_class("even:not-a-class"), None);
+}
+
+#[test]
+fn parses_compound_combinator_and_structural_css_rules() {
+    let css = r#"
+        .card.active {
+            border-color: #38bdf8;
+        }
+        button.primary {
+            color: white;
+        }
+        .card .title {
+            font-size: 20px;
+        }
+        .nav > a {
+            padding: 8px;
+        }
+        .row:first-child {
+            opacity: 1;
+        }
+        .row:last-child {
+            opacity: 0.5;
+        }
+        .row:nth-child(odd) {
+            background-color: #0f172a;
+        }
+        .row:nth-child(even) {
+            background-color: #1e293b;
+        }
+        tr:nth-child(2n+1) {
+            color: #f8fafc;
+        }
+        tr:nth-child(2n) {
+            color: #cbd5e1;
+        }
+        #hero .panel > p.lead:hover {
+            opacity: 0.8;
+        }
+        @media (min-width: 768px) {
+            .card > .title {
+                font-size: 24px;
+            }
+        }
+        /* Unsupported selectors are ignored safely */
+        .a + .b { color: red; }
+        .a ~ .b { color: red; }
+        input[type="text"] { color: red; }
+        .card::before { color: red; }
+    "#;
+
+    let sheet = parse_css(css);
+    assert!(sheet.warnings.is_empty(), "warnings: {:?}", sheet.warnings);
+    assert_eq!(sheet.rules.len(), 12);
+
+    assert_eq!(
+        sheet.rules[0],
+        CssRule {
+            segments: vec![(
+                CssSelectorPart {
+                    tag: None,
+                    id: None,
+                    classes: vec!["card".to_string(), "active".to_string()],
+                    pseudo: None,
+                },
+                None,
+            )],
+            style: NativeStyle {
+                border_color: Some(Color::rgb(56, 189, 248)),
+                ..NativeStyle::default()
+            },
+            specificity: (0, 2, 0),
+        }
+    );
+    assert_eq!(sheet.rules[1].specificity, (0, 1, 1));
+    assert_eq!(sheet.rules[1].segments[0].0.tag.as_deref(), Some("button"));
+    assert_eq!(sheet.rules[1].segments[0].0.classes, vec!["primary"]);
+
+    assert_eq!(
+        sheet.rules[2].segments[0].1,
+        Some(CssCombinator::Descendant)
+    );
+    assert_eq!(sheet.rules[3].segments[0].1, Some(CssCombinator::Child));
+    assert_eq!(sheet.rules[3].specificity, (0, 1, 1));
+
+    assert_eq!(
+        sheet.rules[4].segments[0].0.pseudo,
+        Some(PseudoSelector::FirstChild)
+    );
+    assert_eq!(
+        sheet.rules[5].segments[0].0.pseudo,
+        Some(PseudoSelector::LastChild)
+    );
+    assert_eq!(
+        sheet.rules[6].segments[0].0.pseudo,
+        Some(PseudoSelector::NthChildOdd)
+    );
+    assert_eq!(
+        sheet.rules[7].segments[0].0.pseudo,
+        Some(PseudoSelector::NthChildEven)
+    );
+    assert_eq!(
+        sheet.rules[8].segments[0].0.pseudo,
+        Some(PseudoSelector::NthChildOdd)
+    );
+    assert_eq!(
+        sheet.rules[9].segments[0].0.pseudo,
+        Some(PseudoSelector::NthChildEven)
+    );
+
+    // #hero .panel > p.lead:hover -> 1 id, 3 classes+pseudo, 1 tag
+    assert_eq!(sheet.rules[10].specificity, (1, 3, 1));
+    assert_eq!(sheet.rules[10].segments[0].0.id.as_deref(), Some("hero"));
+    assert_eq!(
+        sheet.rules[10].segments[0].1,
+        Some(CssCombinator::Descendant)
+    );
+    assert_eq!(sheet.rules[10].segments[1].1, Some(CssCombinator::Child));
+    assert_eq!(
+        sheet.rules[10].segments[2].0.pseudo,
+        Some(PseudoSelector::Hover)
+    );
+
+    // @media-wrapped rule stores style under breakpoint
+    assert_eq!(
+        sheet.rules[11]
+            .style
+            .responsive
+            .get(&Breakpoint::Md)
+            .and_then(|s| s.font_size),
+        Some(24.0)
+    );
+}
+
+#[test]
+fn provides_rich_html_element_default_styles() {
+    for tag in ["table", "thead", "tbody", "tfoot"] {
+        let s = default_tag_style(tag);
+        assert_eq!(s.display, Some(Display::Flex), "{tag}");
+        assert_eq!(s.flex_direction, Some(FlexDirection::Column), "{tag}");
+        assert_eq!(s.width, Some(Dimension::Percent(100.0)), "{tag}");
+    }
+
+    let tr = default_tag_style("tr");
+    assert_eq!(tr.display, Some(Display::Flex));
+    assert_eq!(tr.flex_direction, Some(FlexDirection::Row));
+    assert_eq!(tr.align_items, Some(AlignItems::Center));
+    assert_eq!(tr.width, Some(Dimension::Percent(100.0)));
+
+    let th = default_tag_style("th");
+    assert_eq!(th.display, Some(Display::Flex));
+    assert_eq!(th.flex_grow, Some(1.0));
+    assert_eq!(th.flex_basis, Some(Dimension::Px(0.0)));
+    assert_eq!(th.font_weight, Some(FontWeight::Bold));
+    assert_eq!(
+        th.padding,
+        Edges::xy(Dimension::Px(12.0), Dimension::Px(8.0))
+    );
+
+    let td = default_tag_style("td");
+    assert_eq!(td.display, Some(Display::Flex));
+    assert_eq!(td.flex_grow, Some(1.0));
+    assert_eq!(td.flex_basis, Some(Dimension::Px(0.0)));
+    assert_eq!(td.font_weight, None);
+    assert_eq!(
+        td.padding,
+        Edges::xy(Dimension::Px(12.0), Dimension::Px(8.0))
+    );
+
+    let details = default_tag_style("details");
+    assert_eq!(details.display, Some(Display::Flex));
+    assert_eq!(details.flex_direction, Some(FlexDirection::Column));
+
+    let summary = default_tag_style("summary");
+    assert_eq!(summary.display, Some(Display::Flex));
+    assert_eq!(summary.align_items, Some(AlignItems::Center));
+    assert_eq!(summary.cursor, Some(Cursor::Pointer));
+    assert_eq!(summary.font_weight, Some(FontWeight::SemiBold));
+
+    let dialog = default_tag_style("dialog");
+    assert_eq!(dialog.display, Some(Display::Flex));
+    assert_eq!(dialog.flex_direction, Some(FlexDirection::Column));
+    assert_eq!(dialog.padding, Edges::all(Dimension::Px(20.0)));
+    assert_eq!(dialog.border_radius, Some(12.0));
+    assert_eq!(dialog.background_color, Some(Color::rgb(30, 41, 59)));
+    assert_eq!(dialog.color, Some(Color::WHITE));
+
+    let pre = default_tag_style("pre");
+    assert_eq!(pre.display, Some(Display::Block));
+    assert_eq!(pre.font_family, Some(FontFamily::Mono));
+    assert_eq!(pre.white_space, Some(WhiteSpace::Pre));
+    assert_eq!(pre.padding, Edges::all(Dimension::Px(12.0)));
+    assert_eq!(pre.border_radius, Some(8.0));
+    assert_eq!(pre.background_color, Some(Color::rgb(15, 23, 42)));
+
+    let code = default_tag_style("code");
+    assert_eq!(code.display, Some(Display::Inline));
+    assert_eq!(code.font_family, Some(FontFamily::Mono));
+    assert_eq!(code.font_size, Some(13.0));
+
+    let blockquote = default_tag_style("blockquote");
+    assert_eq!(blockquote.display, Some(Display::Block));
+    assert_eq!(blockquote.padding.left, Some(Dimension::Px(16.0)));
+    assert_eq!(blockquote.padding.top, Some(Dimension::Px(4.0)));
+    assert_eq!(blockquote.padding.bottom, Some(Dimension::Px(4.0)));
+    assert_eq!(blockquote.border_widths.left, Some(4.0));
+    assert_eq!(blockquote.border_color, Some(Color::rgb(100, 116, 139)));
+
+    let hr = default_tag_style("hr");
+    assert_eq!(hr.display, Some(Display::Block));
+    assert_eq!(hr.width, Some(Dimension::Percent(100.0)));
+    assert_eq!(hr.height, Some(Dimension::Px(1.0)));
+    assert_eq!(hr.margin, Edges::xy(Dimension::Px(0.0), Dimension::Px(8.0)));
+
+    let progress = default_tag_style("progress");
+    assert_eq!(progress.display, Some(Display::Block));
+    assert_eq!(progress.width, Some(Dimension::Px(180.0)));
+    assert_eq!(progress.height, Some(Dimension::Px(12.0)));
+    assert_eq!(progress.border_radius, Some(9999.0));
+
+    let select = default_tag_style("select");
+    assert_eq!(select.display, Some(Display::Flex));
+    assert_eq!(select.align_items, Some(AlignItems::Center));
+    assert_eq!(
+        select.padding,
+        Edges::xy(Dimension::Px(10.0), Dimension::Px(6.0))
+    );
+    assert_eq!(select.border_width, Some(1.0));
+    assert_eq!(select.border_radius, Some(6.0));
+    assert_eq!(select.cursor, Some(Cursor::Pointer));
 }

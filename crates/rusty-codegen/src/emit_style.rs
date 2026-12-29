@@ -1,8 +1,9 @@
 use rusty_style::{
     AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint, Color,
     CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap, FontFamily,
-    FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient, NativeStyle, Overflow,
-    PointerEvents, Position, TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace,
+    FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient, NativeStyle, ObjectFit,
+    Overflow, PointerEvents, Position, RadialGradient, TextAlign, TextTransform, Transform2D,
+    Visibility, WhiteSpace,
 };
 
 use crate::util::{format_f32, rust_raw_string};
@@ -148,6 +149,12 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
             emit_linear_gradient(grad)
         ));
     }
+    if let Some(ref grad) = style.background_radial_gradient {
+        fields.push(format!(
+            "background_radial_gradient: Some({})",
+            emit_radial_gradient(grad)
+        ));
+    }
     if let Some(v) = style.color {
         fields.push(format!("color: Some({})", emit_color(v)));
     }
@@ -181,6 +188,21 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(v) = style.ring_color {
         fields.push(format!("ring_color: Some({})", emit_color(v)));
     }
+    if let Some(v) = style.ring_offset_width {
+        fields.push(format!("ring_offset_width: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.ring_offset_color {
+        fields.push(format!("ring_offset_color: Some({})", emit_color(v)));
+    }
+    if let Some(v) = style.divide_x_width {
+        fields.push(format!("divide_x_width: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.divide_y_width {
+        fields.push(format!("divide_y_width: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.divide_color {
+        fields.push(format!("divide_color: Some({})", emit_color(v)));
+    }
     if let Some(v) = style.outline_width {
         fields.push(format!("outline_width: Some({})", format_f32(v)));
     }
@@ -199,11 +221,24 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(v) = style.pointer_events {
         fields.push(format!("pointer_events: Some({})", emit_pointer_events(v)));
     }
+    if let Some(v) = style.object_fit {
+        fields.push(format!("object_fit: Some({})", emit_object_fit(v)));
+    }
     if let Some(v) = style.opacity {
         fields.push(format!("opacity: Some({})", format_f32(v)));
     }
     if let Some(v) = style.box_shadow {
         fields.push(format!("box_shadow: Some({})", emit_box_shadow(v)));
+    }
+    if !style.box_shadows.is_empty() {
+        let shadows = style
+            .box_shadows
+            .iter()
+            .copied()
+            .map(emit_box_shadow)
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(format!("box_shadows: vec![{shadows}]"));
     }
     if let Some(v) = style.cursor {
         fields.push(format!("cursor: Some({})", emit_cursor(v)));
@@ -248,9 +283,21 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(v) = style.text_decoration_underline {
         fields.push(format!("text_decoration_underline: Some({v})"));
     }
+    if let Some(v) = style.text_decoration_overline {
+        fields.push(format!("text_decoration_overline: Some({v})"));
+    }
 
+    if let Some(v) = style.group {
+        fields.push(format!("group: Some({v})"));
+    }
     if let Some(hover) = &style.hover {
         fields.push(format!("hover: Some(Box::new({}))", emit_style_expr(hover)));
+    }
+    if let Some(group_hover) = &style.group_hover {
+        fields.push(format!(
+            "group_hover: Some(Box::new({}))",
+            emit_style_expr(group_hover)
+        ));
     }
     if let Some(focus) = &style.focus {
         fields.push(format!("focus: Some(Box::new({}))", emit_style_expr(focus)));
@@ -265,6 +312,30 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
         fields.push(format!(
             "disabled: Some(Box::new({}))",
             emit_style_expr(disabled)
+        ));
+    }
+    if let Some(first_child) = &style.first_child {
+        fields.push(format!(
+            "first_child: Some(Box::new({}))",
+            emit_style_expr(first_child)
+        ));
+    }
+    if let Some(last_child) = &style.last_child {
+        fields.push(format!(
+            "last_child: Some(Box::new({}))",
+            emit_style_expr(last_child)
+        ));
+    }
+    if let Some(odd_child) = &style.odd_child {
+        fields.push(format!(
+            "odd_child: Some(Box::new({}))",
+            emit_style_expr(odd_child)
+        ));
+    }
+    if let Some(even_child) = &style.even_child {
+        fields.push(format!(
+            "even_child: Some(Box::new({}))",
+            emit_style_expr(even_child)
         ));
     }
     if !style.responsive.is_empty() {
@@ -290,6 +361,7 @@ pub fn emit_styles_rs(stylesheet: &CssStylesheet) -> anyhow::Result<String> {
     if stylesheet.classes.is_empty()
         && stylesheet.tags.is_empty()
         && stylesheet.ids.is_empty()
+        && stylesheet.rules.is_empty()
         && stylesheet.variables.is_empty()
         && stylesheet.warnings.is_empty()
     {
@@ -591,6 +663,16 @@ fn emit_pointer_events(v: PointerEvents) -> &'static str {
     }
 }
 
+fn emit_object_fit(v: ObjectFit) -> &'static str {
+    match v {
+        ObjectFit::Fill => "ObjectFit::Fill",
+        ObjectFit::Contain => "ObjectFit::Contain",
+        ObjectFit::Cover => "ObjectFit::Cover",
+        ObjectFit::None => "ObjectFit::None",
+        ObjectFit::ScaleDown => "ObjectFit::ScaleDown",
+    }
+}
+
 fn emit_border_style(v: BorderStyle) -> &'static str {
     match v {
         BorderStyle::Solid => "BorderStyle::Solid",
@@ -682,6 +764,16 @@ fn emit_linear_gradient(g: &LinearGradient) -> String {
     )
 }
 
+fn emit_radial_gradient(g: &RadialGradient) -> String {
+    let stops = g
+        .stops
+        .iter()
+        .map(emit_gradient_stop)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("RadialGradient {{ stops: vec![{stops}] }}")
+}
+
 fn emit_gradient_stop(s: &GradientStop) -> String {
     let pos = match s.position {
         Some(p) => format!("Some({})", format_f32(p)),
@@ -749,11 +841,12 @@ fn emit_cursor(v: Cursor) -> &'static str {
 
 fn emit_box_shadow(s: BoxShadow) -> String {
     format!(
-        "BoxShadow {{ offset_x: {}, offset_y: {}, blur: {}, spread: {}, color: {} }}",
+        "BoxShadow {{ offset_x: {}, offset_y: {}, blur: {}, spread: {}, color: {}, inset: {} }}",
         format_f32(s.offset_x),
         format_f32(s.offset_y),
         format_f32(s.blur),
         format_f32(s.spread),
         emit_color(s.color),
+        s.inset,
     )
 }

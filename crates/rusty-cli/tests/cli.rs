@@ -463,3 +463,107 @@ export default function App() {
         assert!(out_dir.path().join(rel).is_file(), "missing {rel}");
     }
 }
+
+#[test]
+fn port_round2_css_modules_json_assets_custom_hooks_and_svg_has_zero_warnings() {
+    let app_dir = TempDir::new("round2-src");
+    let out_dir = TempDir::new("round2-out");
+    fs::create_dir_all(app_dir.path().join("src/assets")).expect("create src/assets");
+    fs::write(
+        app_dir.path().join("package.json"),
+        r#"{ "name": "round2-demo", "version": "0.1.0" }"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        app_dir.path().join("src/config.json"),
+        r#"{ "title": "Rusty Studio" }"#,
+    )
+    .expect("write config.json");
+    // Minimal 1x1 PNG bytes
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0xFC,
+        0xCF, 0xC0, 0x50, 0x0F, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xA9, 0x8C, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    fs::write(app_dir.path().join("src/assets/logo.png"), png_bytes).expect("write logo.png");
+    fs::write(
+        app_dir.path().join("src/Card.module.css"),
+        r#"
+.panel { background-image: radial-gradient(circle, #1e293b, #0f172a); box-shadow: 0 4px 12px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.1); }
+.panel > .title { color: #38bdf8; }
+"#,
+    )
+    .expect("write Card.module.css");
+    fs::write(
+        app_dir.path().join("src/App.tsx"),
+        r#"
+import React, { useDeferredValue, useState, useTransition } from "react";
+import styles from "./Card.module.css";
+import config from "./config.json";
+import logo from "./assets/logo.png";
+
+function useCounter(initial: number): number {
+  const [n] = useState(initial);
+  return n;
+}
+
+function Modal({ header, open }: { header: React.ReactNode; open: boolean }) {
+  return <dialog open={open}><div className={styles.panel}>{header}</div></dialog>;
+}
+
+export default function App() {
+  const count = useCounter(5);
+  const [q, setQ] = useState("hi");
+  const dq = useDeferredValue(q);
+  const [pending, startTransition] = useTransition();
+  const attrs = { id: "go-btn", disabled: false };
+  return (
+    <div className="group p-4 space-y-2" onScroll={() => console.log("scroll")}>
+      <img src={logo} className="w-8 h-8 object-cover" />
+      <svg viewBox="0 0 24 24" className="w-5 h-5"><path d="M5 12h14" stroke="currentColor" /></svg>
+      <span className="overline group-hover:text-sky-400">{config.title}: {count} ({dq})</span>
+      <button {...attrs} className={clsx("px-3 py-1", { "opacity-50": pending })} onDoubleClick={() => startTransition(() => setQ("done"))}>Go</button>
+      <progress value="50" max="100" />
+      <details><summary>More</summary><p>Details body</p></details>
+      <Modal header={<h2>Header</h2>} open={false} />
+    </div>
+  );
+}
+"#,
+    )
+    .expect("write App.tsx");
+
+    let check = rusty_bin()
+        .args(["check"])
+        .arg(app_dir.path())
+        .args(["--json", "--strict"])
+        .output()
+        .expect("run check");
+    assert!(
+        check.status.success(),
+        "strict check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let report: PortabilityReport = serde_json::from_slice(&check.stdout).expect("parse json");
+    assert_eq!(report.error_count, 0);
+    assert_eq!(report.warning_count, 0);
+    assert!((report.portability_score - 100.0).abs() < f32::EPSILON);
+
+    let port = rusty_bin()
+        .args(["port"])
+        .arg(app_dir.path())
+        .arg("-o")
+        .arg(out_dir.path())
+        .output()
+        .expect("run port");
+    assert!(
+        port.status.success(),
+        "port failed: {}",
+        String::from_utf8_lossy(&port.stderr)
+    );
+    assert!(out_dir.path().join("assets/logo.png").is_file());
+    assert!(out_dir.path().join("src/helpers.rs").is_file());
+}

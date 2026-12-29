@@ -56,6 +56,7 @@ pub struct GeneratedFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedProject {
     pub files: Vec<GeneratedFile>,
+    pub binary_files: Vec<(String, Vec<u8>)>,
 }
 
 impl GeneratedProject {
@@ -75,6 +76,21 @@ impl GeneratedProject {
             if should_write {
                 fs::write(&dest, &file.content)
                     .with_context(|| format!("writing {}", dest.display()))?;
+            }
+        }
+
+        for (rel_path, bytes) in &self.binary_files {
+            let dest = out_dir.join(rel_path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating directory {}", parent.display()))?;
+            }
+            let should_write = match fs::read(&dest) {
+                Ok(existing) => existing != *bytes,
+                Err(_) => true,
+            };
+            if should_write {
+                fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
             }
         }
 
@@ -201,7 +217,17 @@ pub fn generate_project(app: &AppIR, opts: &CodegenOptions) -> anyhow::Result<Ge
         content: emit_porting_report(app),
     });
 
-    Ok(GeneratedProject { files })
+    let mut binary_files = Vec::with_capacity(app.assets.len());
+    for asset in &app.assets {
+        let bytes = fs::read(&asset.source_path)
+            .with_context(|| format!("reading asset {}", asset.source_path))?;
+        binary_files.push((asset.relative_dest.clone(), bytes));
+    }
+
+    Ok(GeneratedProject {
+        files,
+        binary_files,
+    })
 }
 
 fn emit_cargo_toml(crate_name: &str, opts: &CodegenOptions) -> String {

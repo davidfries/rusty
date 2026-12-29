@@ -408,6 +408,53 @@ impl Breakpoint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RadialGradient {
+    pub stops: Vec<GradientStop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectFit {
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PseudoSelector {
+    Hover,
+    Focus,
+    Active,
+    Disabled,
+    FirstChild,
+    LastChild,
+    NthChildOdd,
+    NthChildEven,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CssCombinator {
+    Descendant,
+    Child,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CssSelectorPart {
+    pub tag: Option<String>,
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    pub pseudo: Option<PseudoSelector>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CssRule {
+    pub segments: Vec<(CssSelectorPart, Option<CssCombinator>)>,
+    pub style: NativeStyle,
+    pub specificity: (u16, u16, u16),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BoxShadow {
     pub offset_x: f32,
@@ -415,6 +462,8 @@ pub struct BoxShadow {
     pub blur: f32,
     pub spread: f32,
     pub color: Color,
+    #[serde(default)]
+    pub inset: bool,
 }
 
 /// Platform-independent native style resolved from CSS, Tailwind, and inline styles.
@@ -473,6 +522,8 @@ pub struct NativeStyle {
     pub background_color: Option<Color>,
     #[serde(default)]
     pub background_gradient: Option<LinearGradient>,
+    #[serde(default)]
+    pub background_radial_gradient: Option<RadialGradient>,
     pub color: Option<Color>,
     pub border_width: Option<f32>,
     #[serde(default)]
@@ -488,6 +539,16 @@ pub struct NativeStyle {
     #[serde(default)]
     pub ring_color: Option<Color>,
     #[serde(default)]
+    pub ring_offset_width: Option<f32>,
+    #[serde(default)]
+    pub ring_offset_color: Option<Color>,
+    #[serde(default)]
+    pub divide_x_width: Option<f32>,
+    #[serde(default)]
+    pub divide_y_width: Option<f32>,
+    #[serde(default)]
+    pub divide_color: Option<Color>,
+    #[serde(default)]
     pub outline_width: Option<f32>,
     #[serde(default)]
     pub outline_color: Option<Color>,
@@ -499,8 +560,12 @@ pub struct NativeStyle {
     pub visibility: Option<Visibility>,
     #[serde(default)]
     pub pointer_events: Option<PointerEvents>,
+    #[serde(default)]
+    pub object_fit: Option<ObjectFit>,
     pub opacity: Option<f32>,
     pub box_shadow: Option<BoxShadow>,
+    #[serde(default)]
+    pub box_shadows: Vec<BoxShadow>,
     pub cursor: Option<Cursor>,
 
     // Typography
@@ -523,15 +588,29 @@ pub struct NativeStyle {
     pub line_clamp: Option<u16>,
     pub text_decoration_line_through: Option<bool>,
     pub text_decoration_underline: Option<bool>,
+    #[serde(default)]
+    pub text_decoration_overline: Option<bool>,
 
     // Interactive state overrides & responsive breakpoints
+    #[serde(default)]
+    pub group: Option<bool>,
     pub hover: Option<Box<NativeStyle>>,
+    #[serde(default)]
+    pub group_hover: Option<Box<NativeStyle>>,
     #[serde(default)]
     pub focus: Option<Box<NativeStyle>>,
     #[serde(default)]
     pub active: Option<Box<NativeStyle>>,
     #[serde(default)]
     pub disabled: Option<Box<NativeStyle>>,
+    #[serde(default)]
+    pub first_child: Option<Box<NativeStyle>>,
+    #[serde(default)]
+    pub last_child: Option<Box<NativeStyle>>,
+    #[serde(default)]
+    pub odd_child: Option<Box<NativeStyle>>,
+    #[serde(default)]
+    pub even_child: Option<Box<NativeStyle>>,
     #[serde(default)]
     pub responsive: BTreeMap<Breakpoint, NativeStyle>,
 }
@@ -610,6 +689,10 @@ impl NativeStyle {
                 .background_gradient
                 .clone()
                 .or_else(|| self.background_gradient.clone()),
+            background_radial_gradient: other
+                .background_radial_gradient
+                .clone()
+                .or_else(|| self.background_radial_gradient.clone()),
             color: other.color.or(self.color),
             border_width: other.border_width.or(self.border_width),
             border_widths: self.border_widths.merge(&other.border_widths),
@@ -619,14 +702,27 @@ impl NativeStyle {
             border_radii: self.border_radii.merge(&other.border_radii),
             ring_width: other.ring_width.or(self.ring_width),
             ring_color: other.ring_color.or(self.ring_color),
+            ring_offset_width: other.ring_offset_width.or(self.ring_offset_width),
+            ring_offset_color: other.ring_offset_color.or(self.ring_offset_color),
+            divide_x_width: other.divide_x_width.or(self.divide_x_width),
+            divide_y_width: other.divide_y_width.or(self.divide_y_width),
+            divide_color: other.divide_color.or(self.divide_color),
             outline_width: other.outline_width.or(self.outline_width),
             outline_color: other.outline_color.or(self.outline_color),
             outline_offset: other.outline_offset.or(self.outline_offset),
             transform: self.transform.merge(&other.transform),
             visibility: other.visibility.or(self.visibility),
             pointer_events: other.pointer_events.or(self.pointer_events),
+            object_fit: other.object_fit.or(self.object_fit),
             opacity: other.opacity.or(self.opacity),
             box_shadow: other.box_shadow.or(self.box_shadow),
+            box_shadows: if !other.box_shadows.is_empty() {
+                other.box_shadows.clone()
+            } else if other.box_shadow.is_some() {
+                Vec::new()
+            } else {
+                self.box_shadows.clone()
+            },
             cursor: other.cursor.or(self.cursor),
             font_size: other.font_size.or(self.font_size),
             font_weight: other.font_weight.or(self.font_weight),
@@ -648,10 +744,19 @@ impl NativeStyle {
             text_decoration_underline: other
                 .text_decoration_underline
                 .or(self.text_decoration_underline),
+            text_decoration_overline: other
+                .text_decoration_overline
+                .or(self.text_decoration_overline),
+            group: other.group.or(self.group),
             hover: merge_opt_box(&self.hover, &other.hover),
+            group_hover: merge_opt_box(&self.group_hover, &other.group_hover),
             focus: merge_opt_box(&self.focus, &other.focus),
             active: merge_opt_box(&self.active, &other.active),
             disabled: merge_opt_box(&self.disabled, &other.disabled),
+            first_child: merge_opt_box(&self.first_child, &other.first_child),
+            last_child: merge_opt_box(&self.last_child, &other.last_child),
+            odd_child: merge_opt_box(&self.odd_child, &other.odd_child),
+            even_child: merge_opt_box(&self.even_child, &other.even_child),
             responsive,
         }
     }
@@ -709,6 +814,16 @@ impl NativeStyle {
         )
     }
 
+    /// Return effective box shadows, preferring `box_shadows` when non-empty and
+    /// otherwise falling back to `box_shadow`.
+    pub fn effective_box_shadows(&self) -> Vec<BoxShadow> {
+        if !self.box_shadows.is_empty() {
+            self.box_shadows.clone()
+        } else {
+            self.box_shadow.into_iter().collect()
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
@@ -724,6 +839,9 @@ pub struct CssStylesheet {
     /// ID selector name (without leading `#`) -> base style
     #[serde(default)]
     pub ids: BTreeMap<String, NativeStyle>,
+    /// Compound, combinator, and structural pseudo-class selector rules
+    #[serde(default)]
+    pub rules: Vec<CssRule>,
     /// CSS custom properties (e.g. `--primary` -> `#3b82f6`)
     #[serde(default)]
     pub variables: BTreeMap<String, String>,

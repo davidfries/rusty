@@ -1,8 +1,9 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusty_ir::{Diagnostic, SourceSpan};
+use rusty_ir::{Diagnostic, SourceSpan, to_snake_case};
 use rusty_style::{CssStylesheet, parse_css};
 use walkdir::{DirEntry, WalkDir};
 
@@ -15,6 +16,8 @@ pub struct ScannedProject {
     pub source_files: Vec<(String, PathBuf)>,
     pub wgsl_files: Vec<(String, String)>,
     pub stylesheet: CssStylesheet,
+    /// Map from CSS Module file path to its original-class -> scoped-class mapping.
+    pub module_css: HashMap<PathBuf, HashMap<String, String>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -68,12 +71,19 @@ pub fn scan_project(project_dir: &Path) -> Result<ScannedProject> {
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut stylesheet = CssStylesheet::default();
+    let mut module_css: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut used_module_prefixes: HashSet<String> = HashSet::new();
     let mut diagnostics = Vec::new();
 
     for (rel, path) in &css_files {
         let css_text = fs::read_to_string(path)
             .with_context(|| format!("reading stylesheet {}", path.display()))?;
-        let parsed = parse_css(&css_text);
+        let mut parsed = parse_css(&css_text);
+        if rel.to_ascii_lowercase().ends_with(".module.css") {
+            let prefix = css_module_prefix(rel, &mut used_module_prefixes);
+            let class_map = scope_css_module(&mut parsed, &prefix);
+            module_css.insert(path.clone(), class_map);
+        }
         merge_stylesheet(&mut stylesheet, parsed, rel, &mut diagnostics);
     }
 
@@ -93,6 +103,7 @@ pub fn scan_project(project_dir: &Path) -> Result<ScannedProject> {
         source_files,
         wgsl_files,
         stylesheet,
+        module_css,
         diagnostics,
     })
 }
@@ -111,6 +122,78 @@ fn relative_posix(root: &Path, path: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn css_module_prefix(rel_path: &str, used_prefixes: &mut HashSet<String>) -> String {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("style.module.css");
+    let stem = file_name
+        .strip_suffix(".module.css")
+        .or_else(|| {
+            let lower = file_name.to_ascii_lowercase();
+            lower
+                .strip_suffix(".module.css")
+                .map(|s| &file_name[..s.len()])
+        })
+        .unwrap_or(file_name);
+    let base_snake = to_snake_case(stem);
+    let base = if base_snake.is_empty() {
+        "style".to_string()
+    } else {
+        base_snake
+    };
+    let candidate = format!("{base}_module__");
+    if used_prefixes.insert(candidate.clone()) {
+        return candidate;
+    }
+
+    let full_no_ext = rel_path
+        .strip_suffix(".module.css")
+        .or_else(|| {
+            let lower = rel_path.to_ascii_lowercase();
+            lower
+                .strip_suffix(".module.css")
+                .map(|s| &rel_path[..s.len()])
+        })
+        .unwrap_or(rel_path);
+    let full_snake = to_snake_case(full_no_ext);
+    let mut disambiguated = format!("{full_snake}_module__");
+    let mut idx = 2usize;
+    while !used_prefixes.insert(disambiguated.clone()) {
+        disambiguated = format!("{full_snake}_{idx}_module__");
+        idx += 1;
+    }
+    disambiguated
+}
+
+fn scope_css_module(parsed: &mut CssStylesheet, prefix: &str) -> HashMap<String, String> {
+    let mut class_map = HashMap::new();
+    let old_classes = std::mem::take(&mut parsed.classes);
+    let mut new_classes = BTreeMap::new();
+    for (cls, style) in old_classes {
+        let scoped = class_map
+            .entry(cls.clone())
+            .or_insert_with(|| format!("{prefix}{cls}"))
+            .clone();
+        new_classes.insert(scoped, style);
+    }
+    parsed.classes = new_classes;
+
+    for rule in &mut parsed.rules {
+        for (part, _) in &mut rule.segments {
+            for cls in &mut part.classes {
+                let scoped = class_map
+                    .entry(cls.clone())
+                    .or_insert_with(|| format!("{prefix}{cls}"))
+                    .clone();
+                *cls = scoped;
+            }
+        }
+    }
+
+    class_map
 }
 
 fn merge_stylesheet(
@@ -140,6 +223,7 @@ fn merge_stylesheet(
             .and_modify(|existing| *existing = existing.merge(&style))
             .or_insert(style);
     }
+    target.rules.extend(parsed.rules);
     for (var, val) in parsed.variables {
         target.variables.insert(var, val);
     }

@@ -15,7 +15,7 @@ use rusty_ir::{AppIR, FieldDef, ShaderAssetIR, TypeDef, to_snake_case};
 use rusty_style::CssStylesheet;
 
 pub use lower_component::ParsedModule;
-use lower_component::lower_program_with_shaders;
+use lower_component::{ModuleImportContext, lower_program_with_context};
 use lower_types::{lower_interface_with_extends, lower_type_alias};
 use parser::{SourceFile, parse_ast};
 use scanner::scan_project;
@@ -31,12 +31,14 @@ pub fn parse_source_file(
     let (program, mut parse_diags) = parse_ast(&allocator, &source_file);
     let empty_types = HashMap::new();
     let empty_shaders = HashMap::new();
-    let mut module = lower_program_with_shaders(
+    let empty_css_modules = HashMap::new();
+    let mut import_ctx = ModuleImportContext::new(&empty_shaders, &empty_css_modules, None);
+    let mut module = lower_program_with_context(
         &program,
         &source_file,
         stylesheet,
         &empty_types,
-        &empty_shaders,
+        &mut import_ctx,
     );
     parse_diags.append(&mut module.diagnostics);
     module.diagnostics = parse_diags;
@@ -113,15 +115,30 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
     let mut entry_rendered_root: Option<String> = None;
     let mut fallback_rendered_root: Option<String> = None;
 
+    let mut known_css_modules: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (abs_path, class_map) in scanned.module_css {
+        let rel = abs_path
+            .strip_prefix(project_dir)
+            .unwrap_or(&abs_path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        known_css_modules.insert(rel, class_map);
+    }
+
+    let mut import_ctx =
+        ModuleImportContext::new(&shader_const_names, &known_css_modules, Some(project_dir));
+
     for (source_file, program, parse_diags) in parsed {
         diagnostics.extend(parse_diags);
 
-        let module = lower_program_with_shaders(
+        let module = lower_program_with_context(
             &program,
             source_file,
             &scanned.stylesheet,
             &global_structs,
-            &shader_const_names,
+            &mut import_ctx,
         );
         if source_file.path == scanned.entry_file {
             entry_rendered_root = module.rendered_root.or(entry_rendered_root);
@@ -167,6 +184,7 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         helpers,
         contexts,
         shaders,
+        assets: import_ctx.assets,
         components,
         routes,
         stylesheet: scanned.stylesheet,

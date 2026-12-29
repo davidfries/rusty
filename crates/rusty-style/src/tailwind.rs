@@ -3,13 +3,14 @@ use crate::css::{parse_dimension, parse_grid_tracks, parse_px};
 use crate::types::{
     AlignItems, AlignSelf, BorderStyle, BoxShadow, Breakpoint, Color, Cursor, Dimension, Display,
     Edges, FlexDirection, FlexWrap, FontFamily, FontWeight, GradientStop, GridTrack,
-    JustifyContent, LinearGradient, NativeStyle, Overflow, PointerEvents, Position, TextAlign,
-    TextTransform, Visibility, WhiteSpace,
+    JustifyContent, LinearGradient, NativeStyle, ObjectFit, Overflow, PointerEvents, Position,
+    RadialGradient, TextAlign, TextTransform, Visibility, WhiteSpace,
 };
 
 #[derive(Default)]
 pub(crate) struct GradientBuilder {
     angle_deg: Option<f32>,
+    is_radial: bool,
     from_color: Option<Color>,
     from_pos: Option<f32>,
     via_color: Option<Color>,
@@ -21,10 +22,15 @@ pub(crate) struct GradientBuilder {
 impl GradientBuilder {
     pub(crate) fn consume(&mut self, tok: &str) -> bool {
         let tok = tok.strip_prefix('!').unwrap_or(tok);
+        if tok == "bg-radial" {
+            self.is_radial = true;
+            return true;
+        }
         if let Some(dir) = tok.strip_prefix("bg-gradient-to-")
             && let Some(angle) = tw_gradient_angle(dir)
         {
             self.angle_deg = Some(angle);
+            self.is_radial = false;
             return true;
         }
         if let Some(rest) = tok.strip_prefix("from-") {
@@ -63,8 +69,7 @@ impl GradientBuilder {
         false
     }
 
-    pub(crate) fn finish(self) -> Option<LinearGradient> {
-        let angle_deg = self.angle_deg?;
+    pub(crate) fn apply_to(self, style: &mut NativeStyle) {
         let mut stops = Vec::with_capacity(3);
         if let Some(color) = self.from_color {
             stops.push(GradientStop {
@@ -84,7 +89,14 @@ impl GradientBuilder {
                 position: self.to_pos,
             });
         }
-        (!stops.is_empty()).then_some(LinearGradient { angle_deg, stops })
+        if stops.is_empty() {
+            return;
+        }
+        if self.is_radial {
+            style.background_radial_gradient = Some(RadialGradient { stops });
+        } else if let Some(angle_deg) = self.angle_deg {
+            style.background_gradient = Some(LinearGradient { angle_deg, stops });
+        }
     }
 }
 
@@ -108,8 +120,9 @@ fn parse_gradient_stop_pct(val: &str) -> Option<f32> {
     v.is_finite().then(|| (v / 100.0).clamp(0.0, 1.0))
 }
 
-/// Parse a single Tailwind utility class token (including `!`, `hover:`, `focus:`,
-/// `active:`, `disabled:`, `dark:`, `group-hover:`, and `sm:`..`2xl:` prefixes).
+/// Parse a single Tailwind utility class token (including `!`, `hover:`, `group-hover:`,
+/// `focus:`, `active:`, `disabled:`, `first:`, `last:`, `odd:`, `even:`, `dark:`, and
+/// `sm:`..`2xl:` prefixes).
 pub fn parse_tailwind_class(token: &str) -> Option<NativeStyle> {
     let tok = token.trim();
     if tok.is_empty() {
@@ -120,10 +133,15 @@ pub fn parse_tailwind_class(token: &str) -> Option<NativeStyle> {
         return None;
     }
 
-    if let Some(rest) = tok
-        .strip_prefix("hover:")
-        .or_else(|| tok.strip_prefix("group-hover:"))
-    {
+    if let Some(rest) = tok.strip_prefix("group-hover:") {
+        let inner = parse_tailwind_class(rest)?;
+        return Some(NativeStyle {
+            group_hover: Some(Box::new(inner)),
+            ..Default::default()
+        });
+    }
+
+    if let Some(rest) = tok.strip_prefix("hover:") {
         let inner = parse_tailwind_class(rest)?;
         return Some(NativeStyle {
             hover: Some(Box::new(inner)),
@@ -178,11 +196,41 @@ pub fn parse_tailwind_class(token: &str) -> Option<NativeStyle> {
         }
     }
 
-    for prefix in ["first:", "last:", "odd:", "even:", "placeholder:"] {
-        if let Some(rest) = tok.strip_prefix(prefix) {
-            let _ = parse_tailwind_class(rest)?;
-            return Some(NativeStyle::new());
-        }
+    if let Some(rest) = tok.strip_prefix("first:") {
+        let inner = parse_tailwind_class(rest)?;
+        return Some(NativeStyle {
+            first_child: Some(Box::new(inner)),
+            ..Default::default()
+        });
+    }
+
+    if let Some(rest) = tok.strip_prefix("last:") {
+        let inner = parse_tailwind_class(rest)?;
+        return Some(NativeStyle {
+            last_child: Some(Box::new(inner)),
+            ..Default::default()
+        });
+    }
+
+    if let Some(rest) = tok.strip_prefix("odd:") {
+        let inner = parse_tailwind_class(rest)?;
+        return Some(NativeStyle {
+            odd_child: Some(Box::new(inner)),
+            ..Default::default()
+        });
+    }
+
+    if let Some(rest) = tok.strip_prefix("even:") {
+        let inner = parse_tailwind_class(rest)?;
+        return Some(NativeStyle {
+            even_child: Some(Box::new(inner)),
+            ..Default::default()
+        });
+    }
+
+    if let Some(rest) = tok.strip_prefix("placeholder:") {
+        let _ = parse_tailwind_class(rest)?;
+        return Some(NativeStyle::new());
     }
 
     let mut grad = GradientBuilder::default();
@@ -216,9 +264,7 @@ pub fn parse_tailwind_classes(classes: &str) -> (NativeStyle, Vec<String>) {
         }
     }
 
-    if let Some(gradient) = grad.finish() {
-        style.background_gradient = Some(gradient);
-    }
+    grad.apply_to(&mut style);
 
     (style, unknown)
 }
@@ -388,6 +434,7 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
                 blur: 3.0,
                 spread: 0.0,
                 color: Color::rgba(0, 0, 0, 26),
+                inset: false,
             });
             return true;
         }
@@ -473,17 +520,33 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
             s.text_decoration_underline = Some(true);
             return true;
         }
+        "overline" => {
+            s.text_decoration_overline = Some(true);
+            return true;
+        }
         "no-underline" => {
             s.text_decoration_underline = Some(false);
             s.text_decoration_line_through = Some(false);
+            s.text_decoration_overline = Some(false);
+            return true;
+        }
+
+        // Dividers & group marker
+        "divide-x" => {
+            s.divide_x_width = Some(1.0);
+            return true;
+        }
+        "divide-y" => {
+            s.divide_y_width = Some(1.0);
+            return true;
+        }
+        "group" => {
+            s.group = Some(true);
             return true;
         }
 
         // Harmless non-layout utility tokens
-        "divide-x"
-        | "divide-y"
-        | "transition"
-        | "group"
+        "transition"
         | "peer"
         | "antialiased"
         | "subpixel-antialiased"
@@ -820,8 +883,16 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
 
     // Ring
     if let Some(v) = tok.strip_prefix("ring-") {
-        if v.starts_with("offset-") {
-            return true;
+        if let Some(off) = v.strip_prefix("offset-") {
+            if let Some(w) = parse_tw_ring_width(off) {
+                s.ring_offset_width = Some(w);
+                return true;
+            }
+            if let Some(c) = tw_color(off) {
+                s.ring_offset_color = Some(c);
+                return true;
+            }
+            return false;
         }
         if let Some(w) = parse_tw_ring_width(v) {
             s.ring_width = Some(w);
@@ -868,6 +939,18 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
                     blur: 0.0,
                     spread: 0.0,
                     color: Color::TRANSPARENT,
+                    inset: false,
+                });
+                return true;
+            }
+            "inner" => {
+                s.box_shadow = Some(BoxShadow {
+                    offset_x: 0.0,
+                    offset_y: 2.0,
+                    blur: 4.0,
+                    spread: 0.0,
+                    color: Color::rgba(0, 0, 0, 15),
+                    inset: true,
                 });
                 return true;
             }
@@ -878,6 +961,7 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
                     blur: 2.0,
                     spread: 0.0,
                     color: Color::rgba(0, 0, 0, 13),
+                    inset: false,
                 });
                 return true;
             }
@@ -888,6 +972,7 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
                     blur: 6.0,
                     spread: -1.0,
                     color: Color::rgba(0, 0, 0, 26),
+                    inset: false,
                 });
                 return true;
             }
@@ -898,6 +983,7 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
                     blur: 15.0,
                     spread: -3.0,
                     color: Color::rgba(0, 0, 0, 26),
+                    inset: false,
                 });
                 return true;
             }
@@ -908,6 +994,7 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
                     blur: 25.0,
                     spread: -5.0,
                     color: Color::rgba(0, 0, 0, 26),
+                    inset: false,
                 });
                 return true;
             }
@@ -918,6 +1005,7 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
                     blur: 50.0,
                     spread: -12.0,
                     color: Color::rgba(0, 0, 0, 64),
+                    inset: false,
                 });
                 return true;
             }
@@ -1191,12 +1279,66 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
         return true;
     }
 
-    // Selection, origin, divide, harmless non-layout utility prefixes
+    // Dividers
+    if let Some(v) = tok.strip_prefix("divide-") {
+        if let Some(rest) = v.strip_prefix("x-") {
+            if let Some(w) = parse_tw_border_width(rest) {
+                s.divide_x_width = Some(w);
+                return true;
+            }
+            return rest == "reverse";
+        }
+        if let Some(rest) = v.strip_prefix("y-") {
+            if let Some(w) = parse_tw_border_width(rest) {
+                s.divide_y_width = Some(w);
+                return true;
+            }
+            return rest == "reverse";
+        }
+        if matches!(v, "solid" | "dashed" | "dotted" | "double" | "none") {
+            return true;
+        }
+        if let Some(c) = tw_color(v) {
+            s.divide_color = Some(c);
+            return true;
+        }
+        return false;
+    }
+
+    // Object fit (and position keywords)
+    if let Some(v) = tok.strip_prefix("object-") {
+        match v {
+            "fill" => {
+                s.object_fit = Some(ObjectFit::Fill);
+                return true;
+            }
+            "contain" => {
+                s.object_fit = Some(ObjectFit::Contain);
+                return true;
+            }
+            "cover" => {
+                s.object_fit = Some(ObjectFit::Cover);
+                return true;
+            }
+            "none" => {
+                s.object_fit = Some(ObjectFit::None);
+                return true;
+            }
+            "scale-down" => {
+                s.object_fit = Some(ObjectFit::ScaleDown);
+                return true;
+            }
+            "bottom" | "center" | "left" | "left-bottom" | "left-top" | "right"
+            | "right-bottom" | "right-top" | "top" => return true,
+            _ => return false,
+        }
+    }
+
+    // Selection, origin, harmless non-layout utility prefixes
     if let Some(v) = tok.strip_prefix("select-") {
         return matches!(v, "none" | "text" | "all" | "auto");
     }
     tok.starts_with("origin-")
-        || tok.starts_with("divide-")
         || tok.starts_with("transition-")
         || tok.starts_with("duration-")
         || tok.starts_with("ease-")
@@ -1204,7 +1346,6 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
         || tok.starts_with("animate-")
         || tok.starts_with("backdrop-blur-")
         || tok.starts_with("blur-")
-        || tok.starts_with("object-")
         || tok.starts_with("scroll-")
         || tok.starts_with("snap-")
         || tok.starts_with("touch-")

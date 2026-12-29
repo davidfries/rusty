@@ -21,7 +21,7 @@ pub fn emit_helpers_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
         let fn_name = var_ident(&helper.name);
         let mut scope = Scope::new();
         scope.in_async = helper.is_async;
-        let params = helper
+        let params_str = helper
             .params
             .iter()
             .map(|p| {
@@ -41,6 +41,15 @@ pub fn emit_helpers_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let params = if helper.takes_cx {
+            if params_str.is_empty() {
+                "cx: &mut Cx".to_string()
+            } else {
+                format!("cx: &mut Cx, {params_str}")
+            }
+        } else {
+            params_str
+        };
         let ret_ty = helper
             .return_type
             .as_ref()
@@ -49,12 +58,312 @@ pub fn emit_helpers_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
             .unwrap_or_default();
         let async_kw = if helper.is_async { "async " } else { "" };
         let mutables = find_reassigned_locals(&helper.body);
-        let body = emit_stmts(&helper.body, ctx, &mut scope, &mutables, 1);
+        let body = if helper.takes_cx {
+            emit_custom_hook_body(&helper.body, ctx, &mut scope, &mutables, 1)
+        } else {
+            emit_stmts(&helper.body, ctx, &mut scope, &mutables, 1)
+        };
         sections.push(format!(
             "pub {async_kw}fn {fn_name}({params}){ret_ty} {{\n{body}\n}}"
         ));
     }
     format!("{}\n", sections.join("\n\n"))
+}
+
+fn emit_custom_hook_body(
+    stmts: &[StmtIR],
+    ctx: &CodegenCtx,
+    scope: &mut Scope,
+    mutables: &HashSet<String>,
+    depth: usize,
+) -> String {
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < stmts.len() {
+        if let StmtIR::Let {
+            name: tmp_name,
+            ty,
+            init: ExprIR::Call { callee, args },
+            ..
+        } = &stmts[i]
+            && let ExprIR::Ident(callee_name) = callee.as_ref()
+        {
+            match callee_name.as_str() {
+                "__rusty_hook_use_state" => {
+                    let (state_var, setter_var, consumed) =
+                        consume_tuple_pair(stmts, i, tmp_name, "state", "set_state");
+                    let hook = HookIR::UseState {
+                        state_var,
+                        setter_var,
+                        value_type: ty.clone().unwrap_or(TypeIR::Any),
+                        initial: args.first().cloned().unwrap_or(ExprIR::NullLit),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += consumed;
+                    continue;
+                }
+                "__rusty_hook_use_transition" => {
+                    let (is_pending_var, start_var, consumed) =
+                        consume_tuple_pair(stmts, i, tmp_name, "isPending", "startTransition");
+                    let hook = HookIR::UseTransition {
+                        is_pending_var,
+                        start_var,
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += consumed;
+                    continue;
+                }
+                "__rusty_hook_use_reducer" => {
+                    let (state_var, dispatch_var, consumed) =
+                        consume_tuple_pair(stmts, i, tmp_name, "state", "dispatch");
+                    let hook = HookIR::UseReducer {
+                        state_var,
+                        dispatch_var,
+                        reducer: args.first().cloned().unwrap_or(ExprIR::NullLit),
+                        initial: args.get(1).cloned().unwrap_or(ExprIR::NullLit),
+                        state_type: ty.clone().unwrap_or(TypeIR::Any),
+                        action_type: TypeIR::Any,
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += consumed;
+                    continue;
+                }
+                "__rusty_hook_use_search_params" => {
+                    let params_var = match_tuple_proj(stmts.get(i + 1), tmp_name, "0")
+                        .unwrap_or_else(|| "searchParams".to_string());
+                    let mut consumed = 1;
+                    if match_tuple_proj(stmts.get(i + 1), tmp_name, "0").is_some() {
+                        consumed += 1;
+                    }
+                    let setter_var = match_tuple_proj(stmts.get(i + consumed), tmp_name, "1");
+                    if setter_var.is_some() {
+                        consumed += 1;
+                    }
+                    let hook = HookIR::UseSearchParams {
+                        params_var,
+                        setter_var,
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += consumed;
+                    continue;
+                }
+                "__rusty_hook_use_deferred_value" => {
+                    let hook = HookIR::UseDeferredValue {
+                        var_name: tmp_name.clone(),
+                        value: args.first().cloned().unwrap_or(ExprIR::NullLit),
+                        value_type: ty.clone().unwrap_or(TypeIR::Any),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_ref" => {
+                    let hook = HookIR::UseRef {
+                        var_name: tmp_name.clone(),
+                        value_type: ty.clone().unwrap_or(TypeIR::Any),
+                        initial: args.first().cloned().unwrap_or(ExprIR::NullLit),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_memo" => {
+                    let body = match args.first() {
+                        Some(ExprIR::ArrowFn { body, .. }) => body.clone(),
+                        _ => ArrowBody::Expr(Box::new(ExprIR::NullLit)),
+                    };
+                    let deps = match args.get(1) {
+                        Some(ExprIR::ArrayLit(items)) => items
+                            .iter()
+                            .filter_map(|item| match item {
+                                rusty_ir::SpreadItem::Item(e) => Some(e.clone()),
+                                rusty_ir::SpreadItem::Spread(_) => None,
+                            })
+                            .collect(),
+                        _ => vec![],
+                    };
+                    let hook = HookIR::UseMemo {
+                        var_name: tmp_name.clone(),
+                        value_type: ty.clone().unwrap_or(TypeIR::Any),
+                        body,
+                        deps,
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_callback" => {
+                    let (params, body) = match args.first() {
+                        Some(ExprIR::ArrowFn { params, body, .. }) => {
+                            let stmts = match body {
+                                ArrowBody::Expr(e) => {
+                                    vec![StmtIR::Expr(e.as_ref().clone())]
+                                }
+                                ArrowBody::Block(b) => b.clone(),
+                            };
+                            (params.clone(), stmts)
+                        }
+                        _ => (vec![], vec![]),
+                    };
+                    let deps = match args.get(1) {
+                        Some(ExprIR::ArrayLit(items)) => items
+                            .iter()
+                            .filter_map(|item| match item {
+                                rusty_ir::SpreadItem::Item(e) => Some(e.clone()),
+                                rusty_ir::SpreadItem::Spread(_) => None,
+                            })
+                            .collect(),
+                        _ => vec![],
+                    };
+                    let hook = HookIR::UseCallback {
+                        var_name: tmp_name.clone(),
+                        params,
+                        body,
+                        deps,
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_context" => {
+                    let context_name = match args.first() {
+                        Some(ExprIR::StringLit(s)) => s.clone(),
+                        _ => "Context".to_string(),
+                    };
+                    let hook = HookIR::UseContext {
+                        var_name: tmp_name.clone(),
+                        context_name,
+                        value_type: ty.clone().unwrap_or(TypeIR::Any),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_id" => {
+                    let hook = HookIR::UseId {
+                        var_name: tmp_name.clone(),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_navigate" => {
+                    let hook = HookIR::UseNavigate {
+                        var_name: tmp_name.clone(),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_params" => {
+                    let hook = HookIR::UseParams {
+                        var_name: tmp_name.clone(),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                "__rusty_hook_use_location" => {
+                    let hook = HookIR::UseLocation {
+                        var_name: tmp_name.clone(),
+                    };
+                    lines.push(emit_hook(&hook, ctx, scope, depth));
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        if let StmtIR::Expr(ExprIR::Call { callee, args }) = &stmts[i]
+            && let ExprIR::Ident(callee_name) = callee.as_ref()
+            && matches!(
+                callee_name.as_str(),
+                "__rusty_hook_use_effect" | "__rusty_hook_use_layout_effect"
+            )
+        {
+            let (body, is_async) = match args.first() {
+                Some(ExprIR::ArrowFn {
+                    body: ArrowBody::Block(b),
+                    is_async,
+                    ..
+                }) => (b.clone(), *is_async),
+                _ => (vec![], false),
+            };
+            let deps = args.get(1).and_then(|d| match d {
+                ExprIR::ArrayLit(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(|item| match item {
+                            rusty_ir::SpreadItem::Item(e) => Some(e.clone()),
+                            rusty_ir::SpreadItem::Spread(_) => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            });
+            let hook = if callee_name == "__rusty_hook_use_layout_effect" {
+                HookIR::UseLayoutEffect {
+                    body,
+                    deps,
+                    is_async,
+                }
+            } else {
+                HookIR::UseEffect {
+                    body,
+                    deps,
+                    is_async,
+                }
+            };
+            lines.push(emit_hook(&hook, ctx, scope, depth));
+            i += 1;
+            continue;
+        }
+
+        lines.push(crate::emit_expr::emit_stmt(
+            &stmts[i], ctx, scope, mutables, depth,
+        ));
+        i += 1;
+    }
+    lines.join("\n")
+}
+
+fn match_tuple_proj(stmt: Option<&StmtIR>, tmp_name: &str, field: &str) -> Option<String> {
+    if let Some(StmtIR::Let {
+        name,
+        init: ExprIR::Member { object, property },
+        ..
+    }) = stmt
+        && property == field
+        && matches!(object.as_ref(), ExprIR::Ident(id) if id == tmp_name)
+    {
+        Some(name.clone())
+    } else {
+        None
+    }
+}
+
+fn consume_tuple_pair(
+    stmts: &[StmtIR],
+    idx: usize,
+    tmp_name: &str,
+    default_first: &str,
+    default_second: &str,
+) -> (String, String, usize) {
+    let mut consumed = 1;
+    let first = if let Some(name) = match_tuple_proj(stmts.get(idx + consumed), tmp_name, "0") {
+        consumed += 1;
+        name
+    } else {
+        default_first.to_string()
+    };
+    let second = if let Some(name) = match_tuple_proj(stmts.get(idx + consumed), tmp_name, "1") {
+        consumed += 1;
+        name
+    } else {
+        default_second.to_string()
+    };
+    (first, second, consumed)
 }
 
 /// Emit `src/contexts.rs` providing default value constructors for `createContext` definitions.
@@ -553,6 +862,56 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
             format!(
                 "{pad}let {rust_name}: {rust_ty} = cx.use_context::<{rust_ty}>(\"{ctx_lit}\", {default_expr});"
             )
+        }
+        HookIR::UseTransition {
+            is_pending_var,
+            start_var,
+        } => {
+            let p_rust = var_ident(is_pending_var);
+            let s_rust = var_ident(start_var);
+            scope.insert(
+                is_pending_var.clone(),
+                BindingInfo {
+                    rust_name: p_rust.clone(),
+                    kind: VarKind::State,
+                    ty: Some(TypeIR::Bool),
+                    is_fetch_response: false,
+                },
+            );
+            scope.insert(
+                start_var.clone(),
+                BindingInfo {
+                    rust_name: s_rust.clone(),
+                    kind: VarKind::Transition,
+                    ty: None,
+                    is_fetch_response: false,
+                },
+            );
+            format!("{pad}let ({p_rust}, {s_rust}) = cx.use_transition();")
+        }
+        HookIR::UseDeferredValue {
+            var_name,
+            value,
+            value_type,
+        } => {
+            let rust_name = var_ident(var_name);
+            let init_scope = scope.with_expected_type(Some(value_type.clone()));
+            let val_code = emit_expr_owned(value, ctx, &init_scope);
+            let ty_ann = if matches!(value_type, TypeIR::Any | TypeIR::Void) {
+                String::new()
+            } else {
+                format!(": {}", type_ir_to_rust(value_type))
+            };
+            scope.insert(
+                var_name.clone(),
+                BindingInfo {
+                    rust_name: rust_name.clone(),
+                    kind: VarKind::Local,
+                    ty: Some(value_type.clone()),
+                    is_fetch_response: false,
+                },
+            );
+            format!("{pad}let {rust_name}{ty_ann} = cx.use_deferred_value({val_code});")
         }
         HookIR::UseId { var_name } => {
             let rust_name = var_ident(var_name);

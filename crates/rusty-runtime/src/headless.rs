@@ -4,12 +4,14 @@ use rusty_style::Overflow;
 
 use crate::AppConfig;
 use crate::hooks::{Cx, HookStore};
-use crate::layout::{LayoutTree, compute_layout_with_scroll};
-use crate::platform::collect_hover_transitions;
+use crate::layout::{LayoutTree, compute_layout_with_state, is_bool_attr_open};
+use crate::platform::{collect_hover_transitions, find_ancestor_callback, sanitize_paste_text};
 use crate::renderer::{
     InteractionState, Renderer, SELECT_OPTION_ROW_HEIGHT, SkiaSoftwareRenderer,
-    collect_select_options, effective_checked, format_range_value, is_checkbox_node, is_radio_node,
-    is_range_node, node_screen_origin, parse_range_params, select_dropdown_rect,
+    active_selection_range, char_to_byte_idx, collect_select_options, effective_checked,
+    format_range_value, hit_test_input_caret, is_checkbox_node, is_radio_node, is_range_node,
+    move_textarea_caret_vertical, node_screen_origin, parse_range_params, select_dropdown_rect,
+    update_input_scroll_for_caret,
 };
 use crate::vdom::VNode;
 
@@ -25,6 +27,7 @@ pub struct HeadlessApp {
     scale_factor: f32,
     uncontrolled_values: HashMap<String, String>,
     uncontrolled_checked: HashMap<String, bool>,
+    clipboard: String,
 }
 
 impl HeadlessApp {
@@ -45,6 +48,7 @@ impl HeadlessApp {
             scale_factor: 1.0,
             uncontrolled_values: HashMap::new(),
             uncontrolled_checked: HashMap::new(),
+            clipboard: String::new(),
         };
         app.render();
         app
@@ -63,13 +67,14 @@ impl HeadlessApp {
         }
         let logical_w = (self.renderer.width() as f32 / self.scale_factor).max(1.0);
         let logical_h = (self.renderer.height() as f32 / self.scale_factor).max(1.0);
-        self.tree = compute_layout_with_scroll(
+        self.tree = compute_layout_with_state(
             &vnode,
             logical_w,
             logical_h,
             self.renderer.font_engine(),
             Some(self.store.stylesheet()),
             &self.interaction.node_scrolls,
+            &self.interaction.details_open,
         );
         self.uncontrolled_values.retain(|fk, _| {
             self.tree.nodes.iter().any(|n| {
@@ -87,6 +92,47 @@ impl HeadlessApp {
         self.interaction
             .node_scrolls
             .retain(|fk, _| self.tree.nodes.iter().any(|n| &n.focus_key == fk));
+        self.interaction.input_scroll_x.retain(|fk, _| {
+            self.tree
+                .nodes
+                .iter()
+                .any(|n| n.is_input() && &n.focus_key == fk)
+        });
+        self.interaction.input_scroll_y.retain(|fk, _| {
+            self.tree
+                .nodes
+                .iter()
+                .any(|n| n.is_input() && &n.focus_key == fk)
+        });
+        self.interaction
+            .details_open
+            .retain(|fk, _| self.tree.nodes.iter().any(|n| &n.focus_key == fk));
+        if let Some(ref fk) = self.interaction.focused_key {
+            let max_len = self
+                .tree
+                .nodes
+                .iter()
+                .find(|n| !n.hidden && n.is_input() && &n.focus_key == fk)
+                .map(|n| {
+                    n.input_value
+                        .as_deref()
+                        .or_else(|| self.uncontrolled_values.get(fk).map(String::as_str))
+                        .unwrap_or("")
+                        .chars()
+                        .count()
+                })
+                .unwrap_or(0);
+            if let Some(pos) = self.interaction.caret_pos {
+                self.interaction.caret_pos = Some(pos.min(max_len));
+            }
+            if let Some(anchor) = self.interaction.selection_anchor {
+                self.interaction.selection_anchor = Some(anchor.min(max_len));
+            }
+        } else {
+            self.interaction.caret_pos = None;
+            self.interaction.selection_anchor = None;
+            self.interaction.selection_all = false;
+        }
         if let Some(ref open_key) = self.interaction.open_select_key
             && !self
                 .tree
@@ -158,6 +204,19 @@ impl HeadlessApp {
 
     pub fn current_path(&self) -> String {
         self.store.router().current_path()
+    }
+
+    pub fn clipboard(&self) -> &str {
+        &self.clipboard
+    }
+
+    pub fn set_clipboard(&mut self, text: &str) {
+        self.clipboard = text.to_string();
+    }
+
+    /// Expose the current interaction state for inspection in tests.
+    pub fn interaction_state(&self) -> &InteractionState {
+        &self.interaction
     }
 
     pub fn navigate(&mut self, path: &str) {
@@ -246,15 +305,22 @@ impl HeadlessApp {
                     cur_y
                 };
                 if (next_x - cur_x).abs() > 0.1 || (next_y - cur_y).abs() > 0.1 {
-                    consumed = Some((node.focus_key.clone(), (next_x, next_y)));
+                    consumed = Some((
+                        node.focus_key.clone(),
+                        (next_x, next_y),
+                        node.on_scroll.clone(),
+                    ));
                     break;
                 }
             }
             cur = node.parent;
         }
 
-        if let Some((key, offsets)) = consumed {
+        if let Some((key, offsets, on_scroll)) = consumed {
             self.interaction.node_scrolls.insert(key, offsets);
+            if let Some(cb) = on_scroll {
+                cb(offsets.0, offsets.1);
+            }
             self.render();
             let hit = self.tree.hit_test(x, y, self.interaction.scroll_y);
             self.apply_hover_hit(hit);
@@ -314,6 +380,7 @@ impl HeadlessApp {
             self.interaction.open_select_key = None;
         }
         self.interaction.focused_key = next_focus.clone();
+        self.interaction.selection_anchor = None;
         self.interaction.selection_all = false;
         if let Some(ref fk) = next_focus
             && next_is_input
@@ -428,18 +495,27 @@ impl HeadlessApp {
         }
 
         let hit = self.tree.hit_test(x, y, self.interaction.scroll_y);
+        let mouse_down_cb = find_ancestor_callback(&self.tree, hit, |n| n.on_mouse_down.clone());
+        let mouse_up_cb = find_ancestor_callback(&self.tree, hit, |n| n.on_mouse_up.clone());
+        let has_pointer_cb = mouse_down_cb.is_some() || mouse_up_cb.is_some();
+
         let target = hit.and_then(|id| {
             let mut cur = Some(id);
             while let Some(nid) = cur {
                 let n = &self.tree.nodes[nid];
                 if !n.hidden {
                     let is_select = n.tag() == Some("select");
+                    let is_summary_toggle = n.tag() == Some("summary")
+                        && n.parent
+                            .and_then(|pid| self.tree.nodes.get(pid))
+                            .is_some_and(|p| p.tag() == Some("details"));
                     let is_disabled_control =
                         n.disabled && (n.tag() == Some("button") || n.is_input() || is_select);
                     if is_disabled_control
                         || n.on_click.is_some()
                         || n.is_input()
                         || is_select
+                        || is_summary_toggle
                         || self.tree.should_submit_form(nid)
                         || n.tab_index.is_some_and(|t| t >= 0)
                     {
@@ -450,6 +526,12 @@ impl HeadlessApp {
             }
             None
         });
+        if let Some(cb) = mouse_down_cb {
+            cb();
+        }
+        if let Some(cb) = mouse_up_cb {
+            cb();
+        }
         let Some(target_id) = target else {
             let changed = self.set_focus(None);
             if self.store.is_dirty() {
@@ -457,9 +539,26 @@ impl HeadlessApp {
             } else if changed {
                 self.repaint_only();
             }
+            return has_pointer_cb;
+        };
+        let activated = self.activate_node_at(target_id, Some((x, y)));
+        activated || has_pointer_cb
+    }
+
+    /// Dispatch a double-click at logical coordinates `(x, y)` to the topmost enabled ancestor
+    /// with an `on_double_click` callback.
+    pub fn double_click_at(&mut self, x: f32, y: f32) -> bool {
+        self.interaction.mouse_pos = (x, y);
+        let hit = self.tree.hit_test(x, y, self.interaction.scroll_y);
+        let Some(cb) = find_ancestor_callback(&self.tree, hit, |n| n.on_double_click.clone())
+        else {
             return false;
         };
-        self.activate_node_at(target_id, Some(x))
+        cb();
+        if self.store.is_dirty() {
+            self.render();
+        }
+        true
     }
 
     /// Dispatch a DOM key-up event (e.g. `"Enter"`, `"a"`) to the currently focused element.
@@ -482,11 +581,38 @@ impl HeadlessApp {
         true
     }
 
+    fn sync_input_scroll(&mut self, fk: &str, value: &str, caret: usize) {
+        if let Some(node) = self
+            .tree
+            .nodes
+            .iter()
+            .find(|n| !n.hidden && n.is_input() && n.focus_key == fk)
+        {
+            update_input_scroll_for_caret(
+                self.renderer.font_engine(),
+                node,
+                value,
+                caret,
+                &mut self.interaction,
+            );
+        }
+    }
+
     /// Dispatch a DOM key name (e.g. `"Enter"`, `"Escape"`, `"Tab"`, `"Shift+Tab"`, `"Backspace"`,
     /// `"a"`) to the currently focused element and handle input editing / focus cycling / control
     /// activation.
     pub fn press_key(&mut self, key: &str) -> bool {
         if key == "Shift+Tab" {
+            return self.cycle_focus(true);
+        }
+        self.press_key_with_modifiers(key, false, false)
+    }
+
+    /// Dispatch a DOM key name with explicit `shift` and `ctrl_or_cmd` modifiers for selection
+    /// ranges (`Shift+Arrow*`, `Shift+Home`, `Shift+End`) and clipboard/select-all shortcuts
+    /// (`Ctrl/Cmd+A/C/X/V`).
+    pub fn press_key_with_modifiers(&mut self, key: &str, shift: bool, ctrl_or_cmd: bool) -> bool {
+        if key == "Shift+Tab" || (key == "Tab" && shift) {
             return self.cycle_focus(true);
         }
 
@@ -519,6 +645,7 @@ impl HeadlessApp {
                 None
             };
             Some((
+                node.id,
                 node.on_key_down.clone(),
                 node.on_change.clone(),
                 node.on_change_checked.clone(),
@@ -536,7 +663,7 @@ impl HeadlessApp {
             ))
         });
 
-        if let Some((Some(cb), ..)) = &focused_info {
+        if let Some((_, Some(cb), ..)) = &focused_info {
             cb(key.to_string());
         }
 
@@ -548,6 +675,7 @@ impl HeadlessApp {
             return false;
         };
         let Some((
+            node_id,
             on_key_down_cb,
             on_change_cb,
             on_change_checked_cb,
@@ -621,121 +749,291 @@ impl HeadlessApp {
         } else if is_input {
             let char_len = current_val.chars().count();
             let caret = self.interaction.caret_pos.unwrap_or(char_len).min(char_len);
-            match key {
-                "Escape" => {
-                    self.set_focus(None);
+            self.interaction.caret_pos = Some(caret);
+
+            if ctrl_or_cmd {
+                if key.eq_ignore_ascii_case("a") {
+                    self.interaction.selection_all = true;
+                    self.interaction.selection_anchor = None;
                     handled = true;
-                }
-                "ArrowLeft" => {
-                    self.interaction.caret_pos = Some(caret.saturating_sub(1));
-                    self.interaction.selection_all = false;
-                    handled = true;
-                }
-                "ArrowRight" => {
-                    self.interaction.caret_pos = Some((caret + 1).min(char_len));
-                    self.interaction.selection_all = false;
-                    handled = true;
-                }
-                "Home" => {
-                    self.interaction.caret_pos = Some(0);
-                    self.interaction.selection_all = false;
-                    handled = true;
-                }
-                "End" => {
-                    self.interaction.caret_pos = Some(char_len);
-                    self.interaction.selection_all = false;
-                    handled = true;
-                }
-                "Enter" => {
-                    if is_textarea {
-                        let mut next = current_val;
-                        let byte_idx = next
-                            .char_indices()
-                            .nth(caret)
-                            .map(|(i, _)| i)
-                            .unwrap_or(next.len());
-                        next.insert(byte_idx, '\n');
-                        self.interaction.caret_pos = Some(caret + 1);
-                        if is_uncontrolled {
-                            self.uncontrolled_values.insert(fk, next.clone());
-                        }
-                        if let Some(cb) = on_change_cb {
-                            cb(next);
-                        }
-                    } else if let Some(cb) = on_submit_cb {
-                        cb();
+                } else if key.eq_ignore_ascii_case("c") {
+                    if let Some((s, e)) = active_selection_range(&self.interaction, char_len) {
+                        let sb = char_to_byte_idx(&current_val, s);
+                        let eb = char_to_byte_idx(&current_val, e);
+                        self.clipboard = current_val[sb..eb].to_string();
                     }
                     handled = true;
-                }
-                "Backspace" => {
-                    if caret > 0 {
+                } else if key.eq_ignore_ascii_case("x") {
+                    if let Some((s, e)) = active_selection_range(&self.interaction, char_len) {
                         let mut next = current_val;
-                        let start = next
-                            .char_indices()
-                            .nth(caret - 1)
-                            .map(|(i, _)| i)
-                            .unwrap_or(next.len());
-                        let end = next
-                            .char_indices()
-                            .nth(caret)
-                            .map(|(i, _)| i)
-                            .unwrap_or(next.len());
-                        next.replace_range(start..end, "");
-                        self.interaction.caret_pos = Some(caret - 1);
-                        if is_uncontrolled {
-                            self.uncontrolled_values.insert(fk, next.clone());
-                        }
-                        if let Some(cb) = on_change_cb {
-                            cb(next);
-                        }
-                    }
-                    handled = true;
-                }
-                "Delete" => {
-                    if caret < char_len {
-                        let mut next = current_val;
-                        let start = next
-                            .char_indices()
-                            .nth(caret)
-                            .map(|(i, _)| i)
-                            .unwrap_or(next.len());
-                        let end = next
-                            .char_indices()
-                            .nth(caret + 1)
-                            .map(|(i, _)| i)
-                            .unwrap_or(next.len());
-                        next.replace_range(start..end, "");
-                        self.interaction.caret_pos = Some(caret);
-                        if is_uncontrolled {
-                            self.uncontrolled_values.insert(fk, next.clone());
-                        }
-                        if let Some(cb) = on_change_cb {
-                            cb(next);
-                        }
-                    }
-                    handled = true;
-                }
-                _ => {
-                    let mut chars = key.chars();
-                    if let (Some(ch), None) = (chars.next(), chars.next())
-                        && !ch.is_control()
-                    {
-                        let mut next = current_val;
-                        let byte_idx = next
-                            .char_indices()
-                            .nth(caret)
-                            .map(|(i, _)| i)
-                            .unwrap_or(next.len());
-                        next.insert(byte_idx, ch);
-                        self.interaction.caret_pos = Some(caret + 1);
+                        let sb = char_to_byte_idx(&next, s);
+                        let eb = char_to_byte_idx(&next, e);
+                        self.clipboard = next[sb..eb].to_string();
+                        next.replace_range(sb..eb, "");
+                        self.interaction.selection_anchor = None;
                         self.interaction.selection_all = false;
+                        self.interaction.caret_pos = Some(s);
+                        self.sync_input_scroll(&fk, &next, s);
                         if is_uncontrolled {
                             self.uncontrolled_values.insert(fk, next.clone());
                         }
                         if let Some(cb) = on_change_cb {
                             cb(next);
+                        }
+                    }
+                    handled = true;
+                } else if key.eq_ignore_ascii_case("v") {
+                    let inserted = sanitize_paste_text(&self.clipboard, is_textarea);
+                    if !inserted.is_empty() {
+                        let mut next = current_val;
+                        let inserted_chars = inserted.chars().count();
+                        let next_caret = if let Some((s, e)) =
+                            active_selection_range(&self.interaction, char_len)
+                        {
+                            let sb = char_to_byte_idx(&next, s);
+                            let eb = char_to_byte_idx(&next, e);
+                            next.replace_range(sb..eb, &inserted);
+                            s + inserted_chars
+                        } else {
+                            let byte_idx = char_to_byte_idx(&next, caret);
+                            next.insert_str(byte_idx, &inserted);
+                            caret + inserted_chars
+                        };
+                        self.interaction.selection_anchor = None;
+                        self.interaction.selection_all = false;
+                        self.interaction.caret_pos = Some(next_caret);
+                        self.sync_input_scroll(&fk, &next, next_caret);
+                        if is_uncontrolled {
+                            self.uncontrolled_values.insert(fk, next.clone());
+                        }
+                        if let Some(cb) = on_change_cb {
+                            cb(next);
+                        }
+                    }
+                    handled = true;
+                }
+            } else {
+                let apply_move = |this: &mut Self, next_caret: usize| {
+                    if shift {
+                        if this.interaction.selection_all {
+                            this.interaction.selection_anchor = Some(0);
+                            this.interaction.selection_all = false;
+                        } else if this.interaction.selection_anchor.is_none() {
+                            this.interaction.selection_anchor = Some(caret);
+                        }
+                        if this.interaction.selection_anchor == Some(next_caret) {
+                            this.interaction.selection_anchor = None;
+                        }
+                    } else {
+                        this.interaction.selection_anchor = None;
+                        this.interaction.selection_all = false;
+                    }
+                    this.interaction.caret_pos = Some(next_caret);
+                    this.sync_input_scroll(&fk, &current_val, next_caret);
+                };
+
+                match key {
+                    "Escape" => {
+                        self.set_focus(None);
+                        handled = true;
+                    }
+                    "ArrowLeft" => {
+                        let next_caret = if !shift
+                            && let Some((s, _)) =
+                                active_selection_range(&self.interaction, char_len)
+                        {
+                            s
+                        } else {
+                            caret.saturating_sub(1)
+                        };
+                        apply_move(self, next_caret);
+                        handled = true;
+                    }
+                    "ArrowRight" => {
+                        let next_caret = if !shift
+                            && let Some((_, e)) =
+                                active_selection_range(&self.interaction, char_len)
+                        {
+                            e
+                        } else {
+                            (caret + 1).min(char_len)
+                        };
+                        apply_move(self, next_caret);
+                        handled = true;
+                    }
+                    "ArrowUp" if is_textarea => {
+                        let next_caret = self
+                            .tree
+                            .nodes
+                            .get(node_id)
+                            .map(|node| {
+                                move_textarea_caret_vertical(
+                                    self.renderer.font_engine(),
+                                    node,
+                                    &current_val,
+                                    caret,
+                                    -1,
+                                )
+                            })
+                            .unwrap_or(caret);
+                        apply_move(self, next_caret);
+                        handled = true;
+                    }
+                    "ArrowDown" if is_textarea => {
+                        let next_caret = self
+                            .tree
+                            .nodes
+                            .get(node_id)
+                            .map(|node| {
+                                move_textarea_caret_vertical(
+                                    self.renderer.font_engine(),
+                                    node,
+                                    &current_val,
+                                    caret,
+                                    1,
+                                )
+                            })
+                            .unwrap_or(caret);
+                        apply_move(self, next_caret);
+                        handled = true;
+                    }
+                    "Home" => {
+                        apply_move(self, 0);
+                        handled = true;
+                    }
+                    "End" => {
+                        apply_move(self, char_len);
+                        handled = true;
+                    }
+                    "Enter" => {
+                        if is_textarea {
+                            let mut next = current_val;
+                            let next_caret = if let Some((s, e)) =
+                                active_selection_range(&self.interaction, char_len)
+                            {
+                                let sb = char_to_byte_idx(&next, s);
+                                let eb = char_to_byte_idx(&next, e);
+                                next.replace_range(sb..eb, "\n");
+                                s + 1
+                            } else {
+                                let byte_idx = char_to_byte_idx(&next, caret);
+                                next.insert(byte_idx, '\n');
+                                caret + 1
+                            };
+                            self.interaction.selection_anchor = None;
+                            self.interaction.selection_all = false;
+                            self.interaction.caret_pos = Some(next_caret);
+                            self.sync_input_scroll(&fk, &next, next_caret);
+                            if is_uncontrolled {
+                                self.uncontrolled_values.insert(fk, next.clone());
+                            }
+                            if let Some(cb) = on_change_cb {
+                                cb(next);
+                            }
+                        } else if let Some(cb) = on_submit_cb {
+                            cb();
                         }
                         handled = true;
+                    }
+                    "Backspace" => {
+                        let mut next = current_val;
+                        let mut changed = false;
+                        let next_caret = if let Some((s, e)) =
+                            active_selection_range(&self.interaction, char_len)
+                        {
+                            let sb = char_to_byte_idx(&next, s);
+                            let eb = char_to_byte_idx(&next, e);
+                            next.replace_range(sb..eb, "");
+                            changed = true;
+                            s
+                        } else if caret > 0 {
+                            let start = char_to_byte_idx(&next, caret - 1);
+                            let end = char_to_byte_idx(&next, caret);
+                            next.replace_range(start..end, "");
+                            changed = true;
+                            caret - 1
+                        } else {
+                            caret
+                        };
+                        self.interaction.selection_anchor = None;
+                        self.interaction.selection_all = false;
+                        self.interaction.caret_pos = Some(next_caret);
+                        self.sync_input_scroll(&fk, &next, next_caret);
+                        if changed {
+                            if is_uncontrolled {
+                                self.uncontrolled_values.insert(fk, next.clone());
+                            }
+                            if let Some(cb) = on_change_cb {
+                                cb(next);
+                            }
+                        }
+                        handled = true;
+                    }
+                    "Delete" => {
+                        let mut next = current_val;
+                        let mut changed = false;
+                        let next_caret = if let Some((s, e)) =
+                            active_selection_range(&self.interaction, char_len)
+                        {
+                            let sb = char_to_byte_idx(&next, s);
+                            let eb = char_to_byte_idx(&next, e);
+                            next.replace_range(sb..eb, "");
+                            changed = true;
+                            s
+                        } else if caret < char_len {
+                            let start = char_to_byte_idx(&next, caret);
+                            let end = char_to_byte_idx(&next, caret + 1);
+                            next.replace_range(start..end, "");
+                            changed = true;
+                            caret
+                        } else {
+                            caret
+                        };
+                        self.interaction.selection_anchor = None;
+                        self.interaction.selection_all = false;
+                        self.interaction.caret_pos = Some(next_caret);
+                        self.sync_input_scroll(&fk, &next, next_caret);
+                        if changed {
+                            if is_uncontrolled {
+                                self.uncontrolled_values.insert(fk, next.clone());
+                            }
+                            if let Some(cb) = on_change_cb {
+                                cb(next);
+                            }
+                        }
+                        handled = true;
+                    }
+                    _ => {
+                        let mut chars = key.chars();
+                        if let (Some(ch), None) = (chars.next(), chars.next())
+                            && !ch.is_control()
+                        {
+                            let mut next = current_val;
+                            let inserted = ch.to_string();
+                            let next_caret = if let Some((s, e)) =
+                                active_selection_range(&self.interaction, char_len)
+                            {
+                                let sb = char_to_byte_idx(&next, s);
+                                let eb = char_to_byte_idx(&next, e);
+                                next.replace_range(sb..eb, &inserted);
+                                s + 1
+                            } else {
+                                let byte_idx = char_to_byte_idx(&next, caret);
+                                next.insert(byte_idx, ch);
+                                caret + 1
+                            };
+                            self.interaction.selection_anchor = None;
+                            self.interaction.selection_all = false;
+                            self.interaction.caret_pos = Some(next_caret);
+                            self.sync_input_scroll(&fk, &next, next_caret);
+                            if is_uncontrolled {
+                                self.uncontrolled_values.insert(fk, next.clone());
+                            }
+                            if let Some(cb) = on_change_cb {
+                                cb(next);
+                            }
+                            handled = true;
+                        }
                     }
                 }
             }
@@ -762,8 +1060,8 @@ impl HeadlessApp {
         self.activate_node_at(target_id, None)
     }
 
-    fn activate_node_at(&mut self, target_id: usize, click_x: Option<f32>) -> bool {
-        let (on_click, on_submit, focus_key, control_action) = {
+    fn activate_node_at(&mut self, target_id: usize, click_pos: Option<(f32, f32)>) -> bool {
+        let (on_click, on_submit, focus_key, control_action, summary_toggle, input_caret_click) = {
             let node = &self.tree.nodes[target_id];
             if node.disabled {
                 return false;
@@ -782,6 +1080,52 @@ impl HeadlessApp {
                 || matches!(node.tag(), Some("button" | "a"))
                 || node.tab_index.is_some_and(|t| t >= 0);
             let focus = is_focusable.then(|| node.focus_key.clone());
+            let summary_toggle = if node.tag() == Some("summary") {
+                node.parent
+                    .and_then(|pid| self.tree.nodes.get(pid))
+                    .filter(|p| p.tag() == Some("details"))
+                    .map(|p| {
+                        let cur_open = self
+                            .interaction
+                            .details_open
+                            .get(&p.focus_key)
+                            .copied()
+                            .unwrap_or_else(|| is_bool_attr_open(&p.attrs));
+                        (p.focus_key.clone(), !cur_open)
+                    })
+            } else {
+                None
+            };
+            let input_caret_click = if let Some((x, y)) = click_pos
+                && node.is_input()
+                && !is_checkbox_node(node)
+                && !is_radio_node(node)
+                && !is_range_node(node)
+            {
+                let (sx, sy) = node_screen_origin(&self.tree, target_id, self.interaction.scroll_y);
+                let val = node
+                    .input_value
+                    .as_deref()
+                    .or_else(|| {
+                        self.uncontrolled_values
+                            .get(&node.focus_key)
+                            .map(String::as_str)
+                    })
+                    .unwrap_or("");
+                let caret = hit_test_input_caret(
+                    self.renderer.font_engine(),
+                    node,
+                    val,
+                    sx,
+                    sy,
+                    x,
+                    y,
+                    &self.interaction,
+                );
+                Some((node.focus_key.clone(), caret, val.to_string()))
+            } else {
+                None
+            };
 
             let action = if is_checkbox_node(node) {
                 let cur = effective_checked(node, &self.uncontrolled_checked);
@@ -807,7 +1151,7 @@ impl HeadlessApp {
                     on_change: node.on_change.clone(),
                 })
             } else if is_range_node(node) {
-                if let Some(x) = click_x {
+                if let Some((x, _)) = click_pos {
                     let (min, max, _, step) = parse_range_params(node);
                     let (sx, _) =
                         node_screen_origin(&self.tree, target_id, self.interaction.scroll_y);
@@ -836,18 +1180,38 @@ impl HeadlessApp {
                 None
             };
 
-            (click_cb, submit_cb, focus, action)
+            (
+                click_cb,
+                submit_cb,
+                focus,
+                action,
+                summary_toggle,
+                input_caret_click,
+            )
         };
 
         if on_click.is_none()
             && on_submit.is_none()
             && focus_key.is_none()
             && control_action.is_none()
+            && summary_toggle.is_none()
         {
             return false;
         }
         let focus_changed = self.set_focus(focus_key);
         let mut control_dirty = false;
+        let mut layout_dirty = false;
+        if let Some((fk, caret, val)) = input_caret_click {
+            self.interaction.caret_pos = Some(caret);
+            self.interaction.selection_anchor = None;
+            self.interaction.selection_all = false;
+            self.sync_input_scroll(&fk, &val, caret);
+            control_dirty = true;
+        }
+        if let Some((details_fk, next_open)) = summary_toggle {
+            self.interaction.details_open.insert(details_fk, next_open);
+            layout_dirty = true;
+        }
         if let Some(action) = control_action {
             control_dirty = true;
             match action {
@@ -913,7 +1277,7 @@ impl HeadlessApp {
         if let Some(cb) = on_submit {
             cb();
         }
-        if self.store.is_dirty() {
+        if layout_dirty || self.store.is_dirty() {
             self.render();
         } else if focus_changed || control_dirty {
             self.repaint_only();
@@ -952,7 +1316,9 @@ impl HeadlessApp {
         let on_change = node.on_change.clone();
         self.set_focus(Some(fk.clone()));
         self.interaction.caret_pos = Some(value.chars().count());
+        self.interaction.selection_anchor = None;
         self.interaction.selection_all = false;
+        self.sync_input_scroll(&fk, value, value.chars().count());
         if is_uncontrolled {
             self.uncontrolled_values.insert(fk, value.to_string());
         }

@@ -32,7 +32,32 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
                     .unwrap_or_else(|| var_ident(name));
                 format!("{pad}fragment({rust_name}.clone())")
             } else {
-                format!("{pad}text(format!(\"{{}}\", {}))", emit_expr(e, ctx, scope))
+                let expr_ty = infer_expr_type(e, ctx, scope);
+                let is_vnode_name = |n: &str| {
+                    matches!(
+                        n.strip_prefix("React.").unwrap_or(n),
+                        "ReactNode" | "JSX.Element" | "ReactElement"
+                    )
+                };
+                match expr_ty {
+                    Some(TypeIR::Named(ref n)) if is_vnode_name(n) => {
+                        format!("{pad}{}.clone()", emit_expr(e, ctx, scope))
+                    }
+                    Some(TypeIR::Option(ref inner)) if matches!(inner.as_ref(), TypeIR::Named(n) if is_vnode_name(n)) =>
+                    {
+                        format!(
+                            "{pad}{}.clone().unwrap_or_else(empty)",
+                            emit_expr(e, ctx, scope)
+                        )
+                    }
+                    Some(TypeIR::JsonValue | TypeIR::Any) => {
+                        format!(
+                            "{pad}text({{ let __v = {}; __v.as_str().map(str::to_string).unwrap_or_else(|| __v.to_string()) }})",
+                            emit_expr(e, ctx, scope)
+                        )
+                    }
+                    _ => format!("{pad}text(format!(\"{{}}\", {}))", emit_expr(e, ctx, scope)),
+                }
             }
         }
         ViewNodeIR::ComponentCall {
@@ -283,7 +308,7 @@ fn emit_container_style(
         let dc_str = emit_expr_as_str(dc, ctx, scope);
         let class_call = if let Some(id) = id_attr {
             format!(
-                "cx.style_classes_with_id(\"{}\", \"{}\", {dc_str})",
+                "cx.style_classes_with_id(\"{}\", Some(\"{}\"), {dc_str})",
                 escape_rust_string(tag),
                 escape_rust_string(id)
             )
@@ -633,7 +658,7 @@ fn emit_element(el: &ElementNode, ctx: &CodegenCtx, scope: &Scope, depth: usize)
         let dc_str = emit_expr_as_str(dc, ctx, scope);
         let class_call = if let Some(id) = &el.id_attr {
             format!(
-                "cx.style_classes_with_id(\"{}\", \"{}\", {dc_str})",
+                "cx.style_classes_with_id(\"{}\", Some(\"{}\"), {dc_str})",
                 escape_rust_string(&el.tag),
                 escape_rust_string(id)
             )
@@ -688,6 +713,16 @@ fn emit_element(el: &ElementNode, ctx: &CodegenCtx, scope: &Scope, depth: usize)
         let key_expr = emit_expr(key, ctx, scope);
         lines.push(format!(
             "{inner_pad}.key(format!(\"{{}}\", {key_expr}).as_str())"
+        ));
+    }
+
+    if ctx.has_css_rules
+        && let Some(cls) = el.static_class.as_deref().filter(|s| !s.trim().is_empty())
+        && !el.attrs.iter().any(|(k, _)| k == "class")
+    {
+        lines.push(format!(
+            "{inner_pad}.attr(\"class\", \"{}\")",
+            escape_rust_string(cls)
         ));
     }
 
@@ -770,9 +805,111 @@ fn emit_attr(name: &str, value: &AttrValue, ctx: &CodegenCtx, scope: &Scope) -> 
 }
 
 fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) -> String {
+    let _ = depth;
     if ev.event == EventKind::Scroll {
-        let _ = depth;
-        return "/* on_scroll not yet wired */".to_string();
+        let closure = match &ev.handler {
+            ExprIR::ArrowFn { params, body, .. } => {
+                let mut bound = HashSet::new();
+                let mut inner_scope = scope.child();
+                let mut param_bindings = Vec::new();
+                if let Some(p) = params.first() {
+                    let rp = var_ident(&p.name);
+                    bound.insert(p.name.clone());
+                    bound.insert(rp.clone());
+                    inner_scope.insert(
+                        p.name.clone(),
+                        BindingInfo {
+                            rust_name: rp.clone(),
+                            kind: VarKind::LambdaParam,
+                            ty: Some(TypeIR::Number),
+                            is_fetch_response: false,
+                        },
+                    );
+                    param_bindings.push(format!("let {rp} = __sx as f64;"));
+                }
+                if let Some(p) = params.get(1) {
+                    let rp = var_ident(&p.name);
+                    bound.insert(p.name.clone());
+                    bound.insert(rp.clone());
+                    inner_scope.insert(
+                        p.name.clone(),
+                        BindingInfo {
+                            rust_name: rp.clone(),
+                            kind: VarKind::LambdaParam,
+                            ty: Some(TypeIR::Number),
+                            is_fetch_response: false,
+                        },
+                    );
+                    param_bindings.push(format!("let {rp} = __sy as f64;"));
+                }
+                let free = match body {
+                    ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &bound),
+                    ArrowBody::Block(stmts) => collect_free_vars_stmts(stmts, ctx, scope, &bound),
+                };
+                let clones = clone_preamble(&free, scope);
+                let body_code = match body {
+                    ArrowBody::Expr(e) => format!("{};", emit_expr(e, ctx, &inner_scope)),
+                    ArrowBody::Block(stmts) => {
+                        let mutables = find_reassigned_locals(stmts);
+                        emit_stmts(stmts, ctx, &mut inner_scope, &mutables, 0)
+                    }
+                };
+                let inner = if param_bindings.is_empty() {
+                    body_code
+                } else if body_code.is_empty() {
+                    param_bindings.join(" ")
+                } else {
+                    format!("{} {body_code}", param_bindings.join(" "))
+                };
+                if clones.is_empty() {
+                    format!("move |__sx: f32, __sy: f32| {{ {inner} }}")
+                } else {
+                    format!(
+                        "{{ {} move |__sx: f32, __sy: f32| {{ {inner} }} }}",
+                        clones.join(" ")
+                    )
+                }
+            }
+            ExprIR::Ident(name) => {
+                let binding = scope.get(name);
+                let rust_name = binding
+                    .map(|b| b.rust_name.clone())
+                    .unwrap_or_else(|| var_ident(name));
+                let is_zero_arg = binding.is_some_and(|b| {
+                    matches!(
+                        b.kind,
+                        VarKind::Handler { param_count: 0, .. }
+                            | VarKind::CallbackVar { param_count: 0 }
+                    )
+                });
+                let call_stmt = if is_zero_arg {
+                    format!("{rust_name}.call(());")
+                } else {
+                    format!("{rust_name}.call((__sx as f64, __sy as f64));")
+                };
+                if binding.is_some() {
+                    format!(
+                        "{{ let {rust_name} = {rust_name}.clone(); move |__sx: f32, __sy: f32| {{ {call_stmt} }} }}"
+                    )
+                } else {
+                    format!("move |__sx: f32, __sy: f32| {{ {call_stmt} }}")
+                }
+            }
+            other => {
+                let free = collect_free_vars_expr(other, ctx, scope, &HashSet::new());
+                let clones = clone_preamble(&free, scope);
+                let code = emit_expr(other, ctx, scope);
+                if clones.is_empty() {
+                    format!("move |__sx: f32, __sy: f32| {{ {code}; }}")
+                } else {
+                    format!(
+                        "{{ {} move |__sx: f32, __sy: f32| {{ {code}; }} }}",
+                        clones.join(" ")
+                    )
+                }
+            }
+        };
+        return format!(".on_scroll({closure})");
     }
     let uses_checked = ev.event == EventKind::Change && expr_uses_event_checked(&ev.handler);
     let builder_method = if uses_checked {
@@ -780,12 +917,15 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
     } else {
         match ev.event {
             EventKind::Click => "on_click",
+            EventKind::DoubleClick => "on_double_click",
             EventKind::Submit => "on_submit",
             EventKind::Change | EventKind::Input => "on_change",
             EventKind::KeyDown => "on_key_down",
             EventKind::KeyUp => "on_key_up",
             EventKind::Focus => "on_focus",
             EventKind::Blur => "on_blur",
+            EventKind::MouseDown => "on_mouse_down",
+            EventKind::MouseUp => "on_mouse_up",
             EventKind::MouseEnter => "on_mouse_enter",
             EventKind::MouseLeave => "on_mouse_leave",
             EventKind::Scroll => unreachable!(),
@@ -1135,7 +1275,8 @@ fn emit_component_call(
                 emitted_fields.push(format!("children: vec![{child_items}]"));
             }
         }
-        if sig.has_children && !children.is_empty() {
+        let has_jsx_prop = props.iter().any(|(_, e)| matches!(e, ExprIR::Jsx(_)));
+        if (sig.has_children && !children.is_empty()) || has_jsx_prop {
             format!(
                 "{{ let __props = {props_struct} {{ {} }}; crate::components::{}(cx, __props) }}",
                 emitted_fields.join(", "),

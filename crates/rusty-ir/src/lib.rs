@@ -13,6 +13,14 @@ pub use types_ir::*;
 use rusty_style::CssStylesheet;
 use serde::{Deserialize, Serialize};
 
+/// Static asset imported from source (images, fonts, etc.) to be copied into the output project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetIR {
+    pub import_path: String,
+    pub relative_dest: String,
+    pub source_path: String,
+}
+
 /// Complete typed IR for a React/TypeScript application ready for Rust codegen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppIR {
@@ -29,6 +37,8 @@ pub struct AppIR {
     pub contexts: Vec<ContextDefIR>,
     #[serde(default)]
     pub shaders: Vec<ShaderAssetIR>,
+    #[serde(default)]
+    pub assets: Vec<AssetIR>,
     pub components: Vec<ComponentIR>,
     pub routes: Vec<RouteIR>,
     pub stylesheet: CssStylesheet,
@@ -218,6 +228,7 @@ mod tests {
                             element: Box::new(ViewNodeIR::Element(ElementNode {
                                 tag: "form".to_string(),
                                 style: NativeStyle::default(),
+                                static_class: None,
                                 dynamic_class: Some(ExprIR::Conditional {
                                     test: Box::new(ExprIR::Ident("active".to_string())),
                                     consequent: Box::new(ExprIR::StringLit("on".to_string())),
@@ -277,6 +288,7 @@ mod tests {
                                                     spread: Some(Box::new(ExprIR::Ident(
                                                         "item".to_string(),
                                                     ))),
+                                                    extra_spreads: vec![],
                                                     fields: vec![ObjectFieldIR {
                                                         key: "done".to_string(),
                                                         value: ExprIR::Unary {
@@ -286,6 +298,7 @@ mod tests {
                                                             )),
                                                         },
                                                     }],
+                                                    computed_fields: vec![],
                                                 },
                                             )],
                                             children: vec![ViewNodeIR::ExprText(ExprIR::Ident(
@@ -353,6 +366,7 @@ mod tests {
             helpers: vec![],
             contexts: vec![],
             shaders: vec![],
+            assets: vec![],
             components: vec![app_component, header_component],
             routes: vec![RouteIR {
                 path: "/".to_string(),
@@ -436,6 +450,7 @@ mod tests {
                 })),
             ],
             is_async: false,
+            takes_cx: false,
         });
         app.contexts.push(ContextDefIR {
             name: "ThemeContext".to_string(),
@@ -629,5 +644,89 @@ mod tests {
         assert!(report_rendered.contains("Diagnostics: 0 error(s), 1 warning(s), 1 info"));
         assert!(report_rendered.contains("warning[W001]: Dynamic style fallback"));
         assert!(report_rendered.contains("info[I001]: Inferred root route"));
+    }
+
+    #[test]
+    fn wave_b_ir_variants_serde_roundtrip() {
+        let mut app = sample_app();
+        app.assets.push(AssetIR {
+            import_path: "./assets/logo.png".to_string(),
+            relative_dest: "assets/logo.png".to_string(),
+            source_path: "/tmp/project/src/assets/logo.png".to_string(),
+        });
+        app.helpers.push(HelperFnIR {
+            name: "useCounter".to_string(),
+            params: vec![ParamIR {
+                name: "initial".to_string(),
+                ty: Some(TypeIR::Number),
+            }],
+            return_type: Some(TypeIR::Number),
+            body: vec![StmtIR::Return(Some(ExprIR::Ident("initial".to_string())))],
+            is_async: false,
+            takes_cx: true,
+        });
+        app.components[0].hooks.extend([
+            HookIR::UseTransition {
+                is_pending_var: "isPending".to_string(),
+                start_var: "startTransition".to_string(),
+            },
+            HookIR::UseDeferredValue {
+                var_name: "deferred".to_string(),
+                value: ExprIR::Ident("query".to_string()),
+                value_type: TypeIR::String,
+            },
+        ]);
+        app.components[0].body = ViewNodeIR::Element(ElementNode {
+            tag: "div".to_string(),
+            style: NativeStyle::default(),
+            static_class: Some("button_module__card".to_string()),
+            dynamic_class: None,
+            dynamic_style: vec![],
+            id_attr: None,
+            key: None,
+            attrs: vec![],
+            events: vec![
+                EventBinding {
+                    event: EventKind::DoubleClick,
+                    handler: ExprIR::Ident("onDbl".to_string()),
+                },
+                EventBinding {
+                    event: EventKind::MouseDown,
+                    handler: ExprIR::Ident("onDown".to_string()),
+                },
+                EventBinding {
+                    event: EventKind::MouseUp,
+                    handler: ExprIR::Ident("onUp".to_string()),
+                },
+            ],
+            children: vec![ViewNodeIR::ComponentCall {
+                name: "Modal".to_string(),
+                props: vec![
+                    (
+                        "header".to_string(),
+                        ExprIR::Jsx(Box::new(ViewNodeIR::Text("Title".to_string()))),
+                    ),
+                    (
+                        "meta".to_string(),
+                        ExprIR::ObjectLit {
+                            type_hint: None,
+                            spread: Some(Box::new(ExprIR::Ident("a".to_string()))),
+                            extra_spreads: vec![ExprIR::Ident("b".to_string())],
+                            fields: vec![],
+                            computed_fields: vec![(
+                                ExprIR::Ident("k".to_string()),
+                                ExprIR::StringLit("v".to_string()),
+                            )],
+                        },
+                    ),
+                ],
+                children: vec![],
+                key: None,
+            }],
+        });
+
+        let json = serde_json::to_string_pretty(&app).expect("serialize wave_b AppIR");
+        let decoded: AppIR = serde_json::from_str(&json).expect("deserialize wave_b AppIR");
+        assert_eq!(app, decoded);
     }
 }

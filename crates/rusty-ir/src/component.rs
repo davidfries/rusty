@@ -84,6 +84,15 @@ pub enum HookIR {
         params_var: String,
         setter_var: Option<String>,
     },
+    UseTransition {
+        is_pending_var: String,
+        start_var: String,
+    },
+    UseDeferredValue {
+        var_name: String,
+        value: ExprIR,
+        value_type: TypeIR,
+    },
 }
 
 /// Derived local variable binding declared inside a component body.
@@ -107,6 +116,7 @@ pub struct HandlerIR {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EventKind {
     Click,
+    DoubleClick,
     Change,
     Input,
     Submit,
@@ -114,6 +124,8 @@ pub enum EventKind {
     KeyUp,
     Focus,
     Blur,
+    MouseDown,
+    MouseUp,
     MouseEnter,
     MouseLeave,
     Scroll,
@@ -139,6 +151,8 @@ pub enum AttrValue {
 pub struct ElementNode {
     pub tag: String,
     pub style: NativeStyle,
+    #[serde(default)]
+    pub static_class: Option<String>,
     pub dynamic_class: Option<ExprIR>,
     pub dynamic_style: Vec<(String, ExprIR)>,
     #[serde(default)]
@@ -298,6 +312,8 @@ pub struct HelperFnIR {
     pub return_type: Option<TypeIR>,
     pub body: Vec<StmtIR>,
     pub is_async: bool,
+    #[serde(default)]
+    pub takes_cx: bool,
 }
 
 /// Module-level React context created via `createContext(defaultValue)`.

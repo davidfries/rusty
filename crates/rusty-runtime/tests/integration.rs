@@ -1980,3 +1980,1166 @@ fn headless_nested_scroll_container_scroll_at() {
     app.scroll_at(50.0, 50.0, 0.0, 130.0);
     assert_eq!(sample(&app, 50, 50), (40, 220, 40));
 }
+
+#[test]
+fn wave_c_hooks_clsx_map_and_new_vdom_events_propagate_to_layout() {
+    use rusty_runtime::font::FontEngine;
+    use rusty_runtime::layout::compute_layout;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    assert_eq!(
+        clsx_map(&[
+            ("btn", true),
+            ("active", false),
+            ("  primary ", true),
+            ("", true)
+        ]),
+        "btn primary"
+    );
+    assert_eq!(clsx_map(&[("hidden", false)]), "");
+
+    let ran_transition = Arc::new(AtomicBool::new(false));
+    let dbl_clicks = Arc::new(AtomicUsize::new(0));
+    let downs = Arc::new(AtomicUsize::new(0));
+    let ups = Arc::new(AtomicUsize::new(0));
+    let scroll_sum = Arc::new(std::sync::Mutex::new((0.0f32, 0.0f32)));
+
+    let app = HeadlessApp::new(
+        AppConfig {
+            width: 320,
+            height: 240,
+            ..Default::default()
+        },
+        {
+            let ran_transition = Arc::clone(&ran_transition);
+            let dbl_clicks = Arc::clone(&dbl_clicks);
+            let downs = Arc::clone(&downs);
+            let ups = Arc::clone(&ups);
+            let scroll_sum = Arc::clone(&scroll_sum);
+            move |cx| {
+                let (pending, start_transition) = cx.use_transition();
+                assert!(!pending);
+                let deferred = cx.use_deferred_value("hello".to_string());
+                assert_eq!(deferred, "hello");
+                let flag = Arc::clone(&ran_transition);
+                start_transition.call(Arc::new(move || {
+                    flag.store(true, Ordering::SeqCst);
+                }));
+
+                let dc = Arc::clone(&dbl_clicks);
+                let md = Arc::clone(&downs);
+                let mu = Arc::clone(&ups);
+                let sc = Arc::clone(&scroll_sum);
+                el("div")
+                    .style(NativeStyle {
+                        width: Some(Dimension::Px(120.0)),
+                        height: Some(Dimension::Px(80.0)),
+                        ..Default::default()
+                    })
+                    .on_double_click(move || {
+                        dc.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .on_mouse_down(move || {
+                        md.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .on_mouse_up(move || {
+                        mu.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .on_scroll(move |sx, sy| {
+                        let mut g = sc.lock().unwrap();
+                        g.0 += sx;
+                        g.1 += sy;
+                    })
+                    .child(text(deferred))
+                    .build()
+            }
+        },
+    );
+    assert!(ran_transition.load(Ordering::SeqCst));
+    let _ = app;
+
+    let dc = Arc::clone(&dbl_clicks);
+    let md = Arc::clone(&downs);
+    let mu = Arc::clone(&ups);
+    let sc = Arc::clone(&scroll_sum);
+    let vnode = el("div")
+        .on_double_click(move || {
+            dc.fetch_add(1, Ordering::SeqCst);
+        })
+        .on_mouse_down(move || {
+            md.fetch_add(1, Ordering::SeqCst);
+        })
+        .on_mouse_up(move || {
+            mu.fetch_add(1, Ordering::SeqCst);
+        })
+        .on_scroll(move |sx, sy| {
+            let mut g = sc.lock().unwrap();
+            g.0 += sx;
+            g.1 += sy;
+        })
+        .build();
+    let tree = compute_layout(&vnode, 320.0, 240.0, &FontEngine::new());
+    let root = &tree.nodes[tree.root.unwrap()];
+    (root.on_double_click.as_ref().unwrap())();
+    (root.on_mouse_down.as_ref().unwrap())();
+    (root.on_mouse_up.as_ref().unwrap())();
+    (root.on_scroll.as_ref().unwrap())(12.5, 34.0);
+    assert_eq!(dbl_clicks.load(Ordering::SeqCst), 1);
+    assert_eq!(downs.load(Ordering::SeqCst), 1);
+    assert_eq!(ups.load(Ordering::SeqCst), 1);
+    assert_eq!(*scroll_sum.lock().unwrap(), (12.5, 34.0));
+}
+
+#[test]
+fn wave_c_css_combinators_compound_structural_rules_and_tailwind_variants() {
+    use rusty_runtime::font::FontEngine;
+    use rusty_runtime::layout::compute_layout_with_scroll;
+    use rusty_style::{parse_css, parse_tailwind_classes};
+
+    let sheet = parse_css(
+        r#"
+        .card > .title { color: #ff0000; }
+        .card .sub { color: #00ff00; }
+        .card > .title:hover { color: #0000ff; }
+        .btn.primary { background-color: #112233; }
+        li:first-child { color: #111111; }
+        li:last-child { color: #999999; }
+        li:nth-child(odd) { background-color: #222222; }
+        li:nth-child(even) { background-color: #444444; }
+        "#,
+    );
+    assert!(!sheet.rules.is_empty());
+
+    let engine = FontEngine::new();
+    let tree_vnode = el("div")
+        .attr("class", "card")
+        .style(parse_tailwind_classes("group").0)
+        .child(el("h2").attr("class", "title").child(text("Title")))
+        .child(
+            el("div")
+                .child(el("span").attr("class", "title").child(text("NestedTitle")))
+                .child(el("span").attr("class", "sub").child(text("Sub"))),
+        )
+        .child(el("button").attr("class", "btn primary").child(text("Go")))
+        .child(el("button").attr("class", "btn").child(text("Plain")))
+        .child(
+            el("ul")
+                .child(el("li").child(text("One")))
+                .child(el("li").style(NativeStyle {
+                    display: Some(Display::None),
+                    ..Default::default()
+                }))
+                .child(fragment([
+                    el("li").child(text("Two")).build(),
+                    el("li").child(text("Three")).build(),
+                ])),
+        )
+        .build();
+
+    let layout = compute_layout_with_scroll(
+        &tree_vnode,
+        800.0,
+        600.0,
+        &engine,
+        Some(&sheet),
+        &HashMap::new(),
+    );
+    let find_el_by_text = |needle: &str| {
+        let tid = layout.find_node_by_text(needle).expect(needle);
+        let pid = layout.nodes[tid].parent.expect("parent");
+        &layout.nodes[pid]
+    };
+
+    // Group host flag propagated
+    assert!(layout.nodes[layout.root.unwrap()].is_group_host);
+
+    // .card > .title matches direct child, not nested descendant
+    let title = find_el_by_text("Title");
+    assert_eq!(title.style.color, Some(Color::rgb(255, 0, 0)));
+    assert_eq!(
+        title.style.hover.as_deref().and_then(|h| h.color),
+        Some(Color::rgb(0, 0, 255))
+    );
+    let nested_title = find_el_by_text("NestedTitle");
+    assert_ne!(nested_title.style.color, Some(Color::rgb(255, 0, 0)));
+
+    // .card .sub matches nested descendant
+    let sub = find_el_by_text("Sub");
+    assert_eq!(sub.style.color, Some(Color::rgb(0, 255, 0)));
+
+    // .btn.primary matches only element with both classes
+    let primary_btn = find_el_by_text("Go");
+    assert_eq!(
+        primary_btn.style.background_color,
+        Some(Color::rgb(0x11, 0x22, 0x33))
+    );
+    let plain_btn = find_el_by_text("Plain");
+    assert_ne!(
+        plain_btn.style.background_color,
+        Some(Color::rgb(0x11, 0x22, 0x33))
+    );
+
+    // Hidden <li> excluded from sibling count; fragment children flattened cleanly -> 3 siblings
+    let li1 = find_el_by_text("One");
+    let li2 = find_el_by_text("Two");
+    let li3 = find_el_by_text("Three");
+    assert_eq!((li1.sibling_index, li1.sibling_count), (0, 3));
+    assert_eq!((li2.sibling_index, li2.sibling_count), (1, 3));
+    assert_eq!((li3.sibling_index, li3.sibling_count), (2, 3));
+    assert_eq!(li1.style.color, Some(Color::rgb(0x11, 0x11, 0x11)));
+    assert_eq!(
+        li1.style.background_color,
+        Some(Color::rgb(0x22, 0x22, 0x22))
+    );
+    assert_eq!(
+        li2.style.background_color,
+        Some(Color::rgb(0x44, 0x44, 0x44))
+    );
+    assert_eq!(li3.style.color, Some(Color::rgb(0x99, 0x99, 0x99)));
+    assert_eq!(
+        li3.style.background_color,
+        Some(Color::rgb(0x22, 0x22, 0x22))
+    );
+
+    // Tailwind first:/last:/odd:/even: structural variants applied during layout
+    let tw_item_style =
+        parse_tailwind_classes("first:bg-red-500 last:bg-blue-500 odd:p-2 even:p-4").0;
+    let tw_list = el("div")
+        .children((0..3).map(|i| {
+            el("div")
+                .style(tw_item_style.clone())
+                .child(text(format!("TW{i}")))
+                .build()
+        }))
+        .build();
+    let tw_layout =
+        compute_layout_with_scroll(&tw_list, 400.0, 300.0, &engine, None, &HashMap::new());
+    let tw_node = |needle: &str| {
+        let tid = tw_layout.find_node_by_text(needle).unwrap();
+        &tw_layout.nodes[tw_layout.nodes[tid].parent.unwrap()]
+    };
+    assert_eq!(
+        tw_node("TW0").style.background_color,
+        Some(Color::rgb(239, 68, 68))
+    );
+    assert_eq!(tw_node("TW0").style.padding.top, Some(Dimension::Px(8.0)));
+    assert_eq!(tw_node("TW1").style.padding.top, Some(Dimension::Px(16.0)));
+    assert_eq!(tw_node("TW1").style.background_color, None);
+    assert_eq!(
+        tw_node("TW2").style.background_color,
+        Some(Color::rgb(59, 130, 246))
+    );
+    assert_eq!(tw_node("TW2").style.padding.top, Some(Dimension::Px(8.0)));
+}
+
+#[test]
+fn wave_c_semantic_html_details_dialog_progress_table_svg_and_img() {
+    use base64::Engine as _;
+    use rusty_runtime::font::FontEngine;
+    use rusty_runtime::layout::compute_layout;
+    use rusty_style::resolve_element_style;
+
+    let engine = FontEngine::new();
+
+    // 1. <details> closed hides body children while keeping <summary> visible
+    let closed_details = el("details")
+        .child(el("summary").child(text("Toggle")))
+        .child(el("p").child(text("Secret Body")))
+        .build();
+    let closed_layout = compute_layout(&closed_details, 400.0, 300.0, &engine);
+    assert_eq!(closed_layout.text_content(), vec!["Toggle"]);
+
+    // <details open> shows body children
+    let open_details = el("details")
+        .attr("open", "true")
+        .child(el("summary").child(text("Toggle")))
+        .child(el("p").child(text("Visible Body")))
+        .build();
+    let open_layout = compute_layout(&open_details, 400.0, 300.0, &engine);
+    assert_eq!(open_layout.text_content(), vec!["Toggle", "Visible Body"]);
+
+    // 2. <dialog> closed is hidden; <dialog open> is visible and centered in viewport
+    let closed_dialog = el("dialog").child(text("Hidden Modal")).build();
+    let closed_dlg_layout = compute_layout(&closed_dialog, 400.0, 300.0, &engine);
+    assert!(closed_dlg_layout.nodes[closed_dlg_layout.root.unwrap()].hidden);
+    assert!(closed_dlg_layout.text_content().is_empty());
+
+    let open_dialog = el("div")
+        .style(NativeStyle {
+            width: Some(Dimension::Px(400.0)),
+            height: Some(Dimension::Px(300.0)),
+            ..Default::default()
+        })
+        .child(
+            el("dialog")
+                .attr("open", "")
+                .style(NativeStyle {
+                    width: Some(Dimension::Px(200.0)),
+                    height: Some(Dimension::Px(100.0)),
+                    ..Default::default()
+                })
+                .child(text("Open Modal")),
+        )
+        .build();
+    let open_dlg_layout = compute_layout(&open_dialog, 400.0, 300.0, &engine);
+    let dlg_node = open_dlg_layout
+        .nodes
+        .iter()
+        .find(|n| n.tag() == Some("dialog"))
+        .expect("dialog node");
+    assert!(!dlg_node.hidden);
+    assert_eq!(dlg_node.style.position, Some(Position::Fixed));
+    assert!((dlg_node.x - 100.0).abs() < 0.5);
+    assert!((dlg_node.y - 100.0).abs() < 0.5);
+    assert!(dlg_node.style.z_index.unwrap_or(0) > 0);
+
+    // 3. <progress> intrinsic default size 180x12
+    let prog_layout = compute_layout(&el("progress").build(), 400.0, 300.0, &engine);
+    let prog = &prog_layout.nodes[prog_layout.root.unwrap()];
+    assert!((prog.width - 180.0).abs() < 0.5);
+    assert!((prog.height - 12.0).abs() < 0.5);
+
+    // 4. <table> layout via default styles places cells side-by-side in equal columns
+    let st = |tag: &str| resolve_element_style(tag, None, &[], None).0;
+    let table = el("table")
+        .style(st("table"))
+        .child(
+            el("tbody")
+                .style(st("tbody"))
+                .child(
+                    el("tr")
+                        .style(st("tr"))
+                        .child(el("th").style(st("th")).child(text("A")))
+                        .child(el("th").style(st("th")).child(text("B"))),
+                )
+                .child(
+                    el("tr")
+                        .style(st("tr"))
+                        .child(el("td").style(st("td")).child(text("1")))
+                        .child(el("td").style(st("td")).child(text("2"))),
+                ),
+        )
+        .build();
+    let tbl_layout = compute_layout(&table, 400.0, 300.0, &engine);
+    let ths: Vec<_> = tbl_layout
+        .nodes
+        .iter()
+        .filter(|n| n.tag() == Some("th"))
+        .collect();
+    assert_eq!(ths.len(), 2);
+    assert!((ths[0].width - 200.0).abs() < 1.0);
+    assert!((ths[1].width - 200.0).abs() < 1.0);
+    assert!((ths[1].x - 200.0).abs() < 1.0);
+
+    // 5. <svg> preserves hidden primitive children and sizes from viewBox / attrs / default 24x24
+    let svg_vb = el("svg")
+        .attr("viewBox", "0 0 32 48")
+        .child(el("g").child(el("path").attr("d", "M0 0L10 10")))
+        .build();
+    let svg_layout = compute_layout(&svg_vb, 200.0, 200.0, &engine);
+    let svg_node = &svg_layout.nodes[svg_layout.root.unwrap()];
+    assert!((svg_node.width - 32.0).abs() < 0.5);
+    assert!((svg_node.height - 48.0).abs() < 0.5);
+    assert_eq!(svg_node.children.len(), 1);
+    let g_node = &svg_layout.nodes[svg_node.children[0]];
+    assert!(g_node.hidden);
+    let path_node = &svg_layout.nodes[g_node.children[0]];
+    assert!(path_node.hidden);
+    assert_eq!(path_node.tag(), Some("path"));
+
+    let svg_default = compute_layout(&el("svg").build(), 200.0, 200.0, &engine);
+    let svg_def_node = &svg_default.nodes[svg_default.root.unwrap()];
+    assert!((svg_def_node.width - 24.0).abs() < 0.5);
+    assert!((svg_def_node.height - 24.0).abs() < 0.5);
+
+    // 6. <img> intrinsic sizing from data-URL PNG and 100x100 fallback
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 16, 10);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer
+            .write_image_data(&vec![255u8; 16 * 10 * 4])
+            .expect("png data");
+    }
+    let src = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    );
+    let img_layout = compute_layout(&el("img").attr("src", src).build(), 200.0, 200.0, &engine);
+    let img_node = &img_layout.nodes[img_layout.root.unwrap()];
+    assert!((img_node.width - 16.0).abs() < 0.5);
+    assert!((img_node.height - 10.0).abs() < 0.5);
+
+    let missing_img = compute_layout(
+        &el("img").attr("src", "/no/such/file_rusty.png").build(),
+        200.0,
+        200.0,
+        &engine,
+    );
+    let missing_node = &missing_img.nodes[missing_img.root.unwrap()];
+    assert!((missing_node.width - 100.0).abs() < 0.5);
+    assert!((missing_node.height - 100.0).abs() < 0.5);
+}
+
+fn px_rgba(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * width + x) * 4) as usize;
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}
+
+fn encode_test_png_data_url(w: u32, h: u32, rgba: &[u8]) -> String {
+    use base64::Engine as _;
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(rgba).expect("png data");
+    }
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    )
+}
+
+#[test]
+fn wave_d_shadows_radial_gradient_ring_offset_overline_dividers_and_group_hover() {
+    // 1. Multi-layer & inset box shadows
+    let mut app_shadow = HeadlessApp::new(
+        AppConfig {
+            width: 240,
+            height: 160,
+            ..Default::default()
+        },
+        |_cx| {
+            let mut s = NativeStyle::new();
+            s.width = Some(Dimension::Px(100.0));
+            s.height = Some(Dimension::Px(60.0));
+            s.margin = Edges::all(Dimension::Px(40.0));
+            s.background_color = Some(Color::rgb(255, 255, 255));
+            s.box_shadows = vec![
+                BoxShadow {
+                    offset_x: 0.0,
+                    offset_y: 8.0,
+                    blur: 4.0,
+                    spread: 0.0,
+                    color: Color::rgba(255, 0, 0, 200),
+                    inset: false,
+                },
+                BoxShadow {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur: 0.0,
+                    spread: 6.0,
+                    color: Color::rgba(0, 0, 255, 255),
+                    inset: true,
+                },
+            ];
+            el("div")
+                .style(NativeStyle {
+                    background_color: Some(Color::rgb(10, 10, 10)),
+                    width: Some(Dimension::Px(240.0)),
+                    height: Some(Dimension::Px(160.0)),
+                    ..Default::default()
+                })
+                .child(el("div").style(s))
+                .build()
+        },
+    );
+    let sp = app_shadow.pixels();
+    // Outer red shadow below box (x=90, y=104)
+    let outer_px = px_rgba(sp, 240, 90, 104);
+    assert!(
+        outer_px[0] > outer_px[2] + 30,
+        "expected red outer shadow pixel below box, got {outer_px:?}"
+    );
+    // Inset blue shadow just inside top edge (x=90, y=42) vs white center (x=90, y=70)
+    let inner_edge = px_rgba(sp, 240, 90, 42);
+    let inner_center = px_rgba(sp, 240, 90, 70);
+    assert!(
+        inner_edge[2] > 200 && inner_edge[0] < 40,
+        "expected blue inset shadow inside edge, got {inner_edge:?}"
+    );
+    assert_eq!(inner_center, [255, 255, 255, 255]);
+    let _ = &mut app_shadow;
+
+    // 2. Radial gradient
+    let app_rad = HeadlessApp::new(
+        AppConfig {
+            width: 120,
+            height: 120,
+            ..Default::default()
+        },
+        |_cx| {
+            let mut s = NativeStyle::new();
+            s.width = Some(Dimension::Px(120.0));
+            s.height = Some(Dimension::Px(120.0));
+            s.background_radial_gradient = Some(RadialGradient {
+                stops: vec![
+                    GradientStop {
+                        color: Color::rgb(255, 0, 0),
+                        position: Some(0.0),
+                    },
+                    GradientStop {
+                        color: Color::rgb(0, 0, 255),
+                        position: Some(1.0),
+                    },
+                ],
+            });
+            el("div").style(s).build()
+        },
+    );
+    let rp = app_rad.pixels();
+    let center = px_rgba(rp, 120, 60, 60);
+    let corner = px_rgba(rp, 120, 4, 4);
+    assert!(
+        center[0] > center[2] + 100,
+        "radial gradient center should be red-dominant, got {center:?}"
+    );
+    assert!(
+        corner[2] > corner[0] + 100,
+        "radial gradient corner should be blue-dominant, got {corner:?}"
+    );
+
+    // 3. Ring offset width & color
+    let app_ring = HeadlessApp::new(
+        AppConfig {
+            width: 120,
+            height: 120,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    background_color: Some(Color::rgb(10, 10, 10)),
+                    width: Some(Dimension::Px(120.0)),
+                    height: Some(Dimension::Px(120.0)),
+                    ..Default::default()
+                })
+                .child(el("div").style(NativeStyle {
+                    width: Some(Dimension::Px(40.0)),
+                    height: Some(Dimension::Px(40.0)),
+                    margin: Edges::all(Dimension::Px(40.0)),
+                    background_color: Some(Color::rgb(255, 255, 255)),
+                    ring_offset_width: Some(4.0),
+                    ring_offset_color: Some(Color::rgb(0, 255, 0)),
+                    ring_width: Some(4.0),
+                    ring_color: Some(Color::rgb(255, 0, 0)),
+                    ..Default::default()
+                }))
+                .build()
+        },
+    );
+    let rg = app_ring.pixels();
+    let gap_px = px_rgba(rg, 120, 60, 38); // 2px outside box -> green offset ring
+    let outer_ring_px = px_rgba(rg, 120, 60, 34); // 6px outside box -> red ring
+    assert!(
+        gap_px[1] > 200 && gap_px[0] < 40,
+        "expected green ring-offset gap, got {gap_px:?}"
+    );
+    assert!(
+        outer_ring_px[0] > 200 && outer_ring_px[1] < 40,
+        "expected red outer ring, got {outer_ring_px:?}"
+    );
+
+    // 4. Overline text decoration (inherited)
+    let without_overline = HeadlessApp::new(
+        AppConfig {
+            width: 160,
+            height: 60,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    background_color: Some(Color::rgb(0, 0, 0)),
+                    color: Some(Color::rgb(255, 255, 255)),
+                    font_size: Some(20.0),
+                    padding: Edges::all(Dimension::Px(10.0)),
+                    ..Default::default()
+                })
+                .child(el("span").child(text("_____")))
+                .build()
+        },
+    );
+    let with_overline = HeadlessApp::new(
+        AppConfig {
+            width: 160,
+            height: 60,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    background_color: Some(Color::rgb(0, 0, 0)),
+                    color: Some(Color::rgb(255, 255, 255)),
+                    font_size: Some(20.0),
+                    padding: Edges::all(Dimension::Px(10.0)),
+                    text_decoration_overline: Some(true),
+                    ..Default::default()
+                })
+                .child(el("span").child(text("_____")))
+                .build()
+        },
+    );
+    let diff_top = (10u32..20)
+        .flat_map(|y| (10u32..90).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            px_rgba(with_overline.pixels(), 160, x, y)
+                != px_rgba(without_overline.pixels(), 160, x, y)
+        })
+        .count();
+    assert!(
+        diff_top > 20,
+        "expected overline pixels near top of text line, diff={diff_top}"
+    );
+
+    // 5. divide-y & divide-x divider rendering
+    let app_div = HeadlessApp::new(
+        AppConfig {
+            width: 200,
+            height: 120,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    display: Some(Display::Flex),
+                    flex_direction: Some(FlexDirection::Column),
+                    width: Some(Dimension::Px(200.0)),
+                    height: Some(Dimension::Px(120.0)),
+                    background_color: Some(Color::rgb(0, 0, 0)),
+                    divide_y_width: Some(2.0),
+                    divide_color: Some(Color::rgb(0, 255, 0)),
+                    ..Default::default()
+                })
+                .child(el("div").style(NativeStyle {
+                    height: Some(Dimension::Px(60.0)),
+                    ..Default::default()
+                }))
+                .child(el("div").style(NativeStyle {
+                    height: Some(Dimension::Px(60.0)),
+                    ..Default::default()
+                }))
+                .build()
+        },
+    );
+    let div_px = px_rgba(app_div.pixels(), 200, 100, 60);
+    assert!(
+        div_px[1] > 200 && div_px[0] < 30,
+        "expected green divide-y line at y=60, got {div_px:?}"
+    );
+
+    let app_div_x = HeadlessApp::new(
+        AppConfig {
+            width: 200,
+            height: 80,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    display: Some(Display::Flex),
+                    flex_direction: Some(FlexDirection::Row),
+                    width: Some(Dimension::Px(200.0)),
+                    height: Some(Dimension::Px(80.0)),
+                    background_color: Some(Color::rgb(0, 0, 0)),
+                    divide_x_width: Some(2.0),
+                    divide_color: Some(Color::rgb(255, 0, 255)),
+                    ..Default::default()
+                })
+                .child(el("div").style(NativeStyle {
+                    width: Some(Dimension::Px(100.0)),
+                    height: Some(Dimension::Px(80.0)),
+                    ..Default::default()
+                }))
+                .child(el("div").style(NativeStyle {
+                    width: Some(Dimension::Px(100.0)),
+                    height: Some(Dimension::Px(80.0)),
+                    ..Default::default()
+                }))
+                .build()
+        },
+    );
+    let div_x_px = px_rgba(app_div_x.pixels(), 200, 100, 40);
+    assert!(
+        div_x_px[0] > 200 && div_x_px[2] > 200 && div_x_px[1] < 30,
+        "expected magenta divide-x line at x=100, got {div_x_px:?}"
+    );
+
+    // 6. group-hover: updates child background when parent `group` is hovered (or descendant hovered)
+    let mut app_gh = HeadlessApp::new(
+        AppConfig {
+            width: 200,
+            height: 120,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    display: Some(Display::Flex),
+                    flex_direction: Some(FlexDirection::Row),
+                    width: Some(Dimension::Px(200.0)),
+                    height: Some(Dimension::Px(120.0)),
+                    group: Some(true),
+                    background_color: Some(Color::rgb(20, 20, 20)),
+                    ..Default::default()
+                })
+                .child(el("div").style(NativeStyle {
+                    width: Some(Dimension::Px(60.0)),
+                    height: Some(Dimension::Px(60.0)),
+                    background_color: Some(Color::rgb(0, 0, 255)),
+                    group_hover: Some(Box::new(NativeStyle {
+                        background_color: Some(Color::rgb(255, 0, 0)),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }))
+                .child(el("div").style(NativeStyle {
+                    width: Some(Dimension::Px(60.0)),
+                    height: Some(Dimension::Px(60.0)),
+                    background_color: Some(Color::rgb(0, 255, 0)),
+                    ..Default::default()
+                }))
+                .build()
+        },
+    );
+    let before = px_rgba(app_gh.pixels(), 200, 30, 30);
+    assert_eq!(before, [0, 0, 255, 255]);
+    // Hover over sibling (still inside parent `group` host!)
+    app_gh.hover_at(90.0, 30.0);
+    let after = px_rgba(app_gh.pixels(), 200, 30, 30);
+    assert_eq!(
+        after,
+        [255, 0, 0, 255],
+        "group-hover child should turn red when parent group descendant is hovered"
+    );
+}
+
+#[test]
+fn wave_d_img_object_fit_svg_path_progress_dialog_and_details_toggle() {
+    // 1. <img> data-URL PNG with ObjectFit::Fill / Contain / Cover
+    // 2x1 PNG: left pixel red, right pixel green
+    let img_src = encode_test_png_data_url(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]);
+    let make_img_app = |fit: ObjectFit| {
+        let src = img_src.clone();
+        HeadlessApp::new(
+            AppConfig {
+                width: 80,
+                height: 80,
+                ..Default::default()
+            },
+            move |_cx| {
+                el("div")
+                    .style(NativeStyle {
+                        width: Some(Dimension::Px(80.0)),
+                        height: Some(Dimension::Px(80.0)),
+                        background_color: Some(Color::rgb(0, 0, 255)),
+                        ..Default::default()
+                    })
+                    .child(el("img").attr("src", src.clone()).style(NativeStyle {
+                        width: Some(Dimension::Px(80.0)),
+                        height: Some(Dimension::Px(80.0)),
+                        object_fit: Some(fit),
+                        ..Default::default()
+                    }))
+                    .build()
+            },
+        )
+    };
+    let fill_app = make_img_app(ObjectFit::Fill);
+    assert!(px_rgba(fill_app.pixels(), 80, 10, 5)[0] > 200);
+    assert!(px_rgba(fill_app.pixels(), 80, 70, 5)[1] > 200);
+
+    let contain_app = make_img_app(ObjectFit::Contain);
+    // 2x1 fitted into 80x80 occupies y=20..60; top (y=5) stays blue background
+    let top_bar = px_rgba(contain_app.pixels(), 80, 40, 5);
+    assert_eq!(top_bar, [0, 0, 255, 255]);
+    assert!(px_rgba(contain_app.pixels(), 80, 10, 40)[0] > 200);
+    assert!(px_rgba(contain_app.pixels(), 80, 70, 40)[1] > 200);
+
+    let cover_app = make_img_app(ObjectFit::Cover);
+    // 2x1 covering 80x80 scales to 160x80 centered at x=-40, so x=5 is red and x=75 is green
+    assert!(px_rgba(cover_app.pixels(), 80, 5, 5)[0] > 200);
+    assert!(px_rgba(cover_app.pixels(), 80, 75, 5)[1] > 200);
+
+    // 2. Full <svg><path d="..." /></svg> Lucide-style icon
+    let svg_app = HeadlessApp::new(
+        AppConfig {
+            width: 80,
+            height: 80,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    width: Some(Dimension::Px(80.0)),
+                    height: Some(Dimension::Px(80.0)),
+                    background_color: Some(Color::rgb(15, 23, 42)),
+                    display: Some(Display::Flex),
+                    align_items: Some(AlignItems::Center),
+                    justify_content: Some(JustifyContent::Center),
+                    ..Default::default()
+                })
+                .child(
+                    el("svg")
+                        .attr("viewBox", "0 0 24 24")
+                        .attr("width", "48")
+                        .attr("height", "48")
+                        .attr("fill", "none")
+                        .attr("stroke", "#22c55e")
+                        .attr("stroke-width", "2.5")
+                        .child(el("path").attr("d", "M20 6 9 17l-5-5")),
+                )
+                .build()
+        },
+    );
+    let green_svg_pixels = svg_app
+        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > 150 && px[0] < 100)
+        .count();
+    assert!(
+        green_svg_pixels > 40,
+        "expected Lucide <svg><path> icon to render green pixels, got {green_svg_pixels}"
+    );
+
+    // 3. <progress> bar rendering
+    let prog_app =
+        HeadlessApp::new(
+            AppConfig {
+                width: 220,
+                height: 60,
+                ..Default::default()
+            },
+            |_cx| {
+                el("div")
+                    .style(NativeStyle {
+                        width: Some(Dimension::Px(220.0)),
+                        height: Some(Dimension::Px(60.0)),
+                        padding: Edges::all(Dimension::Px(10.0)),
+                        background_color: Some(Color::rgb(0, 0, 0)),
+                        ..Default::default()
+                    })
+                    .child(el("progress").attr("value", "50").attr("max", "100").style(
+                        NativeStyle {
+                            width: Some(Dimension::Px(200.0)),
+                            height: Some(Dimension::Px(16.0)),
+                            background_color: Some(Color::rgb(30, 41, 59)),
+                            ..Default::default()
+                        },
+                    ))
+                    .build()
+            },
+        );
+    let filled_px = px_rgba(prog_app.pixels(), 220, 50, 18); // 20% along track -> blue fill
+    let empty_px = px_rgba(prog_app.pixels(), 220, 180, 18); // 85% along track -> track bg
+    assert!(
+        filled_px[2] > 200 && filled_px[0] < 100,
+        "expected blue <progress> fill, got {filled_px:?}"
+    );
+    assert_eq!(empty_px, [30, 41, 59, 255]);
+
+    // 4. <dialog open> backdrop & visibility
+    let dlg_app = HeadlessApp::new(
+        AppConfig {
+            width: 300,
+            height: 200,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    width: Some(Dimension::Px(300.0)),
+                    height: Some(Dimension::Px(200.0)),
+                    background_color: Some(Color::rgb(200, 200, 200)),
+                    ..Default::default()
+                })
+                .child(
+                    el("dialog")
+                        .attr("open", "true")
+                        .style(NativeStyle {
+                            width: Some(Dimension::Px(120.0)),
+                            height: Some(Dimension::Px(80.0)),
+                            background_color: Some(Color::rgb(255, 255, 255)),
+                            ..Default::default()
+                        })
+                        .child(text("Modal")),
+                )
+                .build()
+        },
+    );
+    let backdrop_px = px_rgba(dlg_app.pixels(), 300, 10, 10);
+    let dialog_px = px_rgba(dlg_app.pixels(), 300, 150, 100);
+    assert!(
+        backdrop_px[0] < 120 && backdrop_px[0] > 60,
+        "expected semi-transparent backdrop dimming gray bg, got {backdrop_px:?}"
+    );
+    assert_eq!(dialog_px, [255, 255, 255, 255]);
+
+    // 5. <details>/<summary> click toggle expanding hidden content
+    let mut det_app = HeadlessApp::new(
+        AppConfig {
+            width: 300,
+            height: 160,
+            ..Default::default()
+        },
+        |_cx| {
+            el("div")
+                .style(NativeStyle {
+                    width: Some(Dimension::Px(300.0)),
+                    height: Some(Dimension::Px(160.0)),
+                    padding: Edges::all(Dimension::Px(12.0)),
+                    ..Default::default()
+                })
+                .child(
+                    el("details")
+                        .child(
+                            el("summary")
+                                .style(NativeStyle {
+                                    padding: Edges {
+                                        left: Some(Dimension::Px(16.0)),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                })
+                                .child(text("Toggle info")),
+                        )
+                        .child(el("p").child(text("Secret body"))),
+                )
+                .build()
+        },
+    );
+    assert!(!det_app.text_content().iter().any(|t| t == "Secret body"));
+    let closed_frame = det_app.pixels().to_vec();
+    assert!(det_app.click_text("Toggle info"));
+    assert!(det_app.text_content().iter().any(|t| t == "Secret body"));
+    assert_ne!(det_app.pixels(), closed_frame.as_slice());
+    assert!(det_app.click_text("Toggle info"));
+    assert!(!det_app.text_content().iter().any(|t| t == "Secret body"));
+}
+
+#[test]
+fn wave_d_pointer_and_scroll_events_dispatch() {
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_down = events.clone();
+    let ev_up = events.clone();
+    let ev_dbl = events.clone();
+    let ev_scroll = events.clone();
+
+    let mut app = HeadlessApp::new(
+        AppConfig {
+            width: 300,
+            height: 200,
+            ..Default::default()
+        },
+        move |_cx| {
+            let d = ev_down.clone();
+            let u = ev_up.clone();
+            let db = ev_dbl.clone();
+            let sc = ev_scroll.clone();
+            el("div")
+                .style(NativeStyle {
+                    width: Some(Dimension::Px(300.0)),
+                    height: Some(Dimension::Px(100.0)),
+                    overflow_y: Some(Overflow::Scroll),
+                    display: Some(Display::Flex),
+                    flex_direction: Some(FlexDirection::Column),
+                    ..Default::default()
+                })
+                .on_scroll(move |sx, sy| {
+                    sc.lock().unwrap().push(format!("scroll:{sx:.0},{sy:.0}"));
+                })
+                .child(
+                    el("div")
+                        .style(NativeStyle {
+                            width: Some(Dimension::Px(280.0)),
+                            height: Some(Dimension::Px(60.0)),
+                            flex_shrink: Some(0.0),
+                            ..Default::default()
+                        })
+                        .on_mouse_down(move || d.lock().unwrap().push("down".to_string()))
+                        .on_mouse_up(move || u.lock().unwrap().push("up".to_string()))
+                        .on_double_click(move || db.lock().unwrap().push("dbl".to_string()))
+                        .child(text("Target")),
+                )
+                .child(el("div").style(NativeStyle {
+                    width: Some(Dimension::Px(280.0)),
+                    height: Some(Dimension::Px(240.0)),
+                    flex_shrink: Some(0.0),
+                    ..Default::default()
+                }))
+                .build()
+        },
+    );
+
+    assert!(app.click_at(40.0, 20.0));
+    assert!(app.double_click_at(40.0, 20.0));
+    app.scroll_at(40.0, 20.0, 0.0, 50.0);
+
+    let log = events.lock().unwrap().clone();
+    assert_eq!(log, vec!["down", "up", "dbl", "scroll:0,50"]);
+}
+
+#[test]
+fn wave_d_rich_text_editing_selection_clipboard_textarea_nav_and_scroll() {
+    // 1. Single-line input: click-to-place caret, Shift+Arrow selection + replace, Ctrl+C/X/V
+    let mut app = HeadlessApp::new(
+        AppConfig {
+            width: 400,
+            height: 240,
+            ..Default::default()
+        },
+        |cx| {
+            let (val, set_val) = cx.use_state(|| "abcdef".to_string());
+            let (area, set_area) = cx.use_state(|| "line1\nline22\nli3".to_string());
+            let set_v = set_val.clone();
+            let set_a = set_area.clone();
+            el("div")
+                .style(NativeStyle {
+                    display: Some(Display::Flex),
+                    flex_direction: Some(FlexDirection::Column),
+                    gap: Some(12.0),
+                    padding: Edges::all(Dimension::Px(10.0)),
+                    width: Some(Dimension::Px(400.0)),
+                    ..Default::default()
+                })
+                .child(
+                    el("input")
+                        .attr("id", "single")
+                        .placeholder("single")
+                        .value(val)
+                        .style(NativeStyle {
+                            width: Some(Dimension::Px(200.0)),
+                            height: Some(Dimension::Px(32.0)),
+                            font_size: Some(16.0),
+                            padding: Edges::xy(Dimension::Px(6.0), Dimension::Px(4.0)),
+                            ..Default::default()
+                        })
+                        .on_change(move |s| set_v.set(s)),
+                )
+                .child(
+                    el("textarea")
+                        .attr("id", "multi")
+                        .placeholder("multi")
+                        .value(area)
+                        .style(NativeStyle {
+                            width: Some(Dimension::Px(240.0)),
+                            height: Some(Dimension::Px(100.0)),
+                            font_size: Some(16.0),
+                            padding: Edges::xy(Dimension::Px(6.0), Dimension::Px(4.0)),
+                            ..Default::default()
+                        })
+                        .on_change(move |s| set_a.set(s)),
+                )
+                .build()
+        },
+    );
+
+    // Click near start of single-line input to place caret at index 0
+    assert!(app.click_at(16.0, 26.0));
+    assert_eq!(app.interaction_state().caret_pos, Some(0));
+
+    // Select first two chars ("ab") via Shift+ArrowRight twice
+    assert!(app.press_key_with_modifiers("ArrowRight", true, false));
+    assert!(app.press_key_with_modifiers("ArrowRight", true, false));
+    assert_eq!(app.interaction_state().selection_anchor, Some(0));
+    assert_eq!(app.interaction_state().caret_pos, Some(2));
+
+    // Copy ("ab") with Ctrl+C
+    assert!(app.press_key_with_modifiers("c", false, true));
+    assert_eq!(app.clipboard(), "ab");
+
+    // Replace selection with "X"
+    assert!(app.press_key("X"));
+    assert!(app.text_content().iter().any(|t| t == "Xcdef"));
+
+    // Select last char ("f") with End, Shift+ArrowLeft, cut with Ctrl+X
+    assert!(app.press_key("End"));
+    assert!(app.press_key_with_modifiers("ArrowLeft", true, false));
+    assert!(app.press_key_with_modifiers("x", false, true));
+    assert_eq!(app.clipboard(), "f");
+    assert!(app.text_content().iter().any(|t| t == "Xcde"));
+
+    // Move to start and paste ("f") with Ctrl+V
+    assert!(app.press_key("Home"));
+    assert!(app.press_key_with_modifiers("v", false, true));
+    assert!(app.text_content().iter().any(|t| t == "fXcde"));
+
+    // Multiline textarea ArrowUp / ArrowDown navigation ("line1\nline22\nli3")
+    assert!(app.click_at(20.0, 66.0)); // top line of textarea
+    assert!(app.press_key("End")); // caret at end of text (index 16, line 2 col 3: "li3")
+    assert_eq!(app.interaction_state().caret_pos, Some(16));
+    assert!(app.press_key("ArrowUp")); // line 1 ("line22", starts at 6), col 3 -> index 9
+    assert_eq!(app.interaction_state().caret_pos, Some(9));
+    assert!(app.press_key("ArrowUp")); // line 0 ("line1", starts at 0), col 3 -> index 3
+    assert_eq!(app.interaction_state().caret_pos, Some(3));
+    assert!(app.press_key("ArrowDown")); // back to line 1 col 3 -> index 9
+    assert_eq!(app.interaction_state().caret_pos, Some(9));
+    // Insert 'Z' at index 9 -> "line1\nlinZe22\nli3"
+    assert!(app.press_key("Z"));
+    assert!(
+        app.text_content()
+            .iter()
+            .any(|t| t == "line1\nlinZe22\nli3")
+    );
+
+    // 2. Stateful input_scroll_x does not snap to 0 when stepping caret left
+    let mut scroll_app = HeadlessApp::new(
+        AppConfig {
+            width: 240,
+            height: 80,
+            ..Default::default()
+        },
+        |cx| {
+            let (val, set_val) = cx.use_state(|| {
+                "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+                    .to_string()
+            });
+            el("input")
+                .placeholder("wide")
+                .value(val)
+                .style(NativeStyle {
+                    width: Some(Dimension::Px(120.0)),
+                    height: Some(Dimension::Px(32.0)),
+                    font_size: Some(16.0),
+                    padding: Edges::xy(Dimension::Px(4.0), Dimension::Px(4.0)),
+                    ..Default::default()
+                })
+                .on_change(move |s| set_val.set(s))
+                .build()
+        },
+    );
+    assert!(scroll_app.click_at(100.0, 16.0));
+    assert!(scroll_app.press_key("End"));
+    let fk = scroll_app
+        .interaction_state()
+        .focused_key
+        .clone()
+        .expect("input should be focused");
+    let scroll_at_end = scroll_app
+        .interaction_state()
+        .input_scroll_x
+        .get(&fk)
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        scroll_at_end > 50.0,
+        "long input should scroll horizontally at End, got {scroll_at_end}"
+    );
+    assert!(scroll_app.press_key("ArrowLeft"));
+    let scroll_after_left = scroll_app
+        .interaction_state()
+        .input_scroll_x
+        .get(&fk)
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        (scroll_after_left - scroll_at_end).abs() < 0.01,
+        "stepping caret left inside visible range must not snap scroll_x to 0 ({scroll_at_end} -> {scroll_after_left})"
+    );
+}

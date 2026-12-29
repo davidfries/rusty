@@ -46,6 +46,17 @@ pub fn join_classes(parts: &[String]) -> String {
         .join(" ")
 }
 
+/// Join class names whose associated boolean condition is `true`.
+pub fn clsx_map(entries: &[(&str, bool)]) -> String {
+    entries
+        .iter()
+        .filter(|(_, active)| *active)
+        .map(|(cls, _)| cls.trim())
+        .filter(|cls| !cls.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Parse a single CSS property/value pair and merge it into `style`.
 pub fn apply_dynamic_style(style: &mut NativeStyle, prop: &str, value: &str) {
     let (parsed, _) = parse_inline_style(&[(prop.to_string(), value.to_string())]);

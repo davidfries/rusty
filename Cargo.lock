@@ -2663,10 +2663,12 @@ name = "rusty-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytemuck",
  "fontdb",
  "fontdue",
  "glam",
+ "png",
  "pollster",
  "reqwest",
  "rusty-style",

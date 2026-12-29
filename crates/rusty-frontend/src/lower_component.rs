@@ -1,16 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use oxc_ast::ast::{
     ArrayPattern, BindingPattern, BindingPatternKind, Declaration, ExportDefaultDeclarationKind,
-    Expression, FormalParameter, Function, ImportDeclarationSpecifier, Program, Statement, TSType,
-    VariableDeclarator,
+    Expression, FormalParameter, Function, ImportDeclarationSpecifier, ObjectPropertyKind, Program,
+    Statement, TSType, VariableDeclarator,
 };
 use oxc_span::Span;
 use rusty_ir::{
-    ArrowBody, BinaryOp, ComponentIR, ContextDefIR, Diagnostic, ExprIR, FieldDef, HandlerIR,
-    HelperFnIR, HookIR, LocalBindingIR, PropDef, RouteIR, SourceSpan, TypeDef, TypeIR, ViewNodeIR,
-    sanitize_rust_ident, to_pascal_case, to_snake_case,
+    ArrowBody, AssetIR, BinaryOp, ComponentIR, ContextDefIR, Diagnostic, ExprIR, FieldDef,
+    HandlerIR, HelperFnIR, HookIR, LocalBindingIR, ObjectFieldIR, PropDef, RouteIR, SourceSpan,
+    SpreadItem, TypeDef, TypeIR, ViewNodeIR, sanitize_rust_ident, to_pascal_case, to_snake_case,
 };
 use rusty_style::CssStylesheet;
 
@@ -22,6 +23,62 @@ use crate::lower_types::{
     property_key_name,
 };
 use crate::parser::SourceFile;
+
+const ASSET_EXTS: &[&str] = &[
+    "png", "svg", "jpg", "jpeg", "webp", "gif", "ttf", "otf", "woff2",
+];
+
+/// Project-wide context passed across modules for shaders, CSS Modules, JSON, and asset imports.
+pub struct ModuleImportContext<'a> {
+    pub known_shaders: &'a HashMap<String, String>,
+    pub known_css_modules: &'a HashMap<String, HashMap<String, String>>,
+    pub project_dir: Option<&'a Path>,
+    pub assets: Vec<AssetIR>,
+    seen_assets: HashMap<String, String>,
+    used_asset_dests: HashSet<String>,
+    seen_json_constants: HashMap<String, String>,
+}
+
+impl<'a> ModuleImportContext<'a> {
+    pub fn new(
+        known_shaders: &'a HashMap<String, String>,
+        known_css_modules: &'a HashMap<String, HashMap<String, String>>,
+        project_dir: Option<&'a Path>,
+    ) -> Self {
+        Self {
+            known_shaders,
+            known_css_modules,
+            project_dir,
+            assets: Vec::new(),
+            seen_assets: HashMap::new(),
+            used_asset_dests: HashSet::new(),
+            seen_json_constants: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FileImports {
+    shader_imports: HashMap<String, String>,
+    css_modules: HashMap<String, HashMap<String, String>>,
+    asset_imports: HashMap<String, String>,
+}
+
+impl FileImports {
+    fn apply_expr<'a, 'b>(&'b self, lowerer: ExprLowerer<'a, 'b>) -> ExprLowerer<'a, 'b> {
+        lowerer
+            .with_shader_imports(&self.shader_imports)
+            .with_css_modules(&self.css_modules)
+            .with_asset_imports(&self.asset_imports)
+    }
+
+    fn apply_jsx<'a, 'b>(&'b self, lowerer: JsxLowerer<'a, 'b>) -> JsxLowerer<'a, 'b> {
+        lowerer
+            .with_shader_imports(&self.shader_imports)
+            .with_css_modules(&self.css_modules)
+            .with_asset_imports(&self.asset_imports)
+    }
+}
 
 /// Parsed result for a single TypeScript/JavaScript source module.
 #[derive(Debug, Clone)]
@@ -62,9 +119,28 @@ pub fn lower_program_with_shaders<'a>(
     known_types: &HashMap<String, Vec<FieldDef>>,
     known_shaders: &HashMap<String, String>,
 ) -> ParsedModule {
+    let empty_css = HashMap::new();
+    let mut import_ctx = ModuleImportContext::new(known_shaders, &empty_css, None);
+    lower_program_with_context(
+        program,
+        source_file,
+        stylesheet,
+        known_types,
+        &mut import_ctx,
+    )
+}
+
+/// Lower a parsed Oxc `Program` with full project context (shaders, CSS Modules, JSON, assets).
+pub fn lower_program_with_context<'a>(
+    program: &Program<'a>,
+    source_file: &'a SourceFile<'a>,
+    stylesheet: &'a CssStylesheet,
+    known_types: &HashMap<String, Vec<FieldDef>>,
+    import_ctx: &mut ModuleImportContext<'_>,
+) -> ParsedModule {
     let mut types = Vec::new();
     let mut local_structs = known_types.clone();
-    let mut shader_imports: HashMap<String, String> = HashMap::new();
+    let mut file_imports = FileImports::default();
     let mut constants = Vec::new();
     let mut const_types: HashMap<String, TypeIR> = HashMap::new();
     let mut helpers = Vec::new();
@@ -76,15 +152,35 @@ pub fn lower_program_with_shaders<'a>(
     let mut default_export_name: Option<String> = None;
     let mut named_exports: HashSet<String> = HashSet::new();
 
-    // Pass 1: collect type definitions and WGSL shader imports so props and shader refs resolve cleanly.
+    // Pass 1: collect type definitions and module imports (WGSL, CSS Modules, JSON, assets).
     for stmt in &program.body {
         match stmt {
             Statement::ImportDeclaration(import_decl) => {
                 collect_shader_import(
                     import_decl,
                     source_file.path,
-                    known_shaders,
-                    &mut shader_imports,
+                    import_ctx.known_shaders,
+                    &mut file_imports.shader_imports,
+                );
+                collect_css_module_import(
+                    import_decl,
+                    source_file.path,
+                    import_ctx.known_css_modules,
+                    &mut file_imports.css_modules,
+                );
+                collect_json_import(
+                    import_decl,
+                    source_file,
+                    import_ctx,
+                    &mut constants,
+                    &mut const_types,
+                    &mut diagnostics,
+                );
+                collect_asset_import(
+                    import_decl,
+                    source_file.path,
+                    import_ctx,
+                    &mut file_imports.asset_imports,
                 );
             }
             Statement::TSInterfaceDeclaration(decl) => {
@@ -118,11 +214,16 @@ pub fn lower_program_with_shaders<'a>(
                         }
                         _ => {}
                     }
-                } else {
+                } else if exp.source.is_none() {
                     for spec in &exp.specifiers {
                         named_exports.insert(spec.local.name().to_string());
                     }
                 }
+                // Barrel re-exports (`export { Foo } from "./mod"`) are acknowledged as no-ops
+                // because all workspace source files are scanned.
+            }
+            Statement::ExportAllDeclaration(_) => {
+                // Barrel re-exports (`export * from "./mod"`) are acknowledged as no-ops.
             }
             Statement::ExpressionStatement(expr_stmt) if rendered_root.is_none() => {
                 rendered_root = find_rendered_root_component(&expr_stmt.expression);
@@ -134,7 +235,7 @@ pub fn lower_program_with_shaders<'a>(
     // Track which native directives were claimed by a component.
     let mut claimed_directives: HashSet<usize> = HashSet::new();
 
-    // Pass 2: collect module-level constants, contexts, helpers, and React function components.
+    // Pass 2: collect module-level constants, contexts, helpers, custom hooks, and components.
     for stmt in &program.body {
         match stmt {
             Statement::FunctionDeclaration(func) => {
@@ -146,14 +247,14 @@ pub fn lower_program_with_shaders<'a>(
                     stylesheet,
                     &local_structs,
                     &const_types,
-                    &shader_imports,
+                    &file_imports,
                     &mut routes,
                     &mut diagnostics,
                     &mut claimed_directives,
                 ) {
                     components.push(comp);
                 } else if let Some(helper) =
-                    try_lower_helper_fn(func, source_file, &shader_imports, &mut diagnostics)
+                    try_lower_helper_fn(func, source_file, &file_imports, &mut diagnostics)
                 {
                     helpers.push(helper);
                 }
@@ -167,7 +268,7 @@ pub fn lower_program_with_shaders<'a>(
                         stylesheet,
                         &local_structs,
                         &mut const_types,
-                        &shader_imports,
+                        &file_imports,
                         &mut constants,
                         &mut helpers,
                         &mut contexts,
@@ -190,7 +291,7 @@ pub fn lower_program_with_shaders<'a>(
                                 stylesheet,
                                 &local_structs,
                                 &const_types,
-                                &shader_imports,
+                                &file_imports,
                                 &mut routes,
                                 &mut diagnostics,
                                 &mut claimed_directives,
@@ -199,7 +300,7 @@ pub fn lower_program_with_shaders<'a>(
                             } else if let Some(helper) = try_lower_helper_fn(
                                 func,
                                 source_file,
-                                &shader_imports,
+                                &file_imports,
                                 &mut diagnostics,
                             ) {
                                 helpers.push(helper);
@@ -214,7 +315,7 @@ pub fn lower_program_with_shaders<'a>(
                                     stylesheet,
                                     &local_structs,
                                     &mut const_types,
-                                    &shader_imports,
+                                    &file_imports,
                                     &mut constants,
                                     &mut helpers,
                                     &mut contexts,
@@ -229,6 +330,7 @@ pub fn lower_program_with_shaders<'a>(
                     }
                 }
             }
+            Statement::ExportAllDeclaration(_) => {}
             Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
                     let fallback_name = default_component_name(source_file.path);
@@ -254,13 +356,13 @@ pub fn lower_program_with_shaders<'a>(
                             stylesheet,
                             &local_structs,
                             &const_types,
-                            &shader_imports,
+                            &file_imports,
                             &mut routes,
                             &mut diagnostics,
                             &mut claimed_directives,
                         ));
                     } else if let Some(helper) =
-                        try_lower_helper_fn(func, source_file, &shader_imports, &mut diagnostics)
+                        try_lower_helper_fn(func, source_file, &file_imports, &mut diagnostics)
                     {
                         helpers.push(helper);
                     }
@@ -290,7 +392,7 @@ pub fn lower_program_with_shaders<'a>(
                                     stylesheet,
                                     &local_structs,
                                     &const_types,
-                                    &shader_imports,
+                                    &file_imports,
                                     &mut routes,
                                     &mut diagnostics,
                                     &mut claimed_directives,
@@ -321,7 +423,7 @@ pub fn lower_program_with_shaders<'a>(
                                         stylesheet,
                                         &local_structs,
                                         &const_types,
-                                        &shader_imports,
+                                        &file_imports,
                                         &mut routes,
                                         &mut diagnostics,
                                         &mut claimed_directives,
@@ -407,32 +509,256 @@ fn collect_shader_import(
     }
 }
 
-fn resolve_shader_import(
+fn collect_css_module_import(
+    import_decl: &oxc_ast::ast::ImportDeclaration<'_>,
+    source_file_path: &str,
+    known_css_modules: &HashMap<String, HashMap<String, String>>,
+    css_modules: &mut HashMap<String, HashMap<String, String>>,
+) {
+    let raw = import_decl.source.value.as_str();
+    let clean = raw.split(['?', '#']).next().unwrap_or(raw);
+    if !clean.to_ascii_lowercase().ends_with(".module.css") {
+        return;
+    }
+    let Some(specifiers) = &import_decl.specifiers else {
+        return;
+    };
+    let Some(class_map) = resolve_known_import(source_file_path, clean, known_css_modules) else {
+        return;
+    };
+    for spec in specifiers {
+        match spec {
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(default_spec) => {
+                css_modules.insert(default_spec.local.name.to_string(), class_map.clone());
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                css_modules.insert(ns.local.name.to_string(), class_map.clone());
+            }
+            ImportDeclarationSpecifier::ImportSpecifier(named)
+                if named.imported.name() == "default" =>
+            {
+                css_modules.insert(named.local.name.to_string(), class_map.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_json_import(
+    import_decl: &oxc_ast::ast::ImportDeclaration<'_>,
+    source_file: &SourceFile<'_>,
+    import_ctx: &mut ModuleImportContext<'_>,
+    constants: &mut Vec<LocalBindingIR>,
+    const_types: &mut HashMap<String, TypeIR>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let raw = import_decl.source.value.as_str();
+    let clean = raw.split(['?', '#']).next().unwrap_or(raw);
+    if !clean.to_ascii_lowercase().ends_with(".json") {
+        return;
+    }
+    let Some(specifiers) = &import_decl.specifiers else {
+        return;
+    };
+    let Some(project_dir) = import_ctx.project_dir else {
+        return;
+    };
+    let Some(resolved) = resolve_project_file(project_dir, source_file.path, clean) else {
+        diagnostics.push(
+            Diagnostic::warning(
+                "RUSTY_JSON_IMPORT",
+                format!("Could not locate imported JSON file `{clean}`"),
+            )
+            .with_span(source_file.source_span(import_decl.span)),
+        );
+        return;
+    };
+    let text = match fs::read_to_string(&resolved) {
+        Ok(t) => t,
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::warning(
+                    "RUSTY_JSON_IMPORT",
+                    format!("Failed to read JSON file `{clean}`: {err}"),
+                )
+                .with_span(source_file.source_span(import_decl.span)),
+            );
+            return;
+        }
+    };
+    let json_val: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(err) => {
+            diagnostics.push(
+                Diagnostic::warning(
+                    "RUSTY_JSON_IMPORT",
+                    format!("Failed to parse JSON file `{clean}`: {err}"),
+                )
+                .with_span(source_file.source_span(import_decl.span)),
+            );
+            return;
+        }
+    };
+    let init = json_value_to_expr(&json_val);
+    let resolved_str = resolved.to_string_lossy().to_string();
+    for spec in specifiers {
+        let local_name = match spec {
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(default_spec) => {
+                Some(default_spec.local.name.to_string())
+            }
+            ImportDeclarationSpecifier::ImportSpecifier(named)
+                if named.imported.name() == "default" =>
+            {
+                Some(named.local.name.to_string())
+            }
+            _ => None,
+        };
+        let Some(name) = local_name else {
+            continue;
+        };
+        const_types.insert(name.clone(), TypeIR::JsonValue);
+        if import_ctx.seen_json_constants.get(&name) == Some(&resolved_str) {
+            continue;
+        }
+        import_ctx
+            .seen_json_constants
+            .insert(name.clone(), resolved_str.clone());
+        constants.push(LocalBindingIR {
+            name,
+            ty: Some(TypeIR::JsonValue),
+            init: init.clone(),
+        });
+    }
+}
+
+fn json_value_to_expr(val: &serde_json::Value) -> ExprIR {
+    match val {
+        serde_json::Value::Null => ExprIR::NullLit,
+        serde_json::Value::Bool(b) => ExprIR::BoolLit(*b),
+        serde_json::Value::Number(n) => ExprIR::NumberLit(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(s) => ExprIR::StringLit(s.clone()),
+        serde_json::Value::Array(items) => ExprIR::ArrayLit(
+            items
+                .iter()
+                .map(|v| SpreadItem::Item(json_value_to_expr(v)))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => ExprIR::ObjectLit {
+            type_hint: None,
+            spread: None,
+            extra_spreads: vec![],
+            fields: map
+                .iter()
+                .map(|(k, v)| ObjectFieldIR {
+                    key: k.clone(),
+                    value: json_value_to_expr(v),
+                })
+                .collect(),
+            computed_fields: vec![],
+        },
+    }
+}
+
+fn collect_asset_import(
+    import_decl: &oxc_ast::ast::ImportDeclaration<'_>,
+    source_file_path: &str,
+    import_ctx: &mut ModuleImportContext<'_>,
+    asset_imports: &mut HashMap<String, String>,
+) {
+    let raw = import_decl.source.value.as_str();
+    let clean = raw.split(['?', '#']).next().unwrap_or(raw);
+    let Some(ext) = Path::new(clean)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    else {
+        return;
+    };
+    if !ASSET_EXTS.contains(&ext.as_str()) {
+        return;
+    }
+    let Some(specifiers) = &import_decl.specifiers else {
+        return;
+    };
+    let Some(project_dir) = import_ctx.project_dir else {
+        return;
+    };
+    let Some(resolved) = resolve_project_file(project_dir, source_file_path, clean) else {
+        return;
+    };
+    let source_path = resolved.to_string_lossy().to_string();
+    let relative_dest = if let Some(existing) = import_ctx.seen_assets.get(&source_path) {
+        existing.clone()
+    } else {
+        let filename = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset");
+        let base_dest = format!("assets/{filename}");
+        let dest = if import_ctx.used_asset_dests.insert(base_dest.clone()) {
+            base_dest
+        } else {
+            let stem = Path::new(filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("asset");
+            let mut idx = 2usize;
+            loop {
+                let candidate = format!("assets/{stem}_{idx}.{ext}");
+                if import_ctx.used_asset_dests.insert(candidate.clone()) {
+                    break candidate;
+                }
+                idx += 1;
+            }
+        };
+        import_ctx
+            .seen_assets
+            .insert(source_path.clone(), dest.clone());
+        import_ctx.assets.push(AssetIR {
+            import_path: raw.to_string(),
+            relative_dest: dest.clone(),
+            source_path,
+        });
+        dest
+    };
+
+    for spec in specifiers {
+        match spec {
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(default_spec) => {
+                asset_imports.insert(default_spec.local.name.to_string(), relative_dest.clone());
+            }
+            ImportDeclarationSpecifier::ImportSpecifier(named)
+                if named.imported.name() == "default" =>
+            {
+                asset_imports.insert(named.local.name.to_string(), relative_dest.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_known_import<'m, V>(
     source_file_path: &str,
     clean_specifier: &str,
-    known_shaders: &HashMap<String, String>,
-) -> String {
+    known: &'m HashMap<String, V>,
+) -> Option<&'m V> {
     if let Some(rest) = clean_specifier
         .strip_prefix("@/")
         .or_else(|| clean_specifier.strip_prefix("~/"))
     {
         let candidate = normalize_posix_path(&format!("src/{rest}"));
-        if let Some(const_name) = known_shaders.get(&candidate) {
-            return const_name.clone();
+        if let Some(val) = known.get(&candidate) {
+            return Some(val);
         }
         let stripped = normalize_posix_path(rest);
-        if let Some(const_name) = known_shaders.get(&stripped) {
-            return const_name.clone();
-        }
+        known.get(&stripped)
     } else if clean_specifier.starts_with('/') {
         let stripped = normalize_posix_path(clean_specifier.trim_start_matches('/'));
-        if let Some(const_name) = known_shaders.get(&stripped) {
-            return const_name.clone();
+        if let Some(val) = known.get(&stripped) {
+            return Some(val);
         }
         let in_src = normalize_posix_path(&format!("src/{stripped}"));
-        if let Some(const_name) = known_shaders.get(&in_src) {
-            return const_name.clone();
-        }
+        known.get(&in_src)
     } else {
         let base_dir = Path::new(source_file_path)
             .parent()
@@ -444,9 +770,54 @@ fn resolve_shader_import(
             format!("{base_dir}/{clean_specifier}")
         };
         let normalized = normalize_posix_path(&joined);
-        if let Some(const_name) = known_shaders.get(&normalized) {
-            return const_name.clone();
+        known.get(&normalized)
+    }
+}
+
+fn resolve_project_file(
+    project_dir: &Path,
+    source_file_path: &str,
+    clean_specifier: &str,
+) -> Option<PathBuf> {
+    let candidates = if let Some(rest) = clean_specifier
+        .strip_prefix("@/")
+        .or_else(|| clean_specifier.strip_prefix("~/"))
+    {
+        vec![
+            project_dir.join(normalize_posix_path(&format!("src/{rest}"))),
+            project_dir.join(normalize_posix_path(rest)),
+        ]
+    } else if clean_specifier.starts_with('/') {
+        let stripped = normalize_posix_path(clean_specifier.trim_start_matches('/'));
+        vec![
+            project_dir.join(&stripped),
+            project_dir.join(normalize_posix_path(&format!("src/{stripped}"))),
+        ]
+    } else {
+        let base_dir = project_dir
+            .join(source_file_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| project_dir.to_path_buf());
+        vec![base_dir.join(clean_specifier)]
+    };
+
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(fs::canonicalize(&cand).unwrap_or(cand));
         }
+    }
+    None
+}
+
+fn resolve_shader_import(
+    source_file_path: &str,
+    clean_specifier: &str,
+    known_shaders: &HashMap<String, String>,
+) -> String {
+    if let Some(const_name) = resolve_known_import(source_file_path, clean_specifier, known_shaders)
+    {
+        return const_name.clone();
     }
 
     let stem = Path::new(clean_specifier)
@@ -485,7 +856,7 @@ fn handle_module_declarator<'a>(
     stylesheet: &'a CssStylesheet,
     struct_types: &HashMap<String, Vec<FieldDef>>,
     const_types: &mut HashMap<String, TypeIR>,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
     constants: &mut Vec<LocalBindingIR>,
     helpers: &mut Vec<HelperFnIR>,
     contexts: &mut Vec<ContextDefIR>,
@@ -513,8 +884,7 @@ fn handle_module_declarator<'a>(
             .as_ref()
             .and_then(|tp| tp.params.first())
             .map(lower_ts_type);
-        let mut expr_lowerer =
-            ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
+        let mut expr_lowerer = file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
         let default_value = call
             .arguments
             .first()
@@ -553,7 +923,7 @@ fn handle_module_declarator<'a>(
                         stylesheet,
                         struct_types,
                         const_types,
-                        shader_imports,
+                        file_imports,
                         routes,
                         diagnostics,
                         claimed_directives,
@@ -581,7 +951,7 @@ fn handle_module_declarator<'a>(
                         stylesheet,
                         struct_types,
                         const_types,
-                        shader_imports,
+                        file_imports,
                         routes,
                         diagnostics,
                         claimed_directives,
@@ -598,7 +968,7 @@ fn handle_module_declarator<'a>(
         }
     }
 
-    // Lower non-component arrow/function expressions as module-level helpers.
+    // Lower non-component arrow/function expressions as module-level helpers or custom hooks.
     match unwrapped {
         Expression::ArrowFunctionExpression(arrow) => {
             let params = lower_formal_params(&arrow.params.items);
@@ -606,16 +976,28 @@ fn handle_module_declarator<'a>(
                 .return_type
                 .as_ref()
                 .map(|ann| lower_ts_type(&ann.type_annotation));
-            let mut expr_lowerer =
-                ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
-            let body = if arrow.expression
-                && let Some(Statement::ExpressionStatement(s)) = arrow.body.statements.first()
-            {
-                vec![rusty_ir::StmtIR::Return(Some(
-                    expr_lowerer.lower_expr(&s.expression),
-                ))]
+            let takes_cx = is_custom_hook_name(&name);
+            let body = if takes_cx {
+                lower_custom_hook_stmts(
+                    &arrow.body.statements,
+                    arrow.expression,
+                    &params,
+                    source_file,
+                    file_imports,
+                    diagnostics,
+                )
             } else {
-                expr_lowerer.lower_stmts(&arrow.body.statements)
+                let mut expr_lowerer =
+                    file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+                if arrow.expression
+                    && let Some(Statement::ExpressionStatement(s)) = arrow.body.statements.first()
+                {
+                    vec![rusty_ir::StmtIR::Return(Some(
+                        expr_lowerer.lower_expr(&s.expression),
+                    ))]
+                } else {
+                    expr_lowerer.lower_stmts(&arrow.body.statements)
+                }
             };
             let is_async = arrow.r#async || stmts_contain_async(&body);
             helpers.push(HelperFnIR {
@@ -624,6 +1006,7 @@ fn handle_module_declarator<'a>(
                 return_type,
                 body,
                 is_async,
+                takes_cx,
             });
             return;
         }
@@ -634,9 +1017,21 @@ fn handle_module_declarator<'a>(
                     .return_type
                     .as_ref()
                     .map(|ann| lower_ts_type(&ann.type_annotation));
-                let mut expr_lowerer =
-                    ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
-                let body = expr_lowerer.lower_stmts(&func_body.statements);
+                let takes_cx = is_custom_hook_name(&name);
+                let body = if takes_cx {
+                    lower_custom_hook_stmts(
+                        &func_body.statements,
+                        false,
+                        &params,
+                        source_file,
+                        file_imports,
+                        diagnostics,
+                    )
+                } else {
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+                    expr_lowerer.lower_stmts(&func_body.statements)
+                };
                 let is_async = func.r#async || stmts_contain_async(&body);
                 helpers.push(HelperFnIR {
                     name,
@@ -644,6 +1039,7 @@ fn handle_module_declarator<'a>(
                     return_type,
                     body,
                     is_async,
+                    takes_cx,
                 });
                 return;
             }
@@ -654,8 +1050,7 @@ fn handle_module_declarator<'a>(
     // Otherwise lower as a module-level constant.
     let ty = binding_pattern_type(&declarator.id);
     let hint = ty.as_ref().and_then(named_element_hint);
-    let mut expr_lowerer =
-        ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
+    let mut expr_lowerer = file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
     let init = expr_lowerer.lower_expr_with_hint(init_expr, hint.as_deref());
     let resolved_ty = ty
         .clone()
@@ -667,7 +1062,7 @@ fn handle_module_declarator<'a>(
 fn try_lower_helper_fn<'a>(
     func: &Function<'a>,
     source_file: &'a SourceFile<'a>,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<HelperFnIR> {
     let name = func.id.as_ref()?.name.to_string();
@@ -677,9 +1072,20 @@ fn try_lower_helper_fn<'a>(
         .return_type
         .as_ref()
         .map(|ann| lower_ts_type(&ann.type_annotation));
-    let mut expr_lowerer =
-        ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
-    let body = expr_lowerer.lower_stmts(&func_body.statements);
+    let takes_cx = is_custom_hook_name(&name);
+    let body = if takes_cx {
+        lower_custom_hook_stmts(
+            &func_body.statements,
+            false,
+            &params,
+            source_file,
+            file_imports,
+            diagnostics,
+        )
+    } else {
+        let mut expr_lowerer = file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+        expr_lowerer.lower_stmts(&func_body.statements)
+    };
     let is_async = func.r#async || stmts_contain_async(&body);
     Some(HelperFnIR {
         name,
@@ -687,7 +1093,573 @@ fn try_lower_helper_fn<'a>(
         return_type,
         body,
         is_async,
+        takes_cx,
     })
+}
+
+fn is_custom_hook_name(name: &str) -> bool {
+    name.strip_prefix("use")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn lower_custom_hook_stmts<'a>(
+    stmts: &[Statement<'a>],
+    is_expr_arrow: bool,
+    params: &[rusty_ir::ParamIR],
+    source_file: &'a SourceFile<'a>,
+    file_imports: &FileImports,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<rusty_ir::StmtIR> {
+    let mut type_env = HashMap::new();
+    for p in params {
+        if let Some(ty) = &p.ty {
+            type_env.insert(p.name.clone(), ty.clone());
+        }
+    }
+
+    if is_expr_arrow && let Some(Statement::ExpressionStatement(s)) = stmts.first() {
+        let mut expr_lowerer = file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+        return vec![rusty_ir::StmtIR::Return(Some(
+            expr_lowerer.lower_expr(&s.expression),
+        ))];
+    }
+
+    let mut out = Vec::new();
+    let mut hook_counter = 0usize;
+    for stmt in stmts {
+        match stmt {
+            Statement::VariableDeclaration(decl) => {
+                let mut handled_all = false;
+                let mut stmt_out = Vec::new();
+                for declarator in &decl.declarations {
+                    if try_lower_custom_hook_var(
+                        declarator,
+                        source_file,
+                        file_imports,
+                        &mut type_env,
+                        &mut hook_counter,
+                        &mut stmt_out,
+                        diagnostics,
+                    ) {
+                        handled_all = true;
+                    } else {
+                        handled_all = false;
+                        break;
+                    }
+                }
+                if handled_all {
+                    out.extend(stmt_out);
+                } else {
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+                    out.extend(expr_lowerer.lower_stmts(std::slice::from_ref(stmt)));
+                }
+            }
+            Statement::ExpressionStatement(expr_stmt) => {
+                if let Some(
+                    HookIR::UseEffect {
+                        body,
+                        deps,
+                        is_async,
+                    }
+                    | HookIR::UseLayoutEffect {
+                        body,
+                        deps,
+                        is_async,
+                    },
+                ) = try_lower_standalone_hook(
+                    &expr_stmt.expression,
+                    source_file,
+                    file_imports,
+                    diagnostics,
+                ) {
+                    let is_layout = matches!(
+                        unwrap_expr(&expr_stmt.expression),
+                        Expression::CallExpression(c)
+                            if matches!(extract_hook_name(&c.callee), Some(("useLayoutEffect", _)))
+                    );
+                    let callee_name = if is_layout {
+                        "__rusty_hook_use_layout_effect"
+                    } else {
+                        "__rusty_hook_use_effect"
+                    };
+                    let mut args = vec![ExprIR::ArrowFn {
+                        params: vec![],
+                        body: ArrowBody::Block(body),
+                        is_async,
+                    }];
+                    if let Some(d) = deps {
+                        args.push(ExprIR::ArrayLit(
+                            d.into_iter().map(SpreadItem::Item).collect(),
+                        ));
+                    }
+                    out.push(rusty_ir::StmtIR::Expr(ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident(callee_name.to_string())),
+                        args,
+                    }));
+                } else {
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+                    out.extend(expr_lowerer.lower_stmts(std::slice::from_ref(stmt)));
+                }
+            }
+            _ => {
+                let mut expr_lowerer =
+                    file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+                out.extend(expr_lowerer.lower_stmts(std::slice::from_ref(stmt)));
+            }
+        }
+    }
+    out
+}
+
+fn try_lower_custom_hook_var<'a>(
+    declarator: &VariableDeclarator<'a>,
+    source_file: &'a SourceFile<'a>,
+    file_imports: &FileImports,
+    type_env: &mut HashMap<String, TypeIR>,
+    hook_counter: &mut usize,
+    out: &mut Vec<rusty_ir::StmtIR>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let Some(init_expr) = &declarator.init else {
+        return false;
+    };
+    let Expression::CallExpression(call) = unwrap_expr(init_expr) else {
+        return false;
+    };
+    let Some((hook_name, is_react_ns)) = extract_hook_name(&call.callee) else {
+        return false;
+    };
+    let mut expr_lowerer = file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+    let next_tmp = |counter: &mut usize| {
+        let name = format!("__rusty_hook_{}", *counter);
+        *counter += 1;
+        name
+    };
+
+    match hook_name {
+        "useState" => {
+            if let BindingPatternKind::ArrayPattern(arr) = &declarator.id.kind {
+                let (state_var, setter_var) = extract_state_pair(arr);
+                let explicit_ty = call
+                    .type_parameters
+                    .as_ref()
+                    .and_then(|tp| tp.params.first())
+                    .map(lower_ts_type);
+                let initial = call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|e| unwrap_lazy_initializer(e, &mut expr_lowerer))
+                    .unwrap_or(ExprIR::NullLit);
+                let value_type =
+                    explicit_ty.unwrap_or_else(|| infer_hook_state_type(&initial, type_env));
+                type_env.insert(state_var.clone(), value_type.clone());
+                let tmp = next_tmp(hook_counter);
+                out.push(rusty_ir::StmtIR::Let {
+                    name: tmp.clone(),
+                    ty: Some(value_type),
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_state".to_string())),
+                        args: vec![initial],
+                    },
+                    mutable: false,
+                });
+                out.push(rusty_ir::StmtIR::Let {
+                    name: state_var,
+                    ty: None,
+                    init: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident(tmp.clone())),
+                        property: "0".to_string(),
+                    },
+                    mutable: false,
+                });
+                out.push(rusty_ir::StmtIR::Let {
+                    name: setter_var,
+                    ty: None,
+                    init: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident(tmp)),
+                        property: "1".to_string(),
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useTransition" => {
+            if let BindingPatternKind::ArrayPattern(arr) = &declarator.id.kind {
+                let is_pending_var = arr
+                    .elements
+                    .first()
+                    .and_then(|el| el.as_ref())
+                    .and_then(binding_ident_name)
+                    .unwrap_or_else(|| "isPending".to_string());
+                let start_var = arr
+                    .elements
+                    .get(1)
+                    .and_then(|el| el.as_ref())
+                    .and_then(binding_ident_name)
+                    .unwrap_or_else(|| "startTransition".to_string());
+                type_env.insert(is_pending_var.clone(), TypeIR::Bool);
+                let tmp = next_tmp(hook_counter);
+                out.push(rusty_ir::StmtIR::Let {
+                    name: tmp.clone(),
+                    ty: None,
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_transition".to_string())),
+                        args: vec![],
+                    },
+                    mutable: false,
+                });
+                out.push(rusty_ir::StmtIR::Let {
+                    name: is_pending_var,
+                    ty: None,
+                    init: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident(tmp.clone())),
+                        property: "0".to_string(),
+                    },
+                    mutable: false,
+                });
+                out.push(rusty_ir::StmtIR::Let {
+                    name: start_var,
+                    ty: None,
+                    init: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident(tmp)),
+                        property: "1".to_string(),
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useReducer" => {
+            if let BindingPatternKind::ArrayPattern(arr) = &declarator.id.kind {
+                let state_var = arr
+                    .elements
+                    .first()
+                    .and_then(|el| el.as_ref())
+                    .and_then(binding_ident_name)
+                    .unwrap_or_else(|| "state".to_string());
+                let dispatch_var = arr
+                    .elements
+                    .get(1)
+                    .and_then(|el| el.as_ref())
+                    .and_then(binding_ident_name)
+                    .unwrap_or_else(|| "dispatch".to_string());
+                let reducer = call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|e| expr_lowerer.lower_expr(e))
+                    .unwrap_or(ExprIR::NullLit);
+                let init_arg = call
+                    .arguments
+                    .get(1)
+                    .and_then(|a| a.as_expression())
+                    .map(|e| expr_lowerer.lower_expr(e))
+                    .unwrap_or(ExprIR::NullLit);
+                let initial =
+                    if let Some(init_fn) = call.arguments.get(2).and_then(|a| a.as_expression()) {
+                        ExprIR::Call {
+                            callee: Box::new(expr_lowerer.lower_expr(init_fn)),
+                            args: vec![init_arg],
+                        }
+                    } else {
+                        init_arg
+                    };
+                let state_type = call
+                    .type_parameters
+                    .as_ref()
+                    .and_then(|tp| tp.params.first())
+                    .map(lower_ts_type)
+                    .unwrap_or_else(|| infer_hook_state_type(&initial, type_env));
+                type_env.insert(state_var.clone(), state_type.clone());
+                let tmp = next_tmp(hook_counter);
+                out.push(rusty_ir::StmtIR::Let {
+                    name: tmp.clone(),
+                    ty: Some(state_type),
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_reducer".to_string())),
+                        args: vec![reducer, initial],
+                    },
+                    mutable: false,
+                });
+                out.push(rusty_ir::StmtIR::Let {
+                    name: state_var,
+                    ty: None,
+                    init: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident(tmp.clone())),
+                        property: "0".to_string(),
+                    },
+                    mutable: false,
+                });
+                out.push(rusty_ir::StmtIR::Let {
+                    name: dispatch_var,
+                    ty: None,
+                    init: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident(tmp)),
+                        property: "1".to_string(),
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useDeferredValue" => {
+            if let Some(var_name) = binding_ident_name(&declarator.id) {
+                let explicit_ty = call
+                    .type_parameters
+                    .as_ref()
+                    .and_then(|tp| tp.params.first())
+                    .map(lower_ts_type);
+                let value = call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|e| expr_lowerer.lower_expr(e))
+                    .unwrap_or(ExprIR::NullLit);
+                let value_type =
+                    explicit_ty.unwrap_or_else(|| infer_hook_state_type(&value, type_env));
+                type_env.insert(var_name.clone(), value_type.clone());
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: Some(value_type),
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident(
+                            "__rusty_hook_use_deferred_value".to_string(),
+                        )),
+                        args: vec![value],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useRef" => {
+            if let Some(var_name) = binding_ident_name(&declarator.id) {
+                let explicit_ty = call
+                    .type_parameters
+                    .as_ref()
+                    .and_then(|tp| tp.params.first())
+                    .map(lower_ts_type);
+                let initial = call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|e| expr_lowerer.lower_expr(e))
+                    .unwrap_or(ExprIR::NullLit);
+                let value_type =
+                    explicit_ty.unwrap_or_else(|| infer_hook_state_type(&initial, type_env));
+                type_env.insert(var_name.clone(), value_type.clone());
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: Some(value_type),
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_ref".to_string())),
+                        args: vec![initial],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useMemo" => {
+            if let Some(var_name) = binding_ident_name(&declarator.id)
+                && let Some(cb) = call.arguments.first().and_then(|a| a.as_expression())
+            {
+                let explicit_ty = call
+                    .type_parameters
+                    .as_ref()
+                    .and_then(|tp| tp.params.first())
+                    .map(lower_ts_type);
+                let arrow_ir = expr_lowerer.lower_expr(cb);
+                let deps =
+                    lower_deps_arg(call.arguments.get(1), &mut expr_lowerer).unwrap_or_default();
+                let value_type = explicit_ty.unwrap_or_else(|| match &arrow_ir {
+                    ExprIR::ArrowFn { body, .. } => infer_arrow_return_type(body, type_env),
+                    _ => TypeIR::Any,
+                });
+                type_env.insert(var_name.clone(), value_type.clone());
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: Some(value_type),
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_memo".to_string())),
+                        args: vec![
+                            arrow_ir,
+                            ExprIR::ArrayLit(deps.into_iter().map(SpreadItem::Item).collect()),
+                        ],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useCallback" => {
+            if let Some(var_name) = binding_ident_name(&declarator.id)
+                && let Some(cb) = call.arguments.first().and_then(|a| a.as_expression())
+            {
+                let arrow_ir = expr_lowerer.lower_expr(cb);
+                let deps =
+                    lower_deps_arg(call.arguments.get(1), &mut expr_lowerer).unwrap_or_default();
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: None,
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_callback".to_string())),
+                        args: vec![
+                            arrow_ir,
+                            ExprIR::ArrayLit(deps.into_iter().map(SpreadItem::Item).collect()),
+                        ],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useContext" => {
+            if let Some(var_name) = binding_ident_name(&declarator.id) {
+                let context_name = call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .and_then(|e| match unwrap_expr(e) {
+                        Expression::Identifier(id) => Some(id.name.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Context".to_string());
+                let value_type = binding_pattern_type(&declarator.id)
+                    .or_else(|| {
+                        call.type_parameters
+                            .as_ref()
+                            .and_then(|tp| tp.params.first())
+                            .map(lower_ts_type)
+                    })
+                    .unwrap_or(TypeIR::Any);
+                type_env.insert(var_name.clone(), value_type.clone());
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: Some(value_type),
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_context".to_string())),
+                        args: vec![ExprIR::StringLit(context_name)],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useId" => {
+            if let Some(var_name) = binding_ident_name(&declarator.id) {
+                type_env.insert(var_name.clone(), TypeIR::String);
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: Some(TypeIR::String),
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_id".to_string())),
+                        args: vec![],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useNavigate" if !is_react_ns => {
+            if let Some(var_name) = binding_ident_name(&declarator.id) {
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: None,
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_navigate".to_string())),
+                        args: vec![],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useParams" if !is_react_ns => {
+            if let Some(var_name) = binding_ident_name(&declarator.id) {
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: None,
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_params".to_string())),
+                        args: vec![],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useLocation" if !is_react_ns => {
+            if let Some(var_name) = binding_ident_name(&declarator.id) {
+                out.push(rusty_ir::StmtIR::Let {
+                    name: var_name,
+                    ty: None,
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_hook_use_location".to_string())),
+                        args: vec![],
+                    },
+                    mutable: false,
+                });
+                return true;
+            }
+        }
+        "useSearchParams" if !is_react_ns => {
+            if let BindingPatternKind::ArrayPattern(arr) = &declarator.id.kind {
+                let params_var = arr
+                    .elements
+                    .first()
+                    .and_then(|el| el.as_ref())
+                    .and_then(binding_ident_name)
+                    .unwrap_or_else(|| "searchParams".to_string());
+                let setter_var = arr
+                    .elements
+                    .get(1)
+                    .and_then(|el| el.as_ref())
+                    .and_then(binding_ident_name);
+                let tmp = next_tmp(hook_counter);
+                out.push(rusty_ir::StmtIR::Let {
+                    name: tmp.clone(),
+                    ty: None,
+                    init: ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident(
+                            "__rusty_hook_use_search_params".to_string(),
+                        )),
+                        args: vec![],
+                    },
+                    mutable: false,
+                });
+                out.push(rusty_ir::StmtIR::Let {
+                    name: params_var,
+                    ty: None,
+                    init: ExprIR::Member {
+                        object: Box::new(ExprIR::Ident(tmp.clone())),
+                        property: "0".to_string(),
+                    },
+                    mutable: false,
+                });
+                if let Some(sv) = setter_var {
+                    out.push(rusty_ir::StmtIR::Let {
+                        name: sv,
+                        ty: None,
+                        init: ExprIR::Member {
+                            object: Box::new(ExprIR::Ident(tmp)),
+                            property: "1".to_string(),
+                        },
+                        mutable: false,
+                    });
+                }
+                return true;
+            }
+        }
+        _ => {}
+    }
+
+    false
 }
 
 fn unwrap_hoc_expr<'e, 'a>(mut expr: &'e Expression<'a>) -> &'e Expression<'a> {
@@ -728,7 +1700,7 @@ fn try_lower_function_component<'a>(
     stylesheet: &'a CssStylesheet,
     struct_types: &HashMap<String, Vec<FieldDef>>,
     const_types: &HashMap<String, TypeIR>,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
     routes: &mut Vec<RouteIR>,
     diagnostics: &mut Vec<Diagnostic>,
     claimed_directives: &mut HashSet<usize>,
@@ -756,7 +1728,7 @@ fn try_lower_function_component<'a>(
         stylesheet,
         struct_types,
         const_types,
-        shader_imports,
+        file_imports,
         routes,
         diagnostics,
         claimed_directives,
@@ -778,7 +1750,7 @@ fn lower_component_parts<'a>(
     stylesheet: &'a CssStylesheet,
     struct_types: &HashMap<String, Vec<FieldDef>>,
     const_types: &HashMap<String, TypeIR>,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
     routes: &mut Vec<RouteIR>,
     diagnostics: &mut Vec<Diagnostic>,
     claimed_directives: &mut HashSet<usize>,
@@ -788,7 +1760,7 @@ fn lower_component_parts<'a>(
         fc_props_ty.as_ref(),
         fc_inline_fields,
         struct_types,
-        shader_imports,
+        file_imports,
         source_file,
         diagnostics,
     );
@@ -800,14 +1772,21 @@ fn lower_component_parts<'a>(
 
     let mut hooks = Vec::new();
     let mut locals = Vec::new();
+    let mut local_objects: HashMap<String, Vec<(String, ExprIR)>> = HashMap::new();
     let mut handlers = Vec::new();
     let mut body = ViewNodeIR::Empty;
     let mut early_returns: Vec<(ExprIR, ViewNodeIR)> = Vec::new();
     let mut destruct_counter = 0usize;
 
     if is_expr_arrow && let Some(Statement::ExpressionStatement(expr_stmt)) = stmts.first() {
-        let mut jsx_lowerer = JsxLowerer::new(source_file, stylesheet, diagnostics, routes)
-            .with_shader_imports(shader_imports);
+        let mut jsx_lowerer = file_imports
+            .apply_jsx(JsxLowerer::new(
+                source_file,
+                stylesheet,
+                diagnostics,
+                routes,
+            ))
+            .with_local_objects(&local_objects);
         body = jsx_lowerer.lower_view_expr(&expr_stmt.expression);
     } else {
         for stmt in stmts {
@@ -817,10 +1796,11 @@ fn lower_component_parts<'a>(
                         lower_component_var(
                             declarator,
                             source_file,
-                            shader_imports,
+                            file_imports,
                             &mut type_env,
                             &mut hooks,
                             &mut locals,
+                            &mut local_objects,
                             &mut handlers,
                             &mut destruct_counter,
                             diagnostics,
@@ -831,7 +1811,7 @@ fn lower_component_parts<'a>(
                     if let Some(hook) = try_lower_standalone_hook(
                         &expr_stmt.expression,
                         source_file,
-                        shader_imports,
+                        file_imports,
                         diagnostics,
                     ) {
                         hooks.push(hook);
@@ -843,8 +1823,8 @@ fn lower_component_parts<'a>(
                     {
                         let params = lower_formal_params(&func.params.items);
                         let keydown_param = detect_handler_event_param(&params);
-                        let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                            .with_shader_imports(shader_imports)
+                        let mut expr_lowerer = file_imports
+                            .apply_expr(ExprLowerer::new(source_file, diagnostics))
                             .with_keydown_param(keydown_param);
                         let lowered_body = expr_lowerer.lower_stmts(&func_body.statements);
                         let is_async = func.r#async || stmts_contain_async(&lowered_body);
@@ -861,12 +1841,13 @@ fn lower_component_parts<'a>(
                         &if_stmt.consequent,
                         source_file,
                         stylesheet,
-                        shader_imports,
+                        file_imports,
+                        &local_objects,
                         routes,
                         diagnostics,
                     ) {
-                        let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                            .with_shader_imports(shader_imports);
+                        let mut expr_lowerer =
+                            file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
                         let test = expr_lowerer.lower_expr(&if_stmt.test);
                         early_returns.push((test, early_view));
                         if let Some(alt) = &if_stmt.alternate
@@ -874,7 +1855,8 @@ fn lower_component_parts<'a>(
                                 alt,
                                 source_file,
                                 stylesheet,
-                                shader_imports,
+                                file_imports,
+                                &local_objects,
                                 routes,
                                 diagnostics,
                             )
@@ -885,9 +1867,14 @@ fn lower_component_parts<'a>(
                 }
                 Statement::ReturnStatement(ret) => {
                     if let Some(arg) = &ret.argument {
-                        let mut jsx_lowerer =
-                            JsxLowerer::new(source_file, stylesheet, diagnostics, routes)
-                                .with_shader_imports(shader_imports);
+                        let mut jsx_lowerer = file_imports
+                            .apply_jsx(JsxLowerer::new(
+                                source_file,
+                                stylesheet,
+                                diagnostics,
+                                routes,
+                            ))
+                            .with_local_objects(&local_objects);
                         body = jsx_lowerer.lower_view_expr(arg);
                     } else {
                         body = ViewNodeIR::Empty;
@@ -947,10 +1934,11 @@ fn lower_component_parts<'a>(
 fn lower_component_var<'a>(
     declarator: &VariableDeclarator<'a>,
     source_file: &'a SourceFile<'a>,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
     type_env: &mut HashMap<String, TypeIR>,
     hooks: &mut Vec<HookIR>,
     locals: &mut Vec<LocalBindingIR>,
+    local_objects: &mut HashMap<String, Vec<(String, ExprIR)>>,
     handlers: &mut Vec<HandlerIR>,
     destruct_counter: &mut usize,
     diagnostics: &mut Vec<Diagnostic>,
@@ -960,7 +1948,8 @@ fn lower_component_var<'a>(
     };
     let unwrapped = unwrap_expr(init_expr);
 
-    // Check hook calls: useState, useReducer, useContext, useId, useMemo, useCallback, useRef, useNavigate, useParams, useLocation, useSearchParams
+    // Check hook calls: useState, useReducer, useContext, useId, useMemo, useCallback, useRef,
+    // useTransition, useDeferredValue, useNavigate, useParams, useLocation, useSearchParams
     if let Expression::CallExpression(call) = unwrapped
         && let Some((hook_name, is_react_ns)) = extract_hook_name(&call.callee)
     {
@@ -973,8 +1962,8 @@ fn lower_component_var<'a>(
                         .as_ref()
                         .and_then(|tp| tp.params.first())
                         .map(lower_ts_type);
-                    let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                        .with_shader_imports(shader_imports);
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
                     let initial = call
                         .arguments
                         .first()
@@ -993,6 +1982,54 @@ fn lower_component_var<'a>(
                     return;
                 }
             }
+            "useTransition" => {
+                if let BindingPatternKind::ArrayPattern(arr) = &declarator.id.kind {
+                    let is_pending_var = arr
+                        .elements
+                        .first()
+                        .and_then(|el| el.as_ref())
+                        .and_then(binding_ident_name)
+                        .unwrap_or_else(|| "isPending".to_string());
+                    let start_var = arr
+                        .elements
+                        .get(1)
+                        .and_then(|el| el.as_ref())
+                        .and_then(binding_ident_name)
+                        .unwrap_or_else(|| "startTransition".to_string());
+                    type_env.insert(is_pending_var.clone(), TypeIR::Bool);
+                    hooks.push(HookIR::UseTransition {
+                        is_pending_var,
+                        start_var,
+                    });
+                    return;
+                }
+            }
+            "useDeferredValue" => {
+                if let Some(var_name) = binding_ident_name(&declarator.id) {
+                    let explicit_ty = call
+                        .type_parameters
+                        .as_ref()
+                        .and_then(|tp| tp.params.first())
+                        .map(lower_ts_type);
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+                    let value = call
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .map(|e| expr_lowerer.lower_expr(e))
+                        .unwrap_or(ExprIR::NullLit);
+                    let value_type =
+                        explicit_ty.unwrap_or_else(|| infer_hook_state_type(&value, type_env));
+                    type_env.insert(var_name.clone(), value_type.clone());
+                    hooks.push(HookIR::UseDeferredValue {
+                        var_name,
+                        value,
+                        value_type,
+                    });
+                    return;
+                }
+            }
             "useReducer" => {
                 if let BindingPatternKind::ArrayPattern(arr) = &declarator.id.kind {
                     let state_var = arr
@@ -1007,8 +2044,8 @@ fn lower_component_var<'a>(
                         .and_then(|el| el.as_ref())
                         .and_then(binding_ident_name)
                         .unwrap_or_else(|| "dispatch".to_string());
-                    let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                        .with_shader_imports(shader_imports);
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
                     let reducer = call
                         .arguments
                         .first()
@@ -1126,8 +2163,8 @@ fn lower_component_var<'a>(
                         .as_ref()
                         .and_then(|tp| tp.params.first())
                         .map(lower_ts_type);
-                    let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                        .with_shader_imports(shader_imports);
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
                     let initial = call
                         .arguments
                         .first()
@@ -1154,8 +2191,8 @@ fn lower_component_var<'a>(
                         .as_ref()
                         .and_then(|tp| tp.params.first())
                         .map(lower_ts_type);
-                    let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                        .with_shader_imports(shader_imports);
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
                     let body = match unwrap_expr(cb) {
                         Expression::ArrowFunctionExpression(arrow) => {
                             if arrow.expression
@@ -1195,8 +2232,8 @@ fn lower_component_var<'a>(
                 if let Some(var_name) = binding_ident_name(&declarator.id)
                     && let Some(cb) = call.arguments.first().and_then(|a| a.as_expression())
                 {
-                    let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                        .with_shader_imports(shader_imports);
+                    let mut expr_lowerer =
+                        file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
                     let (params, body) = match unwrap_expr(cb) {
                         Expression::ArrowFunctionExpression(arrow) => (
                             lower_formal_params(&arrow.params.items),
@@ -1246,8 +2283,7 @@ fn lower_component_var<'a>(
 
     let Some(name) = binding_ident_name(&declarator.id) else {
         // Desugar destructuring declarations (`const { a, b = 1 } = obj;` or `const [x, y] = arr;`).
-        let mut expr_lowerer =
-            ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
+        let mut expr_lowerer = file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
         let lowered_init = expr_lowerer.lower_expr(init_expr);
         let source_expr = if matches!(lowered_init, ExprIR::Ident(_)) {
             lowered_init
@@ -1278,8 +2314,8 @@ fn lower_component_var<'a>(
         Expression::ArrowFunctionExpression(arrow) => {
             let params = lower_formal_params(&arrow.params.items);
             let keydown_param = detect_handler_event_param(&params);
-            let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                .with_shader_imports(shader_imports)
+            let mut expr_lowerer = file_imports
+                .apply_expr(ExprLowerer::new(source_file, diagnostics))
                 .with_keydown_param(keydown_param);
             let body = expr_lowerer.lower_stmts(&arrow.body.statements);
             let is_async = arrow.r#async || stmts_contain_async(&body);
@@ -1294,8 +2330,8 @@ fn lower_component_var<'a>(
         Expression::FunctionExpression(func) => {
             let params = lower_formal_params(&func.params.items);
             let keydown_param = detect_handler_event_param(&params);
-            let mut expr_lowerer = ExprLowerer::new(source_file, diagnostics)
-                .with_shader_imports(shader_imports)
+            let mut expr_lowerer = file_imports
+                .apply_expr(ExprLowerer::new(source_file, diagnostics))
                 .with_keydown_param(keydown_param);
             let body = func
                 .body
@@ -1311,14 +2347,41 @@ fn lower_component_var<'a>(
             });
             return;
         }
+        Expression::ObjectExpression(obj) => {
+            let mut expr_lowerer =
+                file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
+            let mut fields = Vec::new();
+            for prop in &obj.properties {
+                match prop {
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        if let Some(key) = property_key_name(&p.key) {
+                            fields.push((key, expr_lowerer.lower_expr(&p.value)));
+                        }
+                    }
+                    ObjectPropertyKind::SpreadProperty(s) => {
+                        if let Expression::Identifier(id) = unwrap_expr(&s.argument)
+                            && let Some(spread_fields) = local_objects.get(id.name.as_str())
+                        {
+                            fields.extend(spread_fields.clone());
+                        }
+                    }
+                }
+            }
+            let has_non_json = fields
+                .iter()
+                .any(|(_, v)| matches!(v, ExprIR::ArrowFn { .. } | ExprIR::Jsx(_)));
+            local_objects.insert(name.clone(), fields);
+            if has_non_json {
+                return;
+            }
+        }
         _ => {}
     }
 
     // Derived local binding (`const titleClass = ...`).
     let ty = binding_pattern_type(&declarator.id);
     let hint = ty.as_ref().and_then(named_element_hint);
-    let mut expr_lowerer =
-        ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
+    let mut expr_lowerer = file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
     let init = expr_lowerer.lower_expr_with_hint(init_expr, hint.as_deref());
     let inferred = ty
         .clone()
@@ -1490,7 +2553,8 @@ fn extract_early_return_view<'a>(
     stmt: &Statement<'a>,
     source_file: &'a SourceFile<'a>,
     stylesheet: &'a CssStylesheet,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
+    local_objects: &HashMap<String, Vec<(String, ExprIR)>>,
     routes: &mut Vec<RouteIR>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<ViewNodeIR> {
@@ -1508,15 +2572,21 @@ fn extract_early_return_view<'a>(
     let Some(arg) = ret_expr else {
         return Some(ViewNodeIR::Empty);
     };
-    let mut jsx_lowerer = JsxLowerer::new(source_file, stylesheet, diagnostics, routes)
-        .with_shader_imports(shader_imports);
+    let mut jsx_lowerer = file_imports
+        .apply_jsx(JsxLowerer::new(
+            source_file,
+            stylesheet,
+            diagnostics,
+            routes,
+        ))
+        .with_local_objects(local_objects);
     Some(jsx_lowerer.lower_view_expr(arg))
 }
 
 fn try_lower_standalone_hook<'a>(
     expr: &Expression<'a>,
     source_file: &'a SourceFile<'a>,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<HookIR> {
     let Expression::CallExpression(call) = unwrap_expr(expr) else {
@@ -1528,7 +2598,7 @@ fn try_lower_standalone_hook<'a>(
         "useEffect" | "useLayoutEffect" => {
             let cb = call.arguments.first()?.as_expression()?;
             let mut expr_lowerer =
-                ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
+                file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
             let (body, is_async) = match unwrap_expr(cb) {
                 Expression::ArrowFunctionExpression(arrow) => {
                     let stmts = expr_lowerer.lower_stmts(&arrow.body.statements);
@@ -1565,7 +2635,7 @@ fn try_lower_standalone_hook<'a>(
         "useFrame" if !is_react_ns => {
             let cb = call.arguments.first()?.as_expression()?;
             let mut expr_lowerer =
-                ExprLowerer::new(source_file, diagnostics).with_shader_imports(shader_imports);
+                file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
             let (params, body) = match unwrap_expr(cb) {
                 Expression::ArrowFunctionExpression(arrow) => {
                     let stmts = expr_lowerer.lower_stmts(&arrow.body.statements);
@@ -1662,7 +2732,7 @@ fn extract_props<'a>(
     fc_props_ty: Option<&TypeIR>,
     fc_inline_fields: Option<Vec<FieldDef>>,
     struct_types: &HashMap<String, Vec<FieldDef>>,
-    shader_imports: &HashMap<String, String>,
+    file_imports: &FileImports,
     source_file: &'a SourceFile<'a>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> (Vec<PropDef>, bool) {
@@ -1706,8 +2776,8 @@ fn extract_props<'a>(
                 }
                 let (default_value, has_default) = match &prop.value.kind {
                     BindingPatternKind::AssignmentPattern(assign) => {
-                        let mut lowerer = ExprLowerer::new(source_file, diagnostics)
-                            .with_shader_imports(shader_imports);
+                        let mut lowerer =
+                            file_imports.apply_expr(ExprLowerer::new(source_file, diagnostics));
                         (Some(lowerer.lower_expr(&assign.right)), true)
                     }
                     _ => (None, false),

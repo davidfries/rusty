@@ -7,8 +7,8 @@ use rusty_frontend::parse_project;
 use rusty_frontend::parse_source_file;
 use rusty_frontend::scanner::humanize_name;
 use rusty_ir::{
-    ArrowBody, BinaryOp, EventKind, ExprIR, GeometryIR, HookIR, MaterialIR, SceneNodeIR, Severity,
-    SpreadItem, StmtIR, TypeDef, TypeIR, Vec3IR, ViewNodeIR,
+    ArrowBody, AttrValue, BinaryOp, EventKind, ExprIR, GeometryIR, HookIR, MaterialIR, SceneNodeIR,
+    Severity, SpreadItem, StmtIR, TypeDef, TypeIR, Vec3IR, ViewNodeIR,
 };
 use rusty_style::{Color, CssStylesheet, Display, FontWeight, parse_css};
 
@@ -1709,4 +1709,214 @@ export async function runDemo(items: number[], opt: number | null) {
         StmtIR::Let { name, init: ExprIR::Await(inner), .. }
             if name == "res" && matches!(inner.as_ref(), ExprIR::Fetch { headers: Some(_), .. })
     )));
+}
+
+#[test]
+fn parses_wave_b_css_modules_json_assets_barrels_hooks_jsx_props_spreads_and_events() {
+    let dir = std::env::temp_dir().join(format!("rusty_frontend_wave_b_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/components")).unwrap();
+    fs::create_dir_all(dir.join("src/assets")).unwrap();
+
+    fs::write(dir.join("package.json"), r#"{ "name": "wave-b-app" }"#).unwrap();
+    fs::write(
+        dir.join("src/components/Button.module.css"),
+        ".card { display: flex; }\n.card .title { font-weight: bold; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/config.json"),
+        r#"{ "apiUrl": "https://example.com", "retries": 3, "empty": null }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("src/assets/logo.png"), [0x89, 0x50, 0x4E, 0x47]).unwrap();
+    fs::write(
+        dir.join("src/components/index.ts"),
+        "export { Card } from './Card';\nexport * from './Card';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/components/Card.tsx"),
+        "export function Card({ header }: { header?: React.ReactNode }) { return <div>{header}</div>; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/hooks.ts"),
+        r#"
+export function useCounter(initial: number): number {
+  const [count, setCount] = useState(initial);
+  useEffect(() => {
+    setCount((prev) => prev + 1);
+  }, [initial]);
+  return count;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/App.tsx"),
+        r#"
+import styles from "./components/Button.module.css";
+import config from "./config.json";
+import logo from "./assets/logo.png";
+import { Card } from "./components";
+import { useCounter } from "./hooks";
+
+export default function App() {
+  const [isPending, startTransition] = useTransition();
+  const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
+  const count = useCounter(0);
+  const a = { x: 1 };
+  const b = { y: 2 };
+  const key = "dyn";
+  const merged = { ...a, ...b, [key]: 3 };
+  const extraProps = { id: "spread-btn", disabled: true };
+
+  return (
+    <div
+      className={styles.card}
+      onDoubleClick={() => startTransition(() => setQuery("go"))}
+      onMouseDown={() => {}}
+      onMouseUp={() => {}}
+      onScroll={(sx, sy) => {}}
+    >
+      <span className={styles["title"]}>{config}</span>
+      <img src={logo} />
+      <Card header={<h2>Hi</h2>} {...{ extra: true }} />
+      <button {...extraProps} {...{ title: "inline" }}>{count}</button>
+      <span>{isPending ? "loading" : deferredQuery}</span>
+      <span>{merged}</span>
+    </div>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    let app = parse_project(&dir).expect("parse wave b project");
+
+    // CSS Module scoping
+    assert!(app.stylesheet.classes.contains_key("button_module__card"));
+    assert!(app.stylesheet.rules.iter().any(|r| {
+        r.segments.iter().any(|(part, _)| {
+            part.classes.contains(&"button_module__card".to_string())
+                || part.classes.contains(&"button_module__title".to_string())
+        })
+    }));
+
+    // JSON import -> module constant
+    assert!(
+        app.constants
+            .iter()
+            .any(|c| c.name == "config" && c.ty == Some(TypeIR::JsonValue))
+    );
+
+    // Asset import -> AppIR::assets
+    assert_eq!(app.assets.len(), 1);
+    assert_eq!(app.assets[0].relative_dest, "assets/logo.png");
+
+    // Custom hook -> HelperFnIR with takes_cx: true
+    let use_counter = app
+        .helpers
+        .iter()
+        .find(|h| h.name == "useCounter")
+        .expect("useCounter helper");
+    assert!(use_counter.takes_cx);
+
+    // Barrel file produces no components or browser-API warnings
+    assert!(
+        !app.diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_BROWSER_API" || d.code == "RUSTY_JSON_IMPORT")
+    );
+
+    let app_comp = app.components.iter().find(|c| c.name == "App").unwrap();
+    assert!(
+        app_comp
+            .hooks
+            .iter()
+            .any(|h| matches!(h, HookIR::UseTransition { is_pending_var, start_var } if is_pending_var == "isPending" && start_var == "startTransition"))
+    );
+    assert!(app_comp.hooks.iter().any(
+        |h| matches!(h, HookIR::UseDeferredValue { var_name, .. } if var_name == "deferredQuery")
+    ));
+
+    // Multi-spread & computed-key object literal
+    let merged = app_comp.locals.iter().find(|l| l.name == "merged").unwrap();
+    assert!(matches!(
+        &merged.init,
+        ExprIR::ObjectLit {
+            spread: Some(_),
+            extra_spreads,
+            computed_fields,
+            ..
+        } if extra_spreads.len() == 1 && computed_fields.len() == 1
+    ));
+
+    // Root div: static_class folded from styles.card + new events
+    let ViewNodeIR::Element(root_div) = &app_comp.body else {
+        panic!("expected root div, got {:?}", app_comp.body);
+    };
+    assert_eq!(
+        root_div.static_class.as_deref(),
+        Some("button_module__card")
+    );
+    let evs: Vec<EventKind> = root_div.events.iter().map(|e| e.event).collect();
+    assert_eq!(
+        evs,
+        vec![
+            EventKind::DoubleClick,
+            EventKind::MouseDown,
+            EventKind::MouseUp,
+            EventKind::Scroll,
+        ]
+    );
+
+    // CSS Module computed access styles["title"] folded to static_class
+    let ViewNodeIR::Element(span) = &root_div.children[0] else {
+        panic!("expected span");
+    };
+    assert_eq!(span.static_class.as_deref(), Some("button_module__title"));
+
+    // Static asset import resolved to StringLit("assets/logo.png")
+    let ViewNodeIR::Element(img) = &root_div.children[1] else {
+        panic!("expected img");
+    };
+    assert!(img.attrs.iter().any(|(k, v)| {
+        k == "src" && *v == AttrValue::Dynamic(ExprIR::StringLit("assets/logo.png".to_string()))
+    }));
+
+    // JSX-as-prop + inline component spread
+    let ViewNodeIR::ComponentCall { props, .. } = &root_div.children[2] else {
+        panic!("expected Card call");
+    };
+    assert!(
+        props
+            .iter()
+            .any(|(k, v)| k == "header" && matches!(v, ExprIR::Jsx(_)))
+    );
+    assert!(
+        props
+            .iter()
+            .any(|(k, v)| k == "extra" && *v == ExprIR::BoolLit(true))
+    );
+
+    // Local object spread + inline spread on button
+    let ViewNodeIR::Element(btn) = &root_div.children[3] else {
+        panic!("expected button");
+    };
+    assert_eq!(btn.id_attr.as_deref(), Some("spread-btn"));
+    assert!(
+        btn.attrs
+            .iter()
+            .any(|(k, v)| k == "disabled" && *v == AttrValue::Bool(true))
+    );
+    assert!(
+        btn.attrs
+            .iter()
+            .any(|(k, v)| k == "title" && *v == AttrValue::Static("inline".to_string()))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -8,7 +8,7 @@ use rusty_style::{Cursor, Overflow};
 use softbuffer::{Context as SoftContext, Surface as SoftSurface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
@@ -16,11 +16,13 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::AppConfig;
 use crate::gpu::{GpuSurface, GpuWindowPresenter, OrbitState};
 use crate::hooks::{Cx, HookStore};
-use crate::layout::{LayoutTree, compute_layout_with_scroll};
+use crate::layout::{ComputedNode, LayoutTree, compute_layout_with_state, is_bool_attr_open};
 use crate::renderer::{
     GpuViewportLayer, InteractionState, Renderer, SELECT_OPTION_ROW_HEIGHT, SkiaSoftwareRenderer,
-    collect_select_options, effective_checked, format_range_value, is_checkbox_node, is_radio_node,
-    is_range_node, node_screen_origin, parse_range_params, select_dropdown_rect,
+    active_selection_range, char_to_byte_idx, collect_select_options, effective_checked,
+    format_range_value, hit_test_input_caret, is_checkbox_node, is_radio_node, is_range_node,
+    move_textarea_caret_vertical, node_screen_origin, parse_range_params, select_dropdown_rect,
+    update_input_scroll_for_caret,
 };
 use crate::vdom::VNode;
 
@@ -53,6 +55,8 @@ enum DesktopBackend {
 const SOFTBUFFER_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const MAX_RENDER_SETTLE_PASSES: usize = 16;
 const MAX_CONSECUTIVE_PRESENT_ERRORS: u32 = 5;
+const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_MAX_DISTANCE: f32 = 5.0;
 
 /// Desktop windowing and event-dispatch backend powered by `winit` 0.30,
 /// native `wgpu::Surface` presentation, and `softbuffer` 0.4 fallback.
@@ -83,6 +87,9 @@ pub struct DesktopPlatform<F> {
     uncontrolled_values: HashMap<String, String>,
     uncontrolled_checked: HashMap<String, bool>,
     cursor_positions: HashMap<String, usize>,
+    clipboard: String,
+    last_click_time: Option<Instant>,
+    last_click_pos: (f32, f32),
     consecutive_present_errors: u32,
     event_loop: Option<EventLoop<UserEvent>>,
     proxy: Option<EventLoopProxy<UserEvent>>,
@@ -133,6 +140,9 @@ where
             uncontrolled_values: HashMap::new(),
             uncontrolled_checked: HashMap::new(),
             cursor_positions: HashMap::new(),
+            clipboard: String::new(),
+            last_click_time: None,
+            last_click_pos: (0.0, 0.0),
             consecutive_present_errors: 0,
             event_loop: Some(event_loop),
             proxy: Some(proxy),
@@ -225,13 +235,14 @@ where
                 break;
             }
         }
-        let tree = compute_layout_with_scroll(
+        let tree = compute_layout_with_state(
             &vnode,
             logical_w,
             logical_h,
             self.renderer.font_engine(),
             Some(self.store.stylesheet()),
             &self.interaction.node_scrolls,
+            &self.interaction.details_open,
         );
 
         self.uncontrolled_values.retain(|fk, _| {
@@ -248,6 +259,19 @@ where
         });
         self.interaction
             .node_scrolls
+            .retain(|fk, _| tree.nodes.iter().any(|n| &n.focus_key == fk));
+        self.interaction.input_scroll_x.retain(|fk, _| {
+            tree.nodes
+                .iter()
+                .any(|n| n.is_input() && &n.focus_key == fk)
+        });
+        self.interaction.input_scroll_y.retain(|fk, _| {
+            tree.nodes
+                .iter()
+                .any(|n| n.is_input() && &n.focus_key == fk)
+        });
+        self.interaction
+            .details_open
             .retain(|fk, _| tree.nodes.iter().any(|n| &n.focus_key == fk));
         self.renderer
             .set_uncontrolled(&self.uncontrolled_values, &self.uncontrolled_checked);
@@ -270,8 +294,25 @@ where
         });
         if let Some(ref fk) = self.interaction.focused_key {
             self.interaction.caret_pos = self.cursor_positions.get(fk).copied();
+            if let Some(anchor) = self.interaction.selection_anchor {
+                let max_len = tree
+                    .nodes
+                    .iter()
+                    .find(|n| !n.hidden && n.is_input() && &n.focus_key == fk)
+                    .map(|n| {
+                        n.input_value
+                            .as_deref()
+                            .or_else(|| self.uncontrolled_values.get(fk).map(String::as_str))
+                            .unwrap_or("")
+                            .chars()
+                            .count()
+                    })
+                    .unwrap_or(0);
+                self.interaction.selection_anchor = Some(anchor.min(max_len));
+            }
         } else {
             self.interaction.caret_pos = None;
+            self.interaction.selection_anchor = None;
             self.interaction.selection_all = false;
         }
         if let Some(ref open_key) = self.interaction.open_select_key
@@ -457,6 +498,7 @@ where
             self.interaction.open_select_key = None;
         }
         self.interaction.focused_key = next_focus.clone();
+        self.interaction.selection_anchor = None;
         self.interaction.selection_all = false;
         if let Some(ref fk) = next_focus
             && next_is_input
@@ -512,7 +554,11 @@ where
                         cur_y
                     };
                     if (next_x - cur_x).abs() > 0.1 || (next_y - cur_y).abs() > 0.1 {
-                        consumed = Some((node.focus_key.clone(), (next_x, next_y)));
+                        consumed = Some((
+                            node.focus_key.clone(),
+                            (next_x, next_y),
+                            node.on_scroll.clone(),
+                        ));
                         break;
                     }
                 }
@@ -520,8 +566,11 @@ where
             }
         }
 
-        if let Some((key, offsets)) = consumed {
+        if let Some((key, offsets, on_scroll)) = consumed {
             self.interaction.node_scrolls.insert(key, offsets);
+            if let Some(cb) = on_scroll {
+                cb(offsets.0, offsets.1);
+            }
             self.rebuild_layout();
             self.update_hover();
             self.request_redraw();
@@ -618,23 +667,52 @@ where
             }
         }
 
+        let hit = self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.hit_test(x, y, self.interaction.scroll_y));
+        let now = Instant::now();
+        let is_double_click = self.last_click_time.is_some_and(|prev| {
+            let dx = x - self.last_click_pos.0;
+            let dy = y - self.last_click_pos.1;
+            now.duration_since(prev) <= DOUBLE_CLICK_MAX_INTERVAL
+                && (dx * dx + dy * dy).sqrt() <= DOUBLE_CLICK_MAX_DISTANCE
+        });
+        if is_double_click {
+            self.last_click_time = None;
+        } else {
+            self.last_click_time = Some(now);
+            self.last_click_pos = (x, y);
+        }
+        let dbl_click_cb = if is_double_click {
+            self.tree
+                .as_ref()
+                .and_then(|tree| find_ancestor_callback(tree, hit, |n| n.on_double_click.clone()))
+        } else {
+            None
+        };
+
         let click_action = {
             let Some(ref tree) = self.tree else {
                 return;
             };
-            let hit = tree.hit_test(x, y, self.interaction.scroll_y);
             let interactive = hit.and_then(|id| {
                 let mut cur = Some(id);
                 while let Some(nid) = cur {
                     let n = &tree.nodes[nid];
                     if !n.hidden {
                         let is_select = n.tag() == Some("select");
+                        let is_summary_toggle = n.tag() == Some("summary")
+                            && n.parent
+                                .and_then(|pid| tree.nodes.get(pid))
+                                .is_some_and(|p| p.tag() == Some("details"));
                         let is_disabled_control =
                             n.disabled && (n.tag() == Some("button") || n.is_input() || is_select);
                         if is_disabled_control
                             || n.on_click.is_some()
                             || n.is_input()
                             || is_select
+                            || is_summary_toggle
                             || tree.should_submit_form(nid)
                             || n.tab_index.is_some_and(|t| t >= 0)
                         {
@@ -647,7 +725,10 @@ where
             });
             let Some(id) = interactive else {
                 let changed = self.set_focus(None);
-                if changed || self.ui_dirty {
+                if let Some(cb) = dbl_click_cb {
+                    cb();
+                }
+                if changed || self.ui_dirty || self.store.is_dirty() {
                     self.request_redraw();
                 }
                 return;
@@ -666,6 +747,51 @@ where
             let submit_cb = if tree.should_submit_form(id) {
                 tree.find_enclosing_form(id)
                     .and_then(|fid| tree.nodes[fid].on_submit.clone())
+            } else {
+                None
+            };
+            let summary_toggle = if node.tag() == Some("summary") {
+                node.parent
+                    .and_then(|pid| tree.nodes.get(pid))
+                    .filter(|p| p.tag() == Some("details"))
+                    .map(|p| {
+                        let cur_open = self
+                            .interaction
+                            .details_open
+                            .get(&p.focus_key)
+                            .copied()
+                            .unwrap_or_else(|| is_bool_attr_open(&p.attrs));
+                        (p.focus_key.clone(), !cur_open)
+                    })
+            } else {
+                None
+            };
+            let input_caret_click = if node.is_input()
+                && !is_checkbox_node(node)
+                && !is_radio_node(node)
+                && !is_range_node(node)
+            {
+                let (sx, sy) = node_screen_origin(tree, id, self.interaction.scroll_y);
+                let val = node
+                    .input_value
+                    .as_deref()
+                    .or_else(|| {
+                        self.uncontrolled_values
+                            .get(&node.focus_key)
+                            .map(String::as_str)
+                    })
+                    .unwrap_or("");
+                let caret = hit_test_input_caret(
+                    self.renderer.font_engine(),
+                    node,
+                    val,
+                    sx,
+                    sy,
+                    x,
+                    y,
+                    &self.interaction,
+                );
+                Some((node.focus_key.clone(), id, caret))
             } else {
                 None
             };
@@ -718,11 +844,49 @@ where
                 None
             };
 
-            (click_cb, submit_cb, focus, control_action)
+            (
+                click_cb,
+                submit_cb,
+                focus,
+                control_action,
+                summary_toggle,
+                input_caret_click,
+            )
         };
 
-        let (on_click, on_submit, next_focus, control_action) = click_action;
+        let (on_click, on_submit, next_focus, control_action, summary_toggle, input_caret_click) =
+            click_action;
         let focus_changed = self.set_focus(next_focus);
+
+        if let Some((fk, node_id, caret)) = input_caret_click {
+            self.cursor_positions.insert(fk.clone(), caret);
+            self.interaction.caret_pos = Some(caret);
+            self.interaction.selection_anchor = None;
+            self.interaction.selection_all = false;
+            if let Some(ref tree) = self.tree
+                && let Some(node) = tree.nodes.get(node_id)
+            {
+                let val = node
+                    .input_value
+                    .as_deref()
+                    .or_else(|| self.uncontrolled_values.get(&fk).map(String::as_str))
+                    .unwrap_or("");
+                update_input_scroll_for_caret(
+                    self.renderer.font_engine(),
+                    node,
+                    val,
+                    caret,
+                    &mut self.interaction,
+                );
+            }
+            self.ui_dirty = true;
+        }
+
+        if let Some((details_fk, next_open)) = summary_toggle {
+            self.interaction.details_open.insert(details_fk, next_open);
+            self.rebuild_layout();
+            self.ui_dirty = true;
+        }
 
         if let Some(action) = control_action {
             match action {
@@ -790,6 +954,9 @@ where
         if let Some(cb) = on_click {
             cb();
         }
+        if let Some(cb) = dbl_click_cb {
+            cb();
+        }
         if let Some(cb) = on_submit {
             cb();
         }
@@ -819,6 +986,116 @@ where
         };
         let next_key = focusables[next_idx].clone();
         self.set_focus(Some(next_key));
+        self.request_redraw();
+    }
+
+    fn set_clipboard(&mut self, text: String) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn()
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                let _ = stdin.write_all(text.as_bytes());
+                drop(stdin);
+                let _ = child.wait();
+            }
+        }
+        self.clipboard = text;
+    }
+
+    fn get_clipboard(&mut self) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(output) = std::process::Command::new("pbpaste").output()
+                && output.status.success()
+                && let Ok(text) = String::from_utf8(output.stdout)
+                && !text.is_empty()
+            {
+                self.clipboard = text;
+            }
+        }
+        self.clipboard.clone()
+    }
+
+    fn sync_input_scroll(&mut self, fk: &str, value: &str, caret: usize) {
+        if let Some(ref tree) = self.tree
+            && let Some(node) = tree
+                .nodes
+                .iter()
+                .find(|n| !n.hidden && n.is_input() && n.focus_key == fk)
+        {
+            update_input_scroll_for_caret(
+                self.renderer.font_engine(),
+                node,
+                value,
+                caret,
+                &mut self.interaction,
+            );
+        }
+    }
+
+    fn commit_text_to_focused_input(&mut self, raw_text: &str) {
+        let Some(fk) = self.interaction.focused_key.clone() else {
+            return;
+        };
+        let info = self.tree.as_ref().and_then(|tree| {
+            let node = tree
+                .nodes
+                .iter()
+                .find(|n| !n.hidden && !n.disabled && n.is_input() && n.focus_key == fk)?;
+            if is_checkbox_node(node) || is_radio_node(node) || is_range_node(node) {
+                return None;
+            }
+            let is_textarea = node.tag() == Some("textarea");
+            let is_uncontrolled = node.input_value.is_none();
+            let val = node
+                .input_value
+                .clone()
+                .or_else(|| self.uncontrolled_values.get(&fk).cloned())
+                .unwrap_or_default();
+            Some((val, is_uncontrolled, is_textarea, node.on_change.clone()))
+        });
+        let Some((current_val, is_uncontrolled, is_textarea, on_change_cb)) = info else {
+            return;
+        };
+        let inserted = sanitize_paste_text(raw_text, is_textarea);
+        if inserted.is_empty() {
+            return;
+        }
+        let char_len = current_val.chars().count();
+        let caret = self
+            .cursor_positions
+            .get(&fk)
+            .copied()
+            .unwrap_or(char_len)
+            .min(char_len);
+        self.interaction.caret_pos = Some(caret);
+        let mut next = current_val;
+        let inserted_chars = inserted.chars().count();
+        let next_caret = if let Some((s, e)) = active_selection_range(&self.interaction, char_len) {
+            let sb = char_to_byte_idx(&next, s);
+            let eb = char_to_byte_idx(&next, e);
+            next.replace_range(sb..eb, &inserted);
+            s + inserted_chars
+        } else {
+            let byte_idx = char_to_byte_idx(&next, caret);
+            next.insert_str(byte_idx, &inserted);
+            caret + inserted_chars
+        };
+        self.interaction.selection_anchor = None;
+        self.interaction.selection_all = false;
+        self.cursor_positions.insert(fk.clone(), next_caret);
+        self.interaction.caret_pos = Some(next_caret);
+        self.sync_input_scroll(&fk, &next, next_caret);
+        if is_uncontrolled {
+            self.uncontrolled_values.insert(fk, next.clone());
+        }
+        if let Some(cb) = on_change_cb {
+            cb(next);
+        }
+        self.ui_dirty = true;
         self.request_redraw();
     }
 
@@ -1022,18 +1299,81 @@ where
             .copied()
             .unwrap_or(char_len)
             .min(char_len);
+        self.interaction.caret_pos = Some(caret);
+        let shift = self.modifiers.shift_key();
         let cmd_or_ctrl = self.modifiers.super_key() || self.modifiers.control_key();
 
         if cmd_or_ctrl {
-            if let Key::Character(ref s) = event.logical_key
-                && s.eq_ignore_ascii_case("a")
-            {
-                self.interaction.selection_all = true;
-                self.ui_dirty = true;
-                self.request_redraw();
+            if let Key::Character(ref s) = event.logical_key {
+                if s.eq_ignore_ascii_case("a") {
+                    self.interaction.selection_all = true;
+                    self.interaction.selection_anchor = None;
+                    self.ui_dirty = true;
+                    self.request_redraw();
+                } else if s.eq_ignore_ascii_case("c") {
+                    if let Some((sel_s, sel_e)) =
+                        active_selection_range(&self.interaction, char_len)
+                    {
+                        let sb = char_to_byte_idx(&current_val, sel_s);
+                        let eb = char_to_byte_idx(&current_val, sel_e);
+                        let copied = current_val[sb..eb].to_string();
+                        self.set_clipboard(copied);
+                    }
+                } else if s.eq_ignore_ascii_case("x") {
+                    if let Some((sel_s, sel_e)) =
+                        active_selection_range(&self.interaction, char_len)
+                    {
+                        let mut next = current_val;
+                        let sb = char_to_byte_idx(&next, sel_s);
+                        let eb = char_to_byte_idx(&next, sel_e);
+                        let copied = next[sb..eb].to_string();
+                        self.set_clipboard(copied);
+                        next.replace_range(sb..eb, "");
+                        caret = sel_s;
+                        self.interaction.selection_anchor = None;
+                        self.interaction.selection_all = false;
+                        self.cursor_positions.insert(fk.clone(), caret);
+                        self.interaction.caret_pos = Some(caret);
+                        self.sync_input_scroll(&fk, &next, caret);
+                        if is_uncontrolled {
+                            self.uncontrolled_values.insert(fk, next.clone());
+                        }
+                        if let Some(cb) = on_change_cb {
+                            cb(next);
+                        }
+                        self.ui_dirty = true;
+                        self.request_redraw();
+                    }
+                } else if s.eq_ignore_ascii_case("v") {
+                    let clip = self.get_clipboard();
+                    self.commit_text_to_focused_input(&clip);
+                }
             }
             return;
         }
+
+        let apply_caret_move =
+            |this: &mut Self, fk: String, prev_caret: usize, next_caret: usize| {
+                if shift {
+                    if this.interaction.selection_all {
+                        this.interaction.selection_anchor = Some(0);
+                        this.interaction.selection_all = false;
+                    } else if this.interaction.selection_anchor.is_none() {
+                        this.interaction.selection_anchor = Some(prev_caret);
+                    }
+                    if this.interaction.selection_anchor == Some(next_caret) {
+                        this.interaction.selection_anchor = None;
+                    }
+                } else {
+                    this.interaction.selection_anchor = None;
+                    this.interaction.selection_all = false;
+                }
+                this.cursor_positions.insert(fk.clone(), next_caret);
+                this.interaction.caret_pos = Some(next_caret);
+                this.sync_input_scroll(&fk, &current_val, next_caret);
+                this.ui_dirty = true;
+                this.request_redraw();
+            };
 
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -1042,58 +1382,91 @@ where
                 }
             }
             Key::Named(NamedKey::ArrowLeft) => {
-                if self.interaction.selection_all {
-                    caret = 0;
-                    self.interaction.selection_all = false;
+                let next_caret = if !shift
+                    && let Some((s, _)) = active_selection_range(&self.interaction, char_len)
+                {
+                    s
                 } else {
-                    caret = caret.saturating_sub(1);
-                }
-                self.cursor_positions.insert(fk, caret);
-                self.interaction.caret_pos = Some(caret);
-                self.ui_dirty = true;
-                self.request_redraw();
+                    caret.saturating_sub(1)
+                };
+                apply_caret_move(self, fk, caret, next_caret);
             }
             Key::Named(NamedKey::ArrowRight) => {
-                if self.interaction.selection_all {
-                    caret = char_len;
-                    self.interaction.selection_all = false;
+                let next_caret = if !shift
+                    && let Some((_, e)) = active_selection_range(&self.interaction, char_len)
+                {
+                    e
                 } else {
-                    caret = (caret + 1).min(char_len);
-                }
-                self.cursor_positions.insert(fk, caret);
-                self.interaction.caret_pos = Some(caret);
-                self.ui_dirty = true;
-                self.request_redraw();
+                    (caret + 1).min(char_len)
+                };
+                apply_caret_move(self, fk, caret, next_caret);
+            }
+            Key::Named(NamedKey::ArrowUp) if is_textarea => {
+                let next_caret = self
+                    .tree
+                    .as_ref()
+                    .and_then(|tree| {
+                        tree.nodes
+                            .iter()
+                            .find(|n| !n.hidden && n.is_input() && n.focus_key == fk)
+                    })
+                    .map(|node| {
+                        move_textarea_caret_vertical(
+                            self.renderer.font_engine(),
+                            node,
+                            &current_val,
+                            caret,
+                            -1,
+                        )
+                    })
+                    .unwrap_or(caret);
+                apply_caret_move(self, fk, caret, next_caret);
+            }
+            Key::Named(NamedKey::ArrowDown) if is_textarea => {
+                let next_caret = self
+                    .tree
+                    .as_ref()
+                    .and_then(|tree| {
+                        tree.nodes
+                            .iter()
+                            .find(|n| !n.hidden && n.is_input() && n.focus_key == fk)
+                    })
+                    .map(|node| {
+                        move_textarea_caret_vertical(
+                            self.renderer.font_engine(),
+                            node,
+                            &current_val,
+                            caret,
+                            1,
+                        )
+                    })
+                    .unwrap_or(caret);
+                apply_caret_move(self, fk, caret, next_caret);
             }
             Key::Named(NamedKey::Home) => {
-                self.cursor_positions.insert(fk, 0);
-                self.interaction.caret_pos = Some(0);
-                self.interaction.selection_all = false;
-                self.ui_dirty = true;
-                self.request_redraw();
+                apply_caret_move(self, fk, caret, 0);
             }
             Key::Named(NamedKey::End) => {
-                self.cursor_positions.insert(fk, char_len);
-                self.interaction.caret_pos = Some(char_len);
-                self.interaction.selection_all = false;
-                self.ui_dirty = true;
-                self.request_redraw();
+                apply_caret_move(self, fk, caret, char_len);
             }
             Key::Named(NamedKey::Enter) => {
                 if is_textarea {
                     let mut next = current_val;
-                    if self.interaction.selection_all {
-                        next.clear();
-                        next.push('\n');
-                        caret = 1;
-                        self.interaction.selection_all = false;
+                    if let Some((s, e)) = active_selection_range(&self.interaction, char_len) {
+                        let sb = char_to_byte_idx(&next, s);
+                        let eb = char_to_byte_idx(&next, e);
+                        next.replace_range(sb..eb, "\n");
+                        caret = s + 1;
                     } else {
                         let byte_idx = char_to_byte_idx(&next, caret);
                         next.insert(byte_idx, '\n');
                         caret += 1;
                     }
+                    self.interaction.selection_anchor = None;
+                    self.interaction.selection_all = false;
                     self.cursor_positions.insert(fk.clone(), caret);
                     self.interaction.caret_pos = Some(caret);
+                    self.sync_input_scroll(&fk, &next, caret);
                     if is_uncontrolled {
                         self.uncontrolled_values.insert(fk, next.clone());
                     }
@@ -1109,13 +1482,12 @@ where
             Key::Named(NamedKey::Backspace) => {
                 let mut next = current_val;
                 let mut changed = false;
-                if self.interaction.selection_all {
-                    if !next.is_empty() {
-                        next.clear();
-                        changed = true;
-                    }
-                    caret = 0;
-                    self.interaction.selection_all = false;
+                if let Some((s, e)) = active_selection_range(&self.interaction, char_len) {
+                    let sb = char_to_byte_idx(&next, s);
+                    let eb = char_to_byte_idx(&next, e);
+                    next.replace_range(sb..eb, "");
+                    caret = s;
+                    changed = true;
                 } else if caret > 0 {
                     let start = char_to_byte_idx(&next, caret - 1);
                     let end = char_to_byte_idx(&next, caret);
@@ -1123,8 +1495,11 @@ where
                     caret -= 1;
                     changed = true;
                 }
+                self.interaction.selection_anchor = None;
+                self.interaction.selection_all = false;
                 self.cursor_positions.insert(fk.clone(), caret);
                 self.interaction.caret_pos = Some(caret);
+                self.sync_input_scroll(&fk, &next, caret);
                 if changed {
                     if is_uncontrolled {
                         self.uncontrolled_values.insert(fk, next.clone());
@@ -1139,21 +1514,23 @@ where
             Key::Named(NamedKey::Delete) => {
                 let mut next = current_val;
                 let mut changed = false;
-                if self.interaction.selection_all {
-                    if !next.is_empty() {
-                        next.clear();
-                        changed = true;
-                    }
-                    caret = 0;
-                    self.interaction.selection_all = false;
+                if let Some((s, e)) = active_selection_range(&self.interaction, char_len) {
+                    let sb = char_to_byte_idx(&next, s);
+                    let eb = char_to_byte_idx(&next, e);
+                    next.replace_range(sb..eb, "");
+                    caret = s;
+                    changed = true;
                 } else if caret < char_len {
                     let start = char_to_byte_idx(&next, caret);
                     let end = char_to_byte_idx(&next, caret + 1);
                     next.replace_range(start..end, "");
                     changed = true;
                 }
+                self.interaction.selection_anchor = None;
+                self.interaction.selection_all = false;
                 self.cursor_positions.insert(fk.clone(), caret);
                 self.interaction.caret_pos = Some(caret);
+                self.sync_input_scroll(&fk, &next, caret);
                 if changed {
                     if is_uncontrolled {
                         self.uncontrolled_values.insert(fk, next.clone());
@@ -1176,17 +1553,21 @@ where
                 if !inserted.is_empty() {
                     let inserted_chars = inserted.chars().count();
                     let mut next = current_val;
-                    if self.interaction.selection_all {
-                        next = inserted;
-                        caret = inserted_chars;
-                        self.interaction.selection_all = false;
+                    if let Some((s, e)) = active_selection_range(&self.interaction, char_len) {
+                        let sb = char_to_byte_idx(&next, s);
+                        let eb = char_to_byte_idx(&next, e);
+                        next.replace_range(sb..eb, &inserted);
+                        caret = s + inserted_chars;
                     } else {
                         let byte_idx = char_to_byte_idx(&next, caret);
                         next.insert_str(byte_idx, &inserted);
                         caret += inserted_chars;
                     }
+                    self.interaction.selection_anchor = None;
+                    self.interaction.selection_all = false;
                     self.cursor_positions.insert(fk.clone(), caret);
                     self.interaction.caret_pos = Some(caret);
+                    self.sync_input_scroll(&fk, &next, caret);
                     if is_uncontrolled {
                         self.uncontrolled_values.insert(fk, next.clone());
                     }
@@ -1272,11 +1653,44 @@ pub(crate) fn collect_hover_transitions(
     (leave, enter)
 }
 
-fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(byte_idx, _)| byte_idx)
-        .unwrap_or(s.len())
+pub(crate) fn find_ancestor_callback<F, T>(
+    tree: &LayoutTree,
+    hit: Option<usize>,
+    pick: F,
+) -> Option<T>
+where
+    F: Fn(&ComputedNode) -> Option<T>,
+{
+    let mut cur = hit;
+    while let Some(id) = cur {
+        let n = tree.nodes.get(id)?;
+        if !n.hidden {
+            let is_disabled_control = n.disabled
+                && (n.tag() == Some("button") || n.is_input() || n.tag() == Some("select"));
+            if is_disabled_control {
+                return None;
+            }
+            if !n.disabled
+                && let Some(cb) = pick(n)
+            {
+                return Some(cb);
+            }
+        }
+        cur = n.parent;
+    }
+    None
+}
+
+pub(crate) fn sanitize_paste_text(raw: &str, is_textarea: bool) -> String {
+    raw.chars()
+        .filter(|&c| {
+            if is_textarea {
+                c == '\n' || !c.is_control()
+            } else {
+                !c.is_control()
+            }
+        })
+        .collect()
 }
 
 fn resolved_cursor(tree: &LayoutTree, hit_id: usize) -> Cursor {
@@ -1533,16 +1947,26 @@ where
                 button: MouseButton::Left,
                 ..
             } => {
-                if let Some(ref tree) = self.tree {
+                let mouse_down_cb = self.tree.as_ref().map(|tree| {
                     let next_active = tree.hit_test(
                         self.cursor_logical.0,
                         self.cursor_logical.1,
                         self.interaction.scroll_y,
                     );
+                    let cb = find_ancestor_callback(tree, next_active, |n| n.on_mouse_down.clone());
+                    (next_active, cb)
+                });
+                if let Some((next_active, cb)) = mouse_down_cb {
                     if self.interaction.active_node != next_active {
                         self.interaction.active_node = next_active;
                         self.ui_dirty = true;
                         self.request_redraw();
+                    }
+                    if let Some(cb) = cb {
+                        cb();
+                        if self.store.is_dirty() {
+                            self.request_redraw();
+                        }
                     }
                 }
                 if let Some(node_id) =
@@ -1562,6 +1986,14 @@ where
                 button: MouseButton::Left,
                 ..
             } => {
+                let mouse_up_cb = self.tree.as_ref().and_then(|tree| {
+                    let hit = tree.hit_test(
+                        self.cursor_logical.0,
+                        self.cursor_logical.1,
+                        self.interaction.scroll_y,
+                    );
+                    find_ancestor_callback(tree, hit, |n| n.on_mouse_up.clone())
+                });
                 let had_orbit = self.active_orbit_node.take().is_some();
                 let did_drag = self.orbit_drag_moved;
                 self.dragging_orbit = false;
@@ -1569,6 +2001,12 @@ where
                 if self.interaction.active_node.take().is_some() {
                     self.ui_dirty = true;
                     self.request_redraw();
+                }
+                if let Some(cb) = mouse_up_cb {
+                    cb();
+                    if self.store.is_dirty() {
+                        self.request_redraw();
+                    }
                 }
                 if had_orbit && !did_drag {
                     self.handle_click();
@@ -1604,6 +2042,9 @@ where
             }
             WindowEvent::KeyboardInput { ref event, .. } => {
                 self.handle_keyboard(event);
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                self.commit_text_to_focused_input(&text);
             }
             WindowEvent::RedrawRequested => {
                 self.redraw_pending = false;

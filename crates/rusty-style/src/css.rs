@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use crate::colors::parse_color;
 use crate::types::{
-    AlignItems, AlignSelf, BorderRadii, BorderStyle, BoxShadow, Breakpoint, Color, CssStylesheet,
-    Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap, FontFamily, FontWeight,
-    GradientStop, GridTrack, JustifyContent, LinearGradient, NativeStyle, Overflow, PointerEvents,
-    Position, TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace,
+    AlignItems, AlignSelf, BorderRadii, BorderStyle, BoxShadow, Breakpoint, Color, CssCombinator,
+    CssRule, CssSelectorPart, CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection,
+    FlexWrap, FontFamily, FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient,
+    NativeStyle, ObjectFit, Overflow, PointerEvents, Position, PseudoSelector, RadialGradient,
+    TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace,
 };
 
 /// Parse a CSS dimension (`auto`, `0`, `<n>px`, `<n>rem`, `<n>em`, `<n>pt`, `<n>ch`,
@@ -542,6 +543,10 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                 style.background_gradient = Some(grad);
                 return true;
             }
+            if let Some(grad) = parse_radial_gradient(val) {
+                style.background_radial_gradient = Some(grad);
+                return true;
+            }
             match parse_color(val) {
                 Some(c) => {
                     style.background_color = Some(c);
@@ -554,13 +559,15 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             if val_lower == "none" {
                 return true;
             }
-            match parse_linear_gradient(val) {
-                Some(grad) => {
-                    style.background_gradient = Some(grad);
-                    true
-                }
-                None => false,
+            if let Some(grad) = parse_linear_gradient(val) {
+                style.background_gradient = Some(grad);
+                return true;
             }
+            if let Some(grad) = parse_radial_gradient(val) {
+                style.background_radial_gradient = Some(grad);
+                return true;
+            }
+            false
         }
         "color" => match parse_color(val) {
             Some(c) => {
@@ -810,10 +817,23 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                 None => false,
             }
         }
+        "object-fit" => {
+            let fit = match val_lower.as_str() {
+                "fill" => ObjectFit::Fill,
+                "contain" => ObjectFit::Contain,
+                "cover" => ObjectFit::Cover,
+                "none" => ObjectFit::None,
+                "scale-down" => ObjectFit::ScaleDown,
+                _ => return false,
+            };
+            style.object_fit = Some(fit);
+            true
+        }
         "text-decoration" | "text-decoration-line" => {
             if val_lower == "none" {
                 style.text_decoration_line_through = Some(false);
                 style.text_decoration_underline = Some(false);
+                style.text_decoration_overline = Some(false);
                 return true;
             }
             let mut matched = false;
@@ -825,6 +845,10 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                     }
                     "underline" => {
                         style.text_decoration_underline = Some(true);
+                        matched = true;
+                    }
+                    "overline" => {
+                        style.text_decoration_overline = Some(true);
                         matched = true;
                     }
                     _ => {}
@@ -843,7 +867,6 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
         | "will-change"
         | "resize"
         | "scroll-behavior"
-        | "object-fit"
         | "object-position" => true,
         other if other.starts_with("transition-") || other.starts_with("animation-") => true,
         _ => false,
@@ -1311,31 +1334,81 @@ fn parse_linear_gradient(val: &str) -> Option<LinearGradient> {
     } else {
         (180.0, args.as_slice())
     };
-    if stop_args.len() < 2 {
+    let stops = parse_gradient_stops(stop_args)?;
+    Some(LinearGradient { angle_deg, stops })
+}
+
+fn parse_radial_gradient(val: &str) -> Option<RadialGradient> {
+    let trimmed = val.trim();
+    if trimmed.len() < 17 || !trimmed[..16].eq_ignore_ascii_case("radial-gradient(") {
+        return None;
+    }
+    let inner = trimmed[16..].strip_suffix(')')?;
+    let args = split_top_level(inner, ',');
+    if args.len() < 2 {
         return None;
     }
 
+    let stop_args = if parse_gradient_stop(args[0]).is_none() && is_radial_prelude(args[0]) {
+        &args[1..]
+    } else {
+        args.as_slice()
+    };
+    let stops = parse_gradient_stops(stop_args)?;
+    Some(RadialGradient { stops })
+}
+
+fn is_radial_prelude(arg: &str) -> bool {
+    let tokens = split_ws_top_level(arg);
+    !tokens.is_empty()
+        && tokens.iter().all(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "circle"
+                    | "ellipse"
+                    | "closest-side"
+                    | "closest-corner"
+                    | "farthest-side"
+                    | "farthest-corner"
+                    | "at"
+                    | "top"
+                    | "bottom"
+                    | "left"
+                    | "right"
+                    | "center"
+            ) || parse_dimension(&lower).is_some()
+        })
+}
+
+fn parse_gradient_stops(stop_args: &[&str]) -> Option<Vec<GradientStop>> {
+    if stop_args.len() < 2 {
+        return None;
+    }
     let mut stops = Vec::with_capacity(stop_args.len());
     for raw_stop in stop_args {
-        let parts = split_ws_top_level(raw_stop);
-        let (color_tok, pos_tok) = match parts.as_slice() {
-            [c] => (*c, None),
-            [c, p] => (*c, Some(*p)),
-            _ => return None,
-        };
-        let color = parse_color(color_tok)?;
-        let position = match pos_tok {
-            Some(p) => {
-                let pct = p.trim().strip_suffix('%')?;
-                let v = parse_finite_f32(pct)?;
-                Some((v / 100.0).clamp(0.0, 1.0))
-            }
-            None => None,
-        };
-        stops.push(GradientStop { color, position });
+        stops.push(parse_gradient_stop(raw_stop)?);
     }
+    Some(stops)
+}
 
-    Some(LinearGradient { angle_deg, stops })
+fn parse_gradient_stop(raw_stop: &str) -> Option<GradientStop> {
+    let parts = split_ws_top_level(raw_stop);
+    let (color_tok, pos_tok) = match parts.as_slice() {
+        [c] => (*c, None),
+        [c, p] => (*c, Some(*p)),
+        _ => return None,
+    };
+    let color = parse_color(color_tok)?;
+    let position = match pos_tok {
+        Some(p) => {
+            let pct = p.trim().strip_suffix('%')?;
+            let v = parse_finite_f32(pct)?;
+            Some((v / 100.0).clamp(0.0, 1.0))
+        }
+        None => None,
+    };
+    Some(GradientStop { color, position })
 }
 
 fn parse_gradient_direction(arg: &str) -> Option<f32> {
@@ -1492,41 +1565,57 @@ fn apply_box_shadow(style: &mut NativeStyle, val: &str) -> bool {
             blur: 0.0,
             spread: 0.0,
             color: Color::TRANSPARENT,
+            inset: false,
         });
+        style.box_shadows.clear();
         return true;
     }
 
-    let first_layer = split_top_level(val, ',').into_iter().next().unwrap_or("");
-    let tokens = split_ws_top_level(first_layer);
-    let mut lengths = Vec::new();
-    let mut color = None;
+    let layers = split_top_level(val, ',');
+    let mut all_shadows = Vec::with_capacity(layers.len());
 
-    for tok in tokens {
-        if tok.eq_ignore_ascii_case("inset") {
-            continue;
+    for layer in layers {
+        let tokens = split_ws_top_level(layer);
+        let mut lengths = Vec::new();
+        let mut color = None;
+        let mut inset = false;
+
+        for tok in tokens {
+            if tok.eq_ignore_ascii_case("inset") {
+                inset = true;
+                continue;
+            }
+            if let Some(px) = parse_px(tok) {
+                lengths.push(px);
+            } else if color.is_none()
+                && let Some(c) = parse_color(tok)
+            {
+                color = Some(c);
+            } else {
+                return false;
+            }
         }
-        if let Some(px) = parse_px(tok) {
-            lengths.push(px);
-        } else if color.is_none()
-            && let Some(c) = parse_color(tok)
-        {
-            color = Some(c);
-        } else {
+
+        if lengths.len() < 2 || lengths.len() > 4 {
             return false;
         }
+
+        all_shadows.push(BoxShadow {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur: lengths.get(2).copied().unwrap_or(0.0),
+            spread: lengths.get(3).copied().unwrap_or(0.0),
+            color: color.unwrap_or(Color::rgba(0, 0, 0, 64)),
+            inset,
+        });
     }
 
-    if lengths.len() < 2 || lengths.len() > 4 {
+    if all_shadows.is_empty() {
         return false;
     }
 
-    style.box_shadow = Some(BoxShadow {
-        offset_x: lengths[0],
-        offset_y: lengths[1],
-        blur: lengths.get(2).copied().unwrap_or(0.0),
-        spread: lengths.get(3).copied().unwrap_or(0.0),
-        color: color.unwrap_or(Color::rgba(0, 0, 0, 64)),
-    });
+    style.box_shadow = Some(all_shadows[0]);
+    style.box_shadows = all_shadows;
     true
 }
 
@@ -1815,56 +1904,287 @@ fn apply_selector_rule(
     breakpoint: Option<Breakpoint>,
     rule_style: &NativeStyle,
 ) {
+    let selector = selector.trim();
     if selector.is_empty() || selector == ":root" {
         return;
     }
 
-    let (base, pseudo) = if let Some(b) = selector.strip_suffix(":hover") {
-        (b.trim(), PseudoState::Hover)
-    } else if let Some(b) = selector.strip_suffix(":focus-visible") {
-        (b.trim(), PseudoState::Focus)
-    } else if let Some(b) = selector.strip_suffix(":focus") {
-        (b.trim(), PseudoState::Focus)
-    } else if let Some(b) = selector.strip_suffix(":active") {
-        (b.trim(), PseudoState::Active)
-    } else if let Some(b) = selector.strip_suffix(":disabled") {
-        (b.trim(), PseudoState::Disabled)
-    } else {
-        (selector, PseudoState::Base)
+    let Some(segments) = parse_css_selector(selector) else {
+        return;
     };
 
-    if base.is_empty()
-        || base.contains(char::is_whitespace)
-        || base.contains(['>', '+', '~', ':', '['])
+    if segments.len() == 1
+        && let Some((part, None)) = segments.first()
+        && let Some(pseudo) = pseudo_to_simple_state(part.pseudo)
+        && is_simple_selector_part(part)
     {
+        let target = if let Some(class_name) = part.classes.first() {
+            sheet.classes.entry(class_name.clone()).or_default()
+        } else if let Some(id_name) = &part.id {
+            sheet.ids.entry(id_name.clone()).or_default()
+        } else if let Some(tag_name) = &part.tag {
+            sheet.tags.entry(tag_name.clone()).or_default()
+        } else {
+            return;
+        };
+
+        match breakpoint {
+            Some(bp) => {
+                let entry = target.responsive.entry(bp).or_default();
+                merge_rule_entry(entry, rule_style, pseudo);
+            }
+            None => merge_rule_entry(target, rule_style, pseudo),
+        }
         return;
     }
 
-    let target = if let Some(class_name) = base.strip_prefix('.') {
-        if class_name.is_empty() || class_name.contains(['.', '#']) {
-            return;
+    let specificity = compute_specificity(&segments);
+    let style = match breakpoint {
+        Some(bp) => NativeStyle {
+            responsive: BTreeMap::from([(bp, rule_style.clone())]),
+            ..Default::default()
+        },
+        None => rule_style.clone(),
+    };
+    sheet.rules.push(CssRule {
+        segments,
+        style,
+        specificity,
+    });
+}
+
+fn is_simple_selector_part(part: &CssSelectorPart) -> bool {
+    let atom_count =
+        usize::from(part.tag.is_some()) + usize::from(part.id.is_some()) + part.classes.len();
+    atom_count == 1
+}
+
+fn pseudo_to_simple_state(pseudo: Option<PseudoSelector>) -> Option<PseudoState> {
+    match pseudo {
+        None => Some(PseudoState::Base),
+        Some(PseudoSelector::Hover) => Some(PseudoState::Hover),
+        Some(PseudoSelector::Focus) => Some(PseudoState::Focus),
+        Some(PseudoSelector::Active) => Some(PseudoState::Active),
+        Some(PseudoSelector::Disabled) => Some(PseudoState::Disabled),
+        Some(
+            PseudoSelector::FirstChild
+            | PseudoSelector::LastChild
+            | PseudoSelector::NthChildOdd
+            | PseudoSelector::NthChildEven,
+        ) => None,
+    }
+}
+
+fn compute_specificity(segments: &[(CssSelectorPart, Option<CssCombinator>)]) -> (u16, u16, u16) {
+    let mut ids = 0u16;
+    let mut classes = 0u16;
+    let mut tags = 0u16;
+    for (part, _) in segments {
+        if part.id.is_some() {
+            ids = ids.saturating_add(1);
         }
-        sheet.classes.entry(class_name.to_string()).or_default()
-    } else if let Some(id_name) = base.strip_prefix('#') {
-        if id_name.is_empty() || id_name.contains(['.', '#']) {
-            return;
+        classes = classes.saturating_add(u16::try_from(part.classes.len()).unwrap_or(u16::MAX));
+        if part.pseudo.is_some() {
+            classes = classes.saturating_add(1);
         }
-        sheet.ids.entry(id_name.to_string()).or_default()
-    } else if base
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        sheet.tags.entry(base.to_ascii_lowercase()).or_default()
-    } else {
-        return;
+        if part.tag.is_some() {
+            tags = tags.saturating_add(1);
+        }
+    }
+    (ids, classes, tags)
+}
+
+fn parse_css_selector(selector: &str) -> Option<Vec<(CssSelectorPart, Option<CssCombinator>)>> {
+    let mut raw_segments: Vec<(&str, Option<CssCombinator>)> = Vec::new();
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+
+    while i < bytes.len() {
+        let seg_start = i;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'+' | b'~' | b'[' if paren_depth == 0 => return None,
+                b'>' if paren_depth == 0 => break,
+                _ if b.is_ascii_whitespace() && paren_depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if paren_depth != 0 {
+            return None;
+        }
+        let seg = selector[seg_start..i].trim();
+        if seg.is_empty() {
+            return None;
+        }
+
+        let mut saw_ws = false;
+        let mut saw_child = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                saw_ws = true;
+                i += 1;
+            } else if b == b'>' {
+                if saw_child {
+                    return None;
+                }
+                saw_child = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        let combinator = if i >= bytes.len() {
+            if saw_child {
+                return None;
+            }
+            None
+        } else if saw_child {
+            Some(CssCombinator::Child)
+        } else if saw_ws {
+            Some(CssCombinator::Descendant)
+        } else {
+            return None;
+        };
+
+        raw_segments.push((seg, combinator));
+    }
+
+    if raw_segments.is_empty() {
+        return None;
+    }
+
+    let mut segments = Vec::with_capacity(raw_segments.len());
+    for (raw, combinator) in raw_segments {
+        let part = parse_selector_part(raw)?;
+        segments.push((part, combinator));
+    }
+    Some(segments)
+}
+
+fn parse_selector_part(raw: &str) -> Option<CssSelectorPart> {
+    let mut part = CssSelectorPart {
+        tag: None,
+        id: None,
+        classes: Vec::new(),
+        pseudo: None,
     };
 
-    match breakpoint {
-        Some(bp) => {
-            let entry = target.responsive.entry(bp).or_default();
-            merge_rule_entry(entry, rule_style, pseudo);
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if bytes[i] == b'*' {
+        i += 1;
+    } else if !matches!(bytes[i], b'.' | b'#' | b':') {
+        let start = i;
+        while i < bytes.len() && is_selector_ident_char(bytes[i]) {
+            i += 1;
         }
-        None => merge_rule_entry(target, rule_style, pseudo),
+        if i == start {
+            return None;
+        }
+        part.tag = Some(raw[start..i].to_ascii_lowercase());
+    }
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && is_selector_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                part.classes.push(raw[start..i].to_string());
+            }
+            b'#' => {
+                if part.id.is_some() {
+                    return None;
+                }
+                i += 1;
+                let start = i;
+                while i < bytes.len() && is_selector_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                part.id = Some(raw[start..i].to_string());
+            }
+            b':' => {
+                if part.pseudo.is_some() {
+                    return None;
+                }
+                i += 1;
+                // Reject pseudo-elements like `::before` / `::after`.
+                if bytes.get(i) == Some(&b':') {
+                    return None;
+                }
+                let start = i;
+                while i < bytes.len() && is_selector_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                let name = raw[start..i].to_ascii_lowercase();
+                let arg = if bytes.get(i) == Some(&b'(') {
+                    let close_rel = find_matching_paren(&raw[i..], 1)?;
+                    let inner = &raw[i + 1..i + close_rel];
+                    i += close_rel + 1;
+                    Some(inner)
+                } else {
+                    None
+                };
+                part.pseudo = Some(parse_pseudo_selector(&name, arg)?);
+            }
+            _ => return None,
+        }
+    }
+
+    Some(part)
+}
+
+fn is_selector_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn parse_pseudo_selector(name: &str, arg: Option<&str>) -> Option<PseudoSelector> {
+    match (name, arg) {
+        ("hover", None) => Some(PseudoSelector::Hover),
+        ("focus" | "focus-visible", None) => Some(PseudoSelector::Focus),
+        ("active", None) => Some(PseudoSelector::Active),
+        ("disabled", None) => Some(PseudoSelector::Disabled),
+        ("first-child", None) => Some(PseudoSelector::FirstChild),
+        ("last-child", None) => Some(PseudoSelector::LastChild),
+        ("nth-child", Some(raw_arg)) => {
+            let normalized: String = raw_arg
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            match normalized.as_str() {
+                "odd" | "2n+1" => Some(PseudoSelector::NthChildOdd),
+                "even" | "2n" | "2n+0" => Some(PseudoSelector::NthChildEven),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

@@ -22,6 +22,9 @@ pub struct JsxLowerer<'a, 'b> {
     pub diagnostics: &'b mut Vec<Diagnostic>,
     pub routes: &'b mut Vec<RouteIR>,
     shader_imports: Option<&'b HashMap<String, String>>,
+    css_modules: Option<&'b HashMap<String, HashMap<String, String>>>,
+    asset_imports: Option<&'b HashMap<String, String>>,
+    local_objects: Option<&'b HashMap<String, Vec<(String, ExprIR)>>>,
 }
 
 type InlineStyleEntries = (Vec<(String, String)>, Vec<(String, ExprIR)>);
@@ -39,12 +42,39 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             diagnostics,
             routes,
             shader_imports: None,
+            css_modules: None,
+            asset_imports: None,
+            local_objects: None,
         }
     }
 
     /// Attach imported WGSL shader identifier mappings (`local_ident -> SHADER_CONST`).
     pub fn with_shader_imports(mut self, imports: &'b HashMap<String, String>) -> Self {
         self.shader_imports = Some(imports);
+        self
+    }
+
+    /// Attach imported CSS Module bindings (`local_ident -> { class_name -> scoped_class }`).
+    pub fn with_css_modules(
+        mut self,
+        modules: &'b HashMap<String, HashMap<String, String>>,
+    ) -> Self {
+        self.css_modules = Some(modules);
+        self
+    }
+
+    /// Attach imported static asset identifier mappings (`local_ident -> "assets/<file>"`).
+    pub fn with_asset_imports(mut self, imports: &'b HashMap<String, String>) -> Self {
+        self.asset_imports = Some(imports);
+        self
+    }
+
+    /// Attach known component-local object literal bindings for JSX `{...obj}` spreading.
+    pub fn with_local_objects(
+        mut self,
+        objects: &'b HashMap<String, Vec<(String, ExprIR)>>,
+    ) -> Self {
+        self.local_objects = Some(objects);
         self
     }
 
@@ -994,18 +1024,53 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         let mut key = None;
 
         for attr in &el.opening_element.attributes {
-            let JSXAttributeItem::Attribute(a) = attr else {
-                continue;
-            };
-            let attr_name = jsx_attr_name(&a.name);
-            let value = match &a.value {
-                None => ExprIR::BoolLit(true),
-                Some(val) => self.lower_attr_expr(val),
-            };
-            if attr_name == "key" {
-                key = Some(value);
-            } else {
-                props.push((attr_name, value));
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    let attr_name = jsx_attr_name(&a.name);
+                    let value = match &a.value {
+                        None => ExprIR::BoolLit(true),
+                        Some(val) => self.lower_attr_expr(val),
+                    };
+                    if attr_name == "key" {
+                        key = Some(value);
+                    } else {
+                        props.push((attr_name, value));
+                    }
+                }
+                JSXAttributeItem::SpreadAttribute(spread) => match unwrap_expr(&spread.argument) {
+                    Expression::ObjectExpression(obj) => {
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                continue;
+                            };
+                            let Some(prop_name) = property_key_name(&p.key) else {
+                                continue;
+                            };
+                            let value = self.lower_prop_value_expr(&p.value);
+                            if prop_name == "key" {
+                                key = Some(value);
+                            } else {
+                                props.push((prop_name, value));
+                            }
+                        }
+                    }
+                    Expression::Identifier(id) => {
+                        if let Some(fields) = self
+                            .local_objects
+                            .and_then(|m| m.get(id.name.as_str()))
+                            .cloned()
+                        {
+                            for (prop_name, value) in fields {
+                                if prop_name == "key" {
+                                    key = Some(value);
+                                } else {
+                                    props.push((prop_name, value));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
 
@@ -1030,7 +1095,7 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             }
             Some(JSXAttributeValue::ExpressionContainer(c)) => {
                 if let Some(expr) = c.expression.as_expression() {
-                    if let Some(folded) = extract_static_string_expr(expr) {
+                    if let Some(folded) = extract_static_string_expr(expr, self.css_modules) {
                         *static_class = Some(folded);
                     } else {
                         *dynamic_class = Some(self.lower_expr(expr));
@@ -1053,8 +1118,75 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         let mut events: Vec<EventBinding> = Vec::new();
 
         for attr in &el.opening_element.attributes {
-            let JSXAttributeItem::Attribute(a) = attr else {
-                continue;
+            let a = match attr {
+                JSXAttributeItem::Attribute(a) => a,
+                JSXAttributeItem::SpreadAttribute(spread) => {
+                    match unwrap_expr(&spread.argument) {
+                        Expression::ObjectExpression(obj) => {
+                            for prop in &obj.properties {
+                                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                    continue;
+                                };
+                                let Some(prop_name) = property_key_name(&p.key) else {
+                                    continue;
+                                };
+                                if prop_name == "style" {
+                                    let (statics, dynamics) = self.extract_inline_style(&p.value);
+                                    static_inline.extend(statics);
+                                    dynamic_style.extend(dynamics);
+                                    continue;
+                                }
+                                if prop_name == "className" || prop_name == "class" {
+                                    if let Some(folded) =
+                                        extract_static_string_expr(&p.value, self.css_modules)
+                                    {
+                                        append_static_class(&mut static_class, &folded);
+                                    } else {
+                                        dynamic_class = Some(self.lower_expr(&p.value));
+                                    }
+                                    continue;
+                                }
+                                let value = self.lower_expr(&p.value);
+                                apply_spread_intrinsic_attr(
+                                    prop_name,
+                                    value,
+                                    &mut static_class,
+                                    &mut dynamic_class,
+                                    &mut static_inline,
+                                    &mut dynamic_style,
+                                    &mut id_attr,
+                                    &mut key,
+                                    &mut attrs,
+                                    &mut events,
+                                );
+                            }
+                        }
+                        Expression::Identifier(id) => {
+                            if let Some(fields) = self
+                                .local_objects
+                                .and_then(|m| m.get(id.name.as_str()))
+                                .cloned()
+                            {
+                                for (prop_name, value) in fields {
+                                    apply_spread_intrinsic_attr(
+                                        prop_name,
+                                        value,
+                                        &mut static_class,
+                                        &mut dynamic_class,
+                                        &mut static_inline,
+                                        &mut dynamic_style,
+                                        &mut id_attr,
+                                        &mut key,
+                                        &mut attrs,
+                                        &mut events,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
             };
             let attr_name = jsx_attr_name(&a.name);
 
@@ -1164,6 +1296,7 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         ViewNodeIR::Element(ElementNode {
             tag,
             style,
+            static_class,
             dynamic_class,
             dynamic_style,
             id_attr,
@@ -1332,21 +1465,25 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         (statics, dynamics)
     }
 
+    fn lower_prop_value_expr(&mut self, expr: &Expression<'a>) -> ExprIR {
+        if expr_contains_jsx(expr) {
+            ExprIR::Jsx(Box::new(self.lower_view_expr(expr)))
+        } else {
+            self.lower_expr(expr)
+        }
+    }
+
     fn lower_attr_expr(&mut self, val: &JSXAttributeValue<'a>) -> ExprIR {
         match val {
             JSXAttributeValue::StringLiteral(s) => ExprIR::StringLit(s.value.to_string()),
             JSXAttributeValue::ExpressionContainer(c) => match c.expression.as_expression() {
-                Some(expr) => self.lower_expr(expr),
+                Some(expr) => self.lower_prop_value_expr(expr),
                 None => ExprIR::BoolLit(true),
             },
-            JSXAttributeValue::Element(el) => ExprIR::Unsupported {
-                source: self.source_file.slice_span(el.span).to_string(),
-                reason: "JSX element used as attribute value".to_string(),
-            },
-            JSXAttributeValue::Fragment(frag) => ExprIR::Unsupported {
-                source: self.source_file.slice_span(frag.span).to_string(),
-                reason: "JSX fragment used as attribute value".to_string(),
-            },
+            JSXAttributeValue::Element(el) => ExprIR::Jsx(Box::new(self.lower_element(el))),
+            JSXAttributeValue::Fragment(frag) => ExprIR::Jsx(Box::new(ViewNodeIR::Fragment(
+                self.lower_children(&frag.children),
+            ))),
         }
     }
 
@@ -1373,6 +1510,12 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
                 if let Some(imports) = self.shader_imports {
                     lowerer = lowerer.with_shader_imports(imports);
                 }
+                if let Some(modules) = self.css_modules {
+                    lowerer = lowerer.with_css_modules(modules);
+                }
+                if let Some(assets) = self.asset_imports {
+                    lowerer = lowerer.with_asset_imports(assets);
+                }
                 return lowerer.lower_event_handler_expr(expr);
             }
         }
@@ -1383,6 +1526,12 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         let mut lowerer = ExprLowerer::new(self.source_file, self.diagnostics);
         if let Some(imports) = self.shader_imports {
             lowerer = lowerer.with_shader_imports(imports);
+        }
+        if let Some(modules) = self.css_modules {
+            lowerer = lowerer.with_css_modules(modules);
+        }
+        if let Some(assets) = self.asset_imports {
+            lowerer = lowerer.with_asset_imports(assets);
         }
         lowerer.lower_expr(expr)
     }
@@ -1466,6 +1615,7 @@ fn extract_route_component(node: &ViewNodeIR) -> Option<String> {
 fn match_event_kind(attr_name: &str) -> Option<EventKind> {
     match attr_name {
         "onClick" => Some(EventKind::Click),
+        "onDoubleClick" => Some(EventKind::DoubleClick),
         "onChange" => Some(EventKind::Change),
         "onInput" => Some(EventKind::Input),
         "onSubmit" => Some(EventKind::Submit),
@@ -1473,11 +1623,83 @@ fn match_event_kind(attr_name: &str) -> Option<EventKind> {
         "onKeyUp" => Some(EventKind::KeyUp),
         "onFocus" => Some(EventKind::Focus),
         "onBlur" => Some(EventKind::Blur),
+        "onMouseDown" => Some(EventKind::MouseDown),
+        "onMouseUp" => Some(EventKind::MouseUp),
         "onMouseEnter" => Some(EventKind::MouseEnter),
         "onMouseLeave" => Some(EventKind::MouseLeave),
         "onScroll" => Some(EventKind::Scroll),
         _ => None,
     }
+}
+
+fn append_static_class(static_class: &mut Option<String>, cls: &str) {
+    let trimmed = cls.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match static_class {
+        Some(existing) if !existing.trim().is_empty() => {
+            existing.push(' ');
+            existing.push_str(trimmed);
+        }
+        _ => *static_class = Some(trimmed.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_spread_intrinsic_attr(
+    attr_name: String,
+    value: ExprIR,
+    static_class: &mut Option<String>,
+    dynamic_class: &mut Option<ExprIR>,
+    static_inline: &mut Vec<(String, String)>,
+    dynamic_style: &mut Vec<(String, ExprIR)>,
+    id_attr: &mut Option<String>,
+    key: &mut Option<ExprIR>,
+    attrs: &mut Vec<(String, AttrValue)>,
+    events: &mut Vec<EventBinding>,
+) {
+    if attr_name == "key" {
+        *key = Some(value);
+        return;
+    }
+    if attr_name == "className" || attr_name == "class" {
+        match value {
+            ExprIR::StringLit(s) => append_static_class(static_class, &s),
+            other => *dynamic_class = Some(other),
+        }
+        return;
+    }
+    if attr_name == "style" {
+        if let ExprIR::ObjectLit { fields, .. } = value {
+            for f in fields {
+                match f.value {
+                    ExprIR::StringLit(s) => static_inline.push((f.key, s)),
+                    ExprIR::NumberLit(n) => static_inline.push((f.key, format!("{n}"))),
+                    other => dynamic_style.push((f.key, other)),
+                }
+            }
+        }
+        return;
+    }
+    if let Some(event_kind) = match_event_kind(&attr_name) {
+        events.push(EventBinding {
+            event: event_kind,
+            handler: value,
+        });
+        return;
+    }
+    let attr_val = match value {
+        ExprIR::BoolLit(b) => AttrValue::Bool(b),
+        ExprIR::StringLit(s) => AttrValue::Static(s),
+        other => AttrValue::Dynamic(other),
+    };
+    if attr_name == "id"
+        && let AttrValue::Static(ref s) = attr_val
+    {
+        *id_attr = Some(s.clone());
+    }
+    attrs.push((attr_name, attr_val));
 }
 
 fn is_unrecognized_event_prop(attr_name: &str) -> bool {
@@ -1487,19 +1709,54 @@ fn is_unrecognized_event_prop(attr_name: &str) -> bool {
         .is_some_and(|c| c.is_ascii_uppercase())
 }
 
-fn extract_static_string_expr(expr: &Expression<'_>) -> Option<String> {
+fn extract_static_string_expr(
+    expr: &Expression<'_>,
+    css_modules: Option<&HashMap<String, HashMap<String, String>>>,
+) -> Option<String> {
     match unwrap_expr(expr) {
         Expression::StringLiteral(s) => Some(s.value.to_string()),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => tpl
-            .quasis
-            .first()
-            .and_then(|q| q.value.cooked.as_ref().map(|s| s.to_string()))
-            .or_else(|| tpl.quasis.first().map(|q| q.value.raw.to_string())),
+        Expression::StaticMemberExpression(member) => {
+            let Expression::Identifier(id) = unwrap_expr(&member.object) else {
+                return None;
+            };
+            css_modules?
+                .get(id.name.as_str())?
+                .get(member.property.name.as_str())
+                .cloned()
+        }
+        Expression::ComputedMemberExpression(member) => {
+            let Expression::Identifier(id) = unwrap_expr(&member.object) else {
+                return None;
+            };
+            let Expression::StringLiteral(key) = unwrap_expr(&member.expression) else {
+                return None;
+            };
+            css_modules?
+                .get(id.name.as_str())?
+                .get(key.value.as_str())
+                .cloned()
+        }
+        Expression::TemplateLiteral(tpl) => {
+            let mut out = String::new();
+            for (i, quasi) in tpl.quasis.iter().enumerate() {
+                let cooked = quasi
+                    .value
+                    .cooked
+                    .as_ref()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| quasi.value.raw.to_string());
+                out.push_str(&cooked);
+                if let Some(sub) = tpl.expressions.get(i) {
+                    out.push_str(&extract_static_string_expr(sub, css_modules)?);
+                }
+            }
+            Some(out)
+        }
         Expression::BinaryExpression(bin)
             if bin.operator == oxc_ast::ast::BinaryOperator::Addition =>
         {
-            let l = extract_static_string_expr(&bin.left)?;
-            let r = extract_static_string_expr(&bin.right)?;
+            let l = extract_static_string_expr(&bin.left, css_modules)?;
+            let r = extract_static_string_expr(&bin.right, css_modules)?;
             Some(format!("{l}{r}"))
         }
         _ => None,
@@ -1691,14 +1948,23 @@ fn substitute_destructured_expr(
         }
         ExprIR::ObjectLit {
             spread,
+            extra_spreads,
             fields: obj_fields,
+            computed_fields,
             ..
         } => {
             if let Some(s) = spread {
                 substitute_destructured_expr(s, item_var, fields);
             }
+            for s in extra_spreads {
+                substitute_destructured_expr(s, item_var, fields);
+            }
             for f in obj_fields {
                 substitute_destructured_expr(&mut f.value, item_var, fields);
+            }
+            for (k, v) in computed_fields {
+                substitute_destructured_expr(k, item_var, fields);
+                substitute_destructured_expr(v, item_var, fields);
             }
         }
         ExprIR::Call { callee, args } => {
@@ -1757,6 +2023,7 @@ fn substitute_destructured_expr(
                 substitute_destructured_expr(b, item_var, fields);
             }
         }
+        ExprIR::Jsx(view) => substitute_destructured_view(view, item_var, fields),
         ExprIR::StringLit(_)
         | ExprIR::NumberLit(_)
         | ExprIR::BoolLit(_)

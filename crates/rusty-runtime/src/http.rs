@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::Method;
@@ -75,10 +76,30 @@ pub async fn fetch(url: &str) -> Result<FetchResponse> {
 
 /// Perform an HTTP request with custom method, headers, and optional body.
 pub async fn fetch_with(url: &str, options: FetchOptions) -> Result<FetchResponse> {
+    fetch_inner(url, options, None).await
+}
+
+/// Perform an HTTP request with custom options and a per-request timeout in milliseconds.
+pub async fn fetch_with_timeout(
+    url: &str,
+    options: FetchOptions,
+    timeout_ms: u64,
+) -> Result<FetchResponse> {
+    fetch_inner(url, options, Some(Duration::from_millis(timeout_ms))).await
+}
+
+async fn fetch_inner(
+    url: &str,
+    options: FetchOptions,
+    timeout: Option<Duration>,
+) -> Result<FetchResponse> {
     let method = Method::from_bytes(options.method.trim().to_ascii_uppercase().as_bytes())
         .with_context(|| format!("invalid HTTP method: {}", options.method))?;
 
     let mut req = client().request(method, url);
+    if let Some(dur) = timeout {
+        req = req.timeout(dur);
+    }
     for (name, value) in options.headers {
         req = req.header(&name, &value);
     }
@@ -110,4 +131,70 @@ pub async fn fetch_with(url: &str, options: FetchOptions) -> Result<FetchRespons
         headers,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct SamplePayload {
+        count: u32,
+        label: String,
+    }
+
+    #[test]
+    fn fetch_options_defaults_to_get_with_empty_headers_and_body() {
+        let opts = FetchOptions::default();
+        assert_eq!(opts.method, "GET");
+        assert!(opts.headers.is_empty());
+        assert!(opts.body.is_none());
+    }
+
+    #[test]
+    fn fetch_response_text_and_json_parse_and_report_errors() {
+        let resp = FetchResponse {
+            status: 200,
+            ok: true,
+            url: "https://example.invalid/data".to_string(),
+            headers: HashMap::new(),
+            body: r#"{"count":42,"label":"rusty"}"#.to_string(),
+        };
+        assert_eq!(resp.text(), r#"{"count":42,"label":"rusty"}"#);
+        let parsed: SamplePayload = resp.json().expect("valid JSON should deserialize");
+        assert_eq!(
+            parsed,
+            SamplePayload {
+                count: 42,
+                label: "rusty".to_string(),
+            }
+        );
+
+        let bad = FetchResponse {
+            body: "not-json".to_string(),
+            ..resp
+        };
+        assert!(bad.json::<SamplePayload>().is_err());
+    }
+
+    #[test]
+    fn spawn_async_executes_future_and_fetch_with_timeout_rejects_bad_method() {
+        let value = runtime().block_on(async {
+            let handle = spawn_async(async { 21 * 2 });
+            handle.await.expect("spawned task should succeed")
+        });
+        assert_eq!(value, 42);
+
+        let err = runtime()
+            .block_on(fetch_with_timeout(
+                "http://127.0.0.1:1/",
+                FetchOptions {
+                    method: "BAD METHOD".to_string(),
+                    ..Default::default()
+                },
+                50,
+            ))
+            .expect_err("invalid method should fail before network I/O");
+        assert!(err.to_string().contains("invalid HTTP method"));
+    }
 }

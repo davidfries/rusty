@@ -3,12 +3,14 @@ pub mod gpu;
 pub mod headless;
 pub mod hooks;
 pub mod http;
+pub mod image_cache;
 pub mod layout;
 pub mod platform;
 pub mod renderer;
 pub mod router;
 pub mod storage;
 pub mod style_helpers;
+pub mod svg;
 pub mod timers;
 pub mod vdom;
 
@@ -60,7 +62,7 @@ pub mod prelude {
         Location, NavigateFn, Params, SearchParams, match_route, match_route_prefix,
     };
     pub use crate::style_helpers::{
-        JsError, apply_dynamic_style, clsx, join_classes, js_typeof, merge_dynamic_style,
+        JsError, apply_dynamic_style, clsx, clsx_map, join_classes, js_typeof, merge_dynamic_style,
         style_from_classes, style_from_classes_with_id, unsupported_browser_api,
     };
     pub use crate::timers::{clear_timer, math_random, now_ms, set_interval, set_timeout};
@@ -72,11 +74,12 @@ pub mod prelude {
     pub use crate::{AppConfig, launch_app};
     pub use rusty_style::{
         AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint,
-        Color, CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap,
-        FontFamily, FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient,
-        NativeStyle, Overflow, PointerEvents, Position, TextAlign, TextTransform, Transform2D,
-        Visibility, WhiteSpace, parse_color, parse_css, parse_tailwind_classes,
-        resolve_element_style, resolve_element_style_with_id,
+        Color, CssCombinator, CssRule, CssSelectorPart, CssStylesheet, Cursor, Dimension, Display,
+        Edges, FlexDirection, FlexWrap, FontFamily, FontWeight, GradientStop, GridTrack,
+        JustifyContent, LinearGradient, NativeStyle, ObjectFit, Overflow, PointerEvents, Position,
+        PseudoSelector, RadialGradient, TextAlign, TextTransform, Transform2D, Visibility,
+        WhiteSpace, parse_color, parse_css, parse_tailwind_classes, resolve_element_style,
+        resolve_element_style_with_id,
     };
     pub use std::collections::HashMap;
     pub use std::sync::Arc;

@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rusty_style::{
-    AlignItems, AlignSelf, Color, CssStylesheet, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, FontWeight, GridTrack, JustifyContent, NativeStyle, Overflow, PointerEvents,
-    Position, TextAlign, Visibility,
+    AlignItems, AlignSelf, Color, CssCombinator, CssRule, CssSelectorPart, CssStylesheet,
+    Dimension, Display, Edges, FlexDirection, FlexWrap, FontWeight, GridTrack, JustifyContent,
+    NativeStyle, Overflow, PointerEvents, Position, PseudoSelector, TextAlign, Visibility,
 };
 use taffy::prelude::*;
 
@@ -94,6 +94,13 @@ pub struct ComputedNode {
     pub on_blur: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_mouse_enter: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_mouse_leave: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_double_click: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_down: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_up: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_scroll: Option<Arc<dyn Fn(f32, f32) + Send + Sync>>,
+    pub sibling_index: usize,
+    pub sibling_count: usize,
+    pub is_group_host: bool,
     pub scroll_offset_x: f32,
     pub scroll_offset_y: f32,
     pub content_scroll_width: f32,
@@ -255,9 +262,15 @@ impl LayoutTree {
             if !node.hidden {
                 let is_disabled_control =
                     node.disabled && (node.tag() == Some("button") || node.is_input());
+                let is_summary_toggle = node.tag() == Some("summary")
+                    && node
+                        .parent
+                        .and_then(|pid| self.nodes.get(pid))
+                        .is_some_and(|p| p.tag() == Some("details"));
                 if is_disabled_control
                     || node.on_click.is_some()
                     || node.is_input()
+                    || is_summary_toggle
                     || self.should_submit_form(id)
                 {
                     return Some(id);
@@ -445,7 +458,10 @@ pub(crate) fn expand_shadow_bounds(
     let mut y0 = y - extra_pad;
     let mut x1 = x + w + extra_pad;
     let mut y1 = y + h + extra_pad;
-    if let Some(shadow) = style.box_shadow {
+    for shadow in style.effective_box_shadows() {
+        if shadow.inset {
+            continue;
+        }
         let pad = (shadow.spread + shadow.blur.max(0.0) * 0.5).max(0.0);
         x0 = x0.min(x + shadow.offset_x - pad);
         y0 = y0.min(y + shadow.offset_y - pad);
@@ -496,6 +512,13 @@ struct DraftNode {
     on_blur: Option<Arc<dyn Fn() + Send + Sync>>,
     on_mouse_enter: Option<Arc<dyn Fn() + Send + Sync>>,
     on_mouse_leave: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_double_click: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_mouse_down: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_mouse_up: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_scroll: Option<Arc<dyn Fn(f32, f32) + Send + Sync>>,
+    sibling_index: usize,
+    sibling_count: usize,
+    is_group_host: bool,
     gpu_surface: Option<GpuSurface>,
     input_value: Option<String>,
     placeholder: Option<String>,
@@ -505,26 +528,305 @@ struct DraftNode {
     children: Vec<NodeId>,
 }
 
+struct AncestorInfo {
+    tag: String,
+    id: Option<String>,
+    classes: Vec<String>,
+    sibling_index: usize,
+    sibling_count: usize,
+}
+
+fn element_info(
+    tag_lower: &str,
+    attrs: &HashMap<String, String>,
+    sibling_index: usize,
+    sibling_count: usize,
+) -> AncestorInfo {
+    let id = attrs
+        .get("id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let classes = attrs
+        .get("class")
+        .or_else(|| attrs.get("className"))
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    AncestorInfo {
+        tag: tag_lower.to_string(),
+        id,
+        classes,
+        sibling_index,
+        sibling_count,
+    }
+}
+
+pub(crate) fn is_bool_attr_open(attrs: &HashMap<String, String>) -> bool {
+    match attrs.get("open") {
+        None => false,
+        Some(v) => {
+            let trimmed = v.trim();
+            !(trimmed.eq_ignore_ascii_case("false") || trimmed == "0")
+        }
+    }
+}
+
+fn parse_svg_dimension_attr(attrs: &HashMap<String, String>, key: &str) -> Option<f32> {
+    attrs
+        .get(key)
+        .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn selector_part_matches(part: &CssSelectorPart, info: &AncestorInfo, is_target: bool) -> bool {
+    if let Some(ref tag) = part.tag
+        && info.tag != *tag
+    {
+        return false;
+    }
+    if let Some(ref id) = part.id
+        && info.id.as_deref() != Some(id.as_str())
+    {
+        return false;
+    }
+    for cls in &part.classes {
+        if !info.classes.iter().any(|c| c == cls) {
+            return false;
+        }
+    }
+    match part.pseudo {
+        None => true,
+        Some(PseudoSelector::FirstChild) => info.sibling_count > 0 && info.sibling_index == 0,
+        Some(PseudoSelector::LastChild) => {
+            info.sibling_count > 0 && info.sibling_index + 1 == info.sibling_count
+        }
+        Some(PseudoSelector::NthChildOdd) => {
+            info.sibling_count > 0 && info.sibling_index.is_multiple_of(2)
+        }
+        Some(PseudoSelector::NthChildEven) => {
+            info.sibling_count > 0 && !info.sibling_index.is_multiple_of(2)
+        }
+        Some(
+            PseudoSelector::Hover
+            | PseudoSelector::Focus
+            | PseudoSelector::Active
+            | PseudoSelector::Disabled,
+        ) => is_target,
+    }
+}
+
+fn match_segments_prefix(
+    segments: &[(CssSelectorPart, Option<CssCombinator>)],
+    seg_idx: usize,
+    ancestors: &[AncestorInfo],
+    anc_len: usize,
+) -> bool {
+    let (ref part, comb_opt) = segments[seg_idx];
+    let comb = comb_opt.unwrap_or(CssCombinator::Descendant);
+    match comb {
+        CssCombinator::Child => {
+            if anc_len == 0 {
+                return false;
+            }
+            let idx = anc_len - 1;
+            if !selector_part_matches(part, &ancestors[idx], false) {
+                return false;
+            }
+            seg_idx == 0 || match_segments_prefix(segments, seg_idx - 1, ancestors, idx)
+        }
+        CssCombinator::Descendant => {
+            for idx in (0..anc_len).rev() {
+                if selector_part_matches(part, &ancestors[idx], false)
+                    && (seg_idx == 0
+                        || match_segments_prefix(segments, seg_idx - 1, ancestors, idx))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn rule_matches(rule: &CssRule, target: &AncestorInfo, ancestors: &[AncestorInfo]) -> bool {
+    let Some((last_part, _)) = rule.segments.last() else {
+        return false;
+    };
+    if !selector_part_matches(last_part, target, true) {
+        return false;
+    }
+    if rule.segments.len() == 1 {
+        return true;
+    }
+    match_segments_prefix(
+        &rule.segments,
+        rule.segments.len() - 2,
+        ancestors,
+        ancestors.len(),
+    )
+}
+
+fn merge_interactive_slot(slot: &mut Option<Box<NativeStyle>>, overlay: &NativeStyle) {
+    match slot {
+        Some(existing) => **existing = existing.merge(overlay),
+        None => *slot = Some(Box::new(overlay.clone())),
+    }
+}
+
+fn apply_matching_rules(
+    style: &mut NativeStyle,
+    stylesheet: &CssStylesheet,
+    target: &AncestorInfo,
+    ancestors: &[AncestorInfo],
+    viewport_w: f32,
+) {
+    if stylesheet.rules.is_empty() {
+        return;
+    }
+    let mut matched: Vec<((u16, u16, u16), usize, &CssRule)> = stylesheet
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule_matches(rule, target, ancestors))
+        .map(|(idx, rule)| (rule.specificity, idx, rule))
+        .collect();
+    if matched.is_empty() {
+        return;
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, rule) in matched {
+        let rule_style = rule.style.resolve_for_viewport(viewport_w);
+        match rule.segments.last().and_then(|(p, _)| p.pseudo) {
+            Some(PseudoSelector::Hover) => merge_interactive_slot(&mut style.hover, &rule_style),
+            Some(PseudoSelector::Focus) => merge_interactive_slot(&mut style.focus, &rule_style),
+            Some(PseudoSelector::Active) => merge_interactive_slot(&mut style.active, &rule_style),
+            Some(PseudoSelector::Disabled) => {
+                merge_interactive_slot(&mut style.disabled, &rule_style);
+            }
+            None
+            | Some(
+                PseudoSelector::FirstChild
+                | PseudoSelector::LastChild
+                | PseudoSelector::NthChildOdd
+                | PseudoSelector::NthChildEven,
+            ) => {
+                *style = style.merge(&rule_style);
+            }
+        }
+    }
+}
+
+fn apply_structural_variants(
+    mut style: NativeStyle,
+    sibling_index: usize,
+    sibling_count: usize,
+    viewport_w: f32,
+) -> NativeStyle {
+    if sibling_count == 0 {
+        return style;
+    }
+    if sibling_index.is_multiple_of(2)
+        && let Some(odd) = style.odd_child.clone()
+    {
+        style = style.merge(&odd.resolve_for_viewport(viewport_w));
+    }
+    if !sibling_index.is_multiple_of(2)
+        && let Some(even) = style.even_child.clone()
+    {
+        style = style.merge(&even.resolve_for_viewport(viewport_w));
+    }
+    if sibling_index == 0
+        && let Some(first) = style.first_child.clone()
+    {
+        style = style.merge(&first.resolve_for_viewport(viewport_w));
+    }
+    if sibling_index + 1 == sibling_count
+        && let Some(last) = style.last_child.clone()
+    {
+        style = style.merge(&last.resolve_for_viewport(viewport_w));
+    }
+    style
+}
+
+struct FlattenedChild<'v> {
+    node: &'v VNode,
+    parent_path: String,
+    dom_index: usize,
+    child_hidden: bool,
+    counted_element: bool,
+}
+
 struct LayoutBuilder<'a> {
     taffy: TaffyTree<MeasureKind>,
     drafts: HashMap<NodeId, DraftNode>,
     viewport_w: f32,
     viewport_h: f32,
+    stylesheet: Option<&'a CssStylesheet>,
     node_scrolls: &'a HashMap<String, (f32, f32)>,
+    details_open: &'a HashMap<String, bool>,
+    ancestors: Vec<AncestorInfo>,
 }
 
 impl<'a> LayoutBuilder<'a> {
     fn new(
         viewport_w: f32,
         viewport_h: f32,
+        stylesheet: Option<&'a CssStylesheet>,
         node_scrolls: &'a HashMap<String, (f32, f32)>,
+        details_open: &'a HashMap<String, bool>,
     ) -> Self {
         Self {
             taffy: TaffyTree::new(),
             drafts: HashMap::new(),
             viewport_w,
             viewport_h,
+            stylesheet,
             node_scrolls,
+            details_open,
+            ancestors: Vec::new(),
+        }
+    }
+
+    fn flatten_children<'v>(
+        &self,
+        children: &'v [VNode],
+        parent_path: &str,
+        parent_hidden: bool,
+        details_closed: bool,
+        out: &mut Vec<FlattenedChild<'v>>,
+    ) {
+        for (i, child) in children.iter().enumerate() {
+            match child {
+                VNode::Empty => {}
+                VNode::Fragment(items) => {
+                    let frag_path = format!("{parent_path}/f{i}");
+                    self.flatten_children(items, &frag_path, parent_hidden, details_closed, out);
+                }
+                VNode::Text(_) => {
+                    out.push(FlattenedChild {
+                        node: child,
+                        parent_path: parent_path.to_string(),
+                        dom_index: i,
+                        child_hidden: parent_hidden || details_closed,
+                        counted_element: false,
+                    });
+                }
+                VNode::Element(elem) => {
+                    let tag_lower = elem.tag.to_ascii_lowercase();
+                    let hidden_by_details = details_closed && tag_lower != "summary";
+                    let hidden_by_dialog = tag_lower == "dialog" && !is_bool_attr_open(&elem.attrs);
+                    let child_hidden = parent_hidden || hidden_by_details || hidden_by_dialog;
+                    let display_none = elem.style.resolve_for_viewport(self.viewport_w).display
+                        == Some(Display::None);
+                    let counted_element = !child_hidden && !display_none;
+                    out.push(FlattenedChild {
+                        node: child,
+                        parent_path: parent_path.to_string(),
+                        dom_index: i,
+                        child_hidden,
+                        counted_element,
+                    });
+                }
+            }
         }
     }
 
@@ -534,26 +836,42 @@ impl<'a> LayoutBuilder<'a> {
         inherited: &InheritedStyle,
         parent_path: &str,
         parent_hidden: bool,
+        details_closed: bool,
         out: &mut Vec<NodeId>,
     ) {
-        for (i, child) in children.iter().enumerate() {
-            match child {
-                VNode::Empty => {}
-                VNode::Fragment(items) => {
-                    let frag_path = format!("{parent_path}/f{i}");
-                    self.build_children(items, inherited, &frag_path, parent_hidden, out);
-                }
-                VNode::Element(_) | VNode::Text(_) => {
-                    if let Some(id) =
-                        self.build_node(child, inherited, parent_path, i, parent_hidden)
-                    {
-                        out.push(id);
-                    }
-                }
+        let mut flat = Vec::new();
+        self.flatten_children(
+            children,
+            parent_path,
+            parent_hidden,
+            details_closed,
+            &mut flat,
+        );
+        let sibling_count = flat.iter().filter(|c| c.counted_element).count();
+        let mut visible_idx = 0usize;
+        for entry in flat {
+            let (sib_idx, sib_cnt) = if entry.counted_element {
+                let idx = visible_idx;
+                visible_idx += 1;
+                (idx, sibling_count)
+            } else {
+                (0, 0)
+            };
+            if let Some(id) = self.build_node(
+                entry.node,
+                inherited,
+                &entry.parent_path,
+                entry.dom_index,
+                entry.child_hidden,
+                sib_idx,
+                sib_cnt,
+            ) {
+                out.push(id);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_node(
         &mut self,
         node: &VNode,
@@ -561,6 +879,8 @@ impl<'a> LayoutBuilder<'a> {
         parent_path: &str,
         index: usize,
         parent_hidden: bool,
+        sibling_index: usize,
+        sibling_count: usize,
     ) -> Option<NodeId> {
         match node {
             VNode::Empty | VNode::Fragment(_) => None,
@@ -598,6 +918,13 @@ impl<'a> LayoutBuilder<'a> {
                         on_blur: None,
                         on_mouse_enter: None,
                         on_mouse_leave: None,
+                        on_double_click: None,
+                        on_mouse_down: None,
+                        on_mouse_up: None,
+                        on_scroll: None,
+                        sibling_index: 0,
+                        sibling_count: 0,
+                        is_group_host: false,
                         gpu_surface: None,
                         input_value: None,
                         placeholder: None,
@@ -610,9 +937,25 @@ impl<'a> LayoutBuilder<'a> {
                 Some(taffy_id)
             }
             VNode::Element(elem) => {
-                let resolved_style = elem.style.resolve_for_viewport(self.viewport_w);
-                let hidden = parent_hidden || resolved_style.display == Some(Display::None);
-                let inherited = parent_inherited.apply(&resolved_style);
+                let tag_lower = elem.tag.to_ascii_lowercase();
+                let mut resolved_style = elem.style.resolve_for_viewport(self.viewport_w);
+                let target_info =
+                    element_info(&tag_lower, &elem.attrs, sibling_index, sibling_count);
+                if let Some(sheet) = self.stylesheet {
+                    apply_matching_rules(
+                        &mut resolved_style,
+                        sheet,
+                        &target_info,
+                        &self.ancestors,
+                        self.viewport_w,
+                    );
+                }
+                resolved_style = apply_structural_variants(
+                    resolved_style,
+                    sibling_index,
+                    sibling_count,
+                    self.viewport_w,
+                );
                 let focus_key = if let Some(k) = elem
                     .key
                     .as_deref()
@@ -624,6 +967,29 @@ impl<'a> LayoutBuilder<'a> {
                 } else {
                     format!("{parent_path}/{}:{index}", elem.tag)
                 };
+                let is_group_host = resolved_style.group == Some(true);
+                let is_dialog = tag_lower == "dialog";
+                let is_dialog_open = is_dialog && is_bool_attr_open(&elem.attrs);
+                let is_details = tag_lower == "details";
+                let is_details_open = is_details
+                    && self
+                        .details_open
+                        .get(&focus_key)
+                        .copied()
+                        .unwrap_or_else(|| is_bool_attr_open(&elem.attrs));
+                let details_children_closed = is_details && !is_details_open;
+                if is_dialog_open {
+                    if resolved_style.position.is_none() {
+                        resolved_style.position = Some(Position::Fixed);
+                    }
+                    if resolved_style.z_index.is_none() {
+                        resolved_style.z_index = Some(50);
+                    }
+                }
+                let hidden = parent_hidden
+                    || resolved_style.display == Some(Display::None)
+                    || (is_dialog && !is_dialog_open);
+                let inherited = parent_inherited.apply(&resolved_style);
 
                 let mut taffy_style =
                     to_taffy_style(&resolved_style, self.viewport_w, self.viewport_h);
@@ -636,8 +1002,22 @@ impl<'a> LayoutBuilder<'a> {
                     .or_else(|| elem.attrs.get("type").map(String::as_str))
                     .map(|s| s.trim().to_ascii_lowercase());
 
-                let is_select_with_children = elem.tag == "select" && !elem.children.is_empty();
-                let intrinsic = match (elem.tag.as_str(), lower_input_type.as_deref()) {
+                let is_svg = tag_lower == "svg";
+                if is_svg {
+                    let (_, _, vb_w, vb_h) =
+                        crate::svg::parse_svg_view_box(&elem.attrs, 24.0, 24.0);
+                    if resolved_style.width.is_none() {
+                        let w = parse_svg_dimension_attr(&elem.attrs, "width").unwrap_or(vb_w);
+                        taffy_style.size.width = length(w.max(0.0));
+                    }
+                    if resolved_style.height.is_none() {
+                        let h = parse_svg_dimension_attr(&elem.attrs, "height").unwrap_or(vb_h);
+                        taffy_style.size.height = length(h.max(0.0));
+                    }
+                }
+
+                let is_select_with_children = tag_lower == "select" && !elem.children.is_empty();
+                let intrinsic = match (tag_lower.as_str(), lower_input_type.as_deref()) {
                     ("input", Some("checkbox" | "radio")) => {
                         if resolved_style.width.is_none() {
                             taffy_style.size.width = length(18.0_f32);
@@ -664,9 +1044,33 @@ impl<'a> LayoutBuilder<'a> {
                         }
                         Some((None, 2.0))
                     }
+                    ("progress", _) => {
+                        if resolved_style.width.is_none() {
+                            taffy_style.size.width = length(180.0_f32);
+                        }
+                        if resolved_style.height.is_none() {
+                            taffy_style.size.height = length(12.0_f32);
+                        }
+                        Some((Some(180.0), 12.0))
+                    }
+                    ("img", _) => {
+                        if resolved_style.width.is_none()
+                            && resolved_style.height.is_none()
+                            && let Some(src) = elem.attrs.get("src")
+                        {
+                            let (iw, ih) = crate::image_cache::load_image(src)
+                                .map(|pm| (pm.width() as f32, pm.height() as f32))
+                                .unwrap_or((100.0, 100.0));
+                            taffy_style.size.width = length(iw);
+                            taffy_style.size.height = length(ih);
+                            Some((Some(iw), ih))
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 };
-                let is_input = elem.tag == "input" || elem.tag == "textarea";
+                let is_input = tag_lower == "input" || tag_lower == "textarea";
 
                 let (taffy_id, child_ids) = if let Some((width, height)) = intrinsic {
                     let id = self
@@ -677,21 +1081,24 @@ impl<'a> LayoutBuilder<'a> {
                         )
                         .expect("failed to allocate taffy intrinsic leaf");
                     (id, Vec::new())
-                } else if is_select_with_children {
-                    // Keep <option> children attached (hidden from layout/painting/closed hit-test)
-                    // so the renderer and interaction handlers can display and pick options.
+                } else if is_select_with_children || is_svg {
+                    // Keep <option> and <svg> primitive children attached (hidden from layout,
+                    // hit-testing, and text collection) so renderers can inspect their attributes.
+                    self.ancestors.push(target_info);
                     let mut child_ids = Vec::new();
                     self.build_children(
                         &elem.children,
                         &inherited,
                         &focus_key,
                         true,
+                        false,
                         &mut child_ids,
                     );
+                    self.ancestors.pop();
                     let id = self
                         .taffy
                         .new_with_children(taffy_style, &child_ids)
-                        .expect("failed to allocate taffy select node");
+                        .expect("failed to allocate taffy select/svg node");
                     (id, child_ids)
                 } else if is_input {
                     let display_text = elem
@@ -708,7 +1115,7 @@ impl<'a> LayoutBuilder<'a> {
                         font_weight: inherited.font_weight,
                         line_height: inherited.line_height,
                         letter_spacing: inherited.letter_spacing,
-                        is_textarea: elem.tag == "textarea",
+                        is_textarea: tag_lower == "textarea",
                     };
                     let id = self
                         .taffy
@@ -716,14 +1123,17 @@ impl<'a> LayoutBuilder<'a> {
                         .expect("failed to allocate taffy input leaf");
                     (id, Vec::new())
                 } else {
+                    self.ancestors.push(target_info);
                     let mut child_ids = Vec::new();
                     self.build_children(
                         &elem.children,
                         &inherited,
                         &focus_key,
                         hidden,
+                        details_children_closed,
                         &mut child_ids,
                     );
+                    self.ancestors.pop();
                     let id = self
                         .taffy
                         .new_with_children(taffy_style, &child_ids)
@@ -753,6 +1163,13 @@ impl<'a> LayoutBuilder<'a> {
                         on_blur: elem.on_blur.clone(),
                         on_mouse_enter: elem.on_mouse_enter.clone(),
                         on_mouse_leave: elem.on_mouse_leave.clone(),
+                        on_double_click: elem.on_double_click.clone(),
+                        on_mouse_down: elem.on_mouse_down.clone(),
+                        on_mouse_up: elem.on_mouse_up.clone(),
+                        on_scroll: elem.on_scroll.clone(),
+                        sibling_index,
+                        sibling_count,
+                        is_group_host,
                         gpu_surface: elem.gpu_surface.clone(),
                         input_value: elem.value.clone(),
                         placeholder: elem.placeholder.clone(),
@@ -785,8 +1202,19 @@ impl<'a> LayoutBuilder<'a> {
             .remove(&taffy_id)
             .expect("draft node missing during flatten");
 
-        let abs_x = offset_x + layout.location.x;
-        let abs_y = offset_y + layout.location.y;
+        let is_centered_dialog = matches!(
+            &draft.kind,
+            ComputedNodeKind::Element { tag } if tag.eq_ignore_ascii_case("dialog")
+        ) && !draft.hidden
+            && draft.style.inset.is_empty();
+        let (abs_x, abs_y) = if is_centered_dialog {
+            (
+                ((self.viewport_w - layout.size.width) * 0.5).max(0.0),
+                ((self.viewport_h - layout.size.height) * 0.5).max(0.0),
+            )
+        } else {
+            (offset_x + layout.location.x, offset_y + layout.location.y)
+        };
         let content_x = abs_x + layout.padding.left + layout.border.left;
         let content_y = abs_y + layout.padding.top + layout.border.top;
         let content_width = (layout.size.width
@@ -877,6 +1305,13 @@ impl<'a> LayoutBuilder<'a> {
             on_blur: draft.on_blur,
             on_mouse_enter: draft.on_mouse_enter,
             on_mouse_leave: draft.on_mouse_leave,
+            on_double_click: draft.on_double_click,
+            on_mouse_down: draft.on_mouse_down,
+            on_mouse_up: draft.on_mouse_up,
+            on_scroll: draft.on_scroll,
+            sibling_index: draft.sibling_index,
+            sibling_count: draft.sibling_count,
+            is_group_host: draft.is_group_host,
             scroll_offset_x: initial_scroll_x,
             scroll_offset_y: initial_scroll_y,
             content_scroll_width: layout.size.width,
@@ -993,6 +1428,28 @@ pub fn compute_layout_with_scroll(
     stylesheet: Option<&CssStylesheet>,
     node_scrolls: &HashMap<String, (f32, f32)>,
 ) -> LayoutTree {
+    compute_layout_with_state(
+        root,
+        viewport_width,
+        viewport_height,
+        font_engine,
+        stylesheet,
+        node_scrolls,
+        &HashMap::new(),
+    )
+}
+
+/// Lay out a [`VNode`] tree with optional stylesheet `body` background fallback, per-node scroll
+/// offsets, and interactive `<details>` open/closed overrides keyed by node `focus_key`.
+pub fn compute_layout_with_state(
+    root: &VNode,
+    viewport_width: f32,
+    viewport_height: f32,
+    font_engine: &FontEngine,
+    stylesheet: Option<&CssStylesheet>,
+    node_scrolls: &HashMap<String, (f32, f32)>,
+    details_open: &HashMap<String, bool>,
+) -> LayoutTree {
     let viewport_w = viewport_width.max(1.0);
     let viewport_h = viewport_height.max(1.0);
     let default_bg = Color::rgb(15, 23, 42);
@@ -1010,14 +1467,20 @@ pub fn compute_layout_with_scroll(
         _ => fallback_bg,
     };
 
-    let mut builder = LayoutBuilder::new(viewport_w, viewport_h, node_scrolls);
+    let mut builder = LayoutBuilder::new(
+        viewport_w,
+        viewport_h,
+        stylesheet,
+        node_scrolls,
+        details_open,
+    );
     let inherited = InheritedStyle::default();
 
     let effective_root_id = match root {
         VNode::Empty => None,
         VNode::Fragment(items) => {
             let mut children = Vec::new();
-            builder.build_children(items, &inherited, "root", false, &mut children);
+            builder.build_children(items, &inherited, "root", false, false, &mut children);
             if children.is_empty() {
                 None
             } else {
@@ -1058,6 +1521,13 @@ pub fn compute_layout_with_scroll(
                         on_blur: None,
                         on_mouse_enter: None,
                         on_mouse_leave: None,
+                        on_double_click: None,
+                        on_mouse_down: None,
+                        on_mouse_up: None,
+                        on_scroll: None,
+                        sibling_index: 0,
+                        sibling_count: 1,
+                        is_group_host: false,
                         gpu_surface: None,
                         input_value: None,
                         placeholder: None,
@@ -1070,7 +1540,7 @@ pub fn compute_layout_with_scroll(
                 Some(id)
             }
         }
-        _ => builder.build_node(root, &inherited, "root", 0, false),
+        _ => builder.build_node(root, &inherited, "root", 0, false, 0, 1),
     };
 
     let Some(root_taffy_id) = effective_root_id else {

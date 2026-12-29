@@ -39,6 +39,7 @@ pub enum GeometryIR {
 
 /// 3D surface material lowered from Three.js / R3F materials.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum MaterialIR {
     Standard {
         color: Option<ExprIR>,

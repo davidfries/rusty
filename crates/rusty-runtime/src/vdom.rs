@@ -72,6 +72,10 @@ pub struct VElement {
     pub on_blur: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_mouse_enter: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_mouse_leave: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_double_click: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_down: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_mouse_up: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_scroll: Option<Arc<dyn Fn(f32, f32) + Send + Sync>>,
     pub gpu_surface: Option<GpuSurface>,
     pub children: Vec<VNode>,
 }
@@ -122,6 +126,10 @@ impl ElementBuilder {
                 on_blur: None,
                 on_mouse_enter: None,
                 on_mouse_leave: None,
+                on_double_click: None,
+                on_mouse_down: None,
+                on_mouse_up: None,
+                on_scroll: None,
                 gpu_surface: None,
                 children: Vec::new(),
             },
@@ -255,6 +263,38 @@ impl ElementBuilder {
         F: Fn() + Send + Sync + 'static,
     {
         self.elem.on_mouse_leave = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_double_click<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.elem.on_double_click = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_mouse_down<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.elem.on_mouse_down = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_mouse_up<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.elem.on_mouse_up = Some(Arc::new(f));
+        self
+    }
+
+    pub fn on_scroll<F>(mut self, f: F) -> Self
+    where
+        F: Fn(f32, f32) + Send + Sync + 'static,
+    {
+        self.elem.on_scroll = Some(Arc::new(f));
         self
     }
 

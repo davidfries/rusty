@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
 use rusty_style::{
-    BorderStyle, Color, Dimension, FontFamily, FontWeight, LinearGradient as CssLinearGradient,
-    NativeStyle, Overflow, Position, TextAlign, TextTransform, Visibility, WhiteSpace, parse_color,
+    BorderStyle, BoxShadow, Color, Dimension, FontFamily, FontWeight, GradientStop,
+    LinearGradient as CssLinearGradient, NativeStyle, ObjectFit, Overflow, Position,
+    RadialGradient as CssRadialGradient, TextAlign, TextTransform, Visibility, WhiteSpace,
 };
 use tiny_skia::{
-    BlendMode, FillRule, GradientStop as SkiaGradientStop, LinearGradient as SkiaLinearGradient,
-    Mask, Paint, Path, PathBuilder, Pixmap, Point, Rect, SpreadMode, Stroke, StrokeDash, Transform,
+    BlendMode, FillRule, FilterQuality, GradientStop as SkiaGradientStop,
+    LinearGradient as SkiaLinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
+    Point, RadialGradient as SkiaRadialGradient, Rect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 pub use crate::font::FontEngine;
@@ -35,7 +37,11 @@ pub struct InteractionState {
     pub orbit_zoom: f32,
     pub per_node_orbit: HashMap<usize, OrbitState>,
     pub caret_pos: Option<usize>,
+    pub selection_anchor: Option<usize>,
     pub selection_all: bool,
+    pub input_scroll_x: HashMap<String, f32>,
+    pub input_scroll_y: HashMap<String, f32>,
+    pub details_open: HashMap<String, bool>,
 }
 
 impl Default for InteractionState {
@@ -54,13 +60,18 @@ impl Default for InteractionState {
             orbit_zoom: 1.0,
             per_node_orbit: HashMap::new(),
             caret_pos: None,
+            selection_anchor: None,
             selection_all: false,
+            input_scroll_x: HashMap::new(),
+            input_scroll_y: HashMap::new(),
+            details_open: HashMap::new(),
         }
     }
 }
 
 /// Extended inherited typography state used during painting so `font-family`, `italic`,
-/// `text-transform`, `white-space`, `truncate`, and `line-clamp` propagate to descendant text nodes.
+/// `text-transform`, `white-space`, `truncate`, `line-clamp`, and `overline` propagate to
+/// descendant text nodes.
 #[derive(Debug, Clone)]
 struct RenderInherited {
     base: InheritedStyle,
@@ -70,6 +81,7 @@ struct RenderInherited {
     white_space: WhiteSpace,
     text_overflow_ellipsis: bool,
     line_clamp: Option<u16>,
+    text_decoration_overline: bool,
 }
 
 impl Default for RenderInherited {
@@ -82,6 +94,7 @@ impl Default for RenderInherited {
             white_space: WhiteSpace::Normal,
             text_overflow_ellipsis: false,
             line_clamp: None,
+            text_decoration_overline: false,
         }
     }
 }
@@ -101,6 +114,9 @@ impl RenderInherited {
                 .text_overflow_ellipsis
                 .unwrap_or(self.text_overflow_ellipsis),
             line_clamp: style.line_clamp.or(self.line_clamp),
+            text_decoration_overline: style
+                .text_decoration_overline
+                .unwrap_or(self.text_decoration_overline),
         }
     }
 }
@@ -287,6 +303,7 @@ impl SkiaSoftwareRenderer {
             viewport_logical,
             viewport_logical,
             None,
+            false,
             Some(&mut viewports),
             &mut open_select,
         );
@@ -327,6 +344,7 @@ impl SkiaSoftwareRenderer {
         viewport_logical: [f32; 4],
         clip_logical: [f32; 4],
         mask: Option<&Mask>,
+        ancestor_group_hovered: bool,
         mut gpu_out: Option<&mut Vec<GpuViewportLayer>>,
         open_select_out: &mut Option<OpenSelectOverlay>,
     ) {
@@ -340,7 +358,14 @@ impl SkiaSoftwareRenderer {
         let is_hovered = Self::is_node_or_descendant_hovered(tree, node.id, state.hovered_node);
         let is_focused = state.focused_key.as_deref() == Some(node.focus_key.as_str());
         let is_active = state.active_node == Some(node.id);
-        let effective_style = compute_effective_style(node, is_hovered, is_focused, is_active);
+        let effective_style = compute_effective_style(
+            node,
+            is_hovered,
+            is_focused,
+            is_active,
+            ancestor_group_hovered,
+        );
+        let child_group_hovered = ancestor_group_hovered || (node.is_group_host && is_hovered);
 
         if effective_style.visibility == Some(Visibility::Hidden) {
             return;
@@ -402,20 +427,36 @@ impl SkiaSoftwareRenderer {
                 let is_select = tag == "select";
                 let is_hr = tag == "hr";
                 let is_svg = tag == "svg";
-                let is_native_custom_box = is_checkbox || is_radio || is_range || is_hr;
+                let is_img = tag == "img";
+                let is_progress = tag == "progress";
+                let is_dialog = tag == "dialog";
+                let is_summary = tag == "summary";
+                let is_native_custom_box =
+                    is_checkbox || is_radio || is_range || is_hr || is_progress;
                 let is_focus_ring_control = node.is_input() || is_select;
                 let focus_pad: f32 = if is_focused && is_focus_ring_control {
                     4.0
                 } else {
                     0.0
                 };
-                let extra_pad = focus_pad
-                    .max(effective_style.ring_width.unwrap_or(0.0))
-                    .max(
-                        effective_style.outline_width.unwrap_or(0.0)
-                            + effective_style.outline_offset.unwrap_or(0.0).max(0.0),
-                    );
+                let ring_pad = effective_style.ring_width.unwrap_or(0.0).max(0.0)
+                    + effective_style.ring_offset_width.unwrap_or(0.0).max(0.0);
+                let extra_pad = focus_pad.max(ring_pad).max(
+                    effective_style.outline_width.unwrap_or(0.0)
+                        + effective_style.outline_offset.unwrap_or(0.0).max(0.0),
+                );
                 let own_bounds = expand_shadow_bounds(&effective_style, x, y, w, h, extra_pad);
+                if is_dialog {
+                    self.draw_solid_rect(
+                        viewport_logical[0],
+                        viewport_logical[1],
+                        viewport_logical[2],
+                        viewport_logical[3],
+                        apply_opacity(Color::rgba(0, 0, 0, 140), opacity),
+                        viewport_logical,
+                        None,
+                    );
+                }
                 if w > 0.0 && h > 0.0 && rects_intersect(own_bounds, node_clip_ref) {
                     self.paint_element_box(
                         &effective_style,
@@ -516,17 +557,46 @@ impl SkiaSoftwareRenderer {
                         }
                     } else if is_hr {
                         self.paint_hr(x, y, w, h, &effective_style, opacity, node_mask);
+                    } else if is_progress {
+                        self.paint_progress(x, y, w, h, node, &effective_style, opacity, node_mask);
+                    } else if is_img {
+                        if let Some(src) = node.attrs.get("src") {
+                            self.paint_image(
+                                src,
+                                &effective_style,
+                                x,
+                                y,
+                                w,
+                                h,
+                                opacity,
+                                node_clip_ref,
+                                node_mask,
+                            );
+                        }
                     } else if is_svg {
-                        self.paint_svg(
+                        crate::svg::paint_svg_tree(
+                            &mut self.pixmap,
+                            tree,
+                            node.id,
+                            x,
+                            y,
+                            w,
+                            h,
+                            self.scale_factor,
+                            effective_inherited.base.color,
+                            opacity,
+                            node_mask,
+                        );
+                    } else if is_summary {
+                        self.paint_summary_disclosure(
                             tree,
                             node,
                             &effective_inherited,
                             x,
                             y,
-                            w,
                             h,
                             opacity,
-                            node_clip_ref,
+                            state,
                             node_mask,
                         );
                     }
@@ -629,10 +699,25 @@ impl SkiaSoftwareRenderer {
                         viewport_logical,
                         child_clip,
                         child_mask,
+                        child_group_hovered,
                         gpu_out.as_deref_mut(),
                         open_select_out,
                     );
                 }
+
+                self.paint_dividers(
+                    tree,
+                    node,
+                    &effective_style,
+                    x,
+                    y,
+                    w,
+                    h,
+                    child_scroll,
+                    opacity,
+                    child_clip,
+                    child_mask,
+                );
 
                 if (scrolls_x || scrolls_y) && w > 0.0 && h > 0.0 {
                     self.paint_scrollbars(
@@ -661,44 +746,13 @@ impl SkiaSoftwareRenderer {
         let transform = compose_element_transform(style, x, y, w, h, self.scale_factor);
 
         if !skip_base_box {
-            // Box shadow (layered soft approximation)
-            if let Some(shadow) = style.box_shadow {
-                let layers = 4u32;
-                let blur = shadow.blur.max(0.0);
-                for i in (1..=layers).rev() {
-                    let frac = i as f32 / layers as f32;
-                    let expand = shadow.spread + blur * frac * 0.5;
-                    let sx = x + shadow.offset_x - expand;
-                    let sy = y + shadow.offset_y - expand;
-                    let sw = w + expand * 2.0;
-                    let sh = h + expand * 2.0;
-                    if sw <= 0.0 || sh <= 0.0 {
-                        continue;
-                    }
-                    let layer_alpha =
-                        opacity * (shadow.color.a as f32 / 255.0) * (1.0 / (layers as f32 * 0.85));
-                    if let Some(path) = rounded_rect_path_radii(
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        tl + expand * 0.5,
-                        tr + expand * 0.5,
-                        br + expand * 0.5,
-                        bl + expand * 0.5,
-                    ) {
-                        let mut paint = Paint::default();
-                        paint.set_color_rgba8(
-                            shadow.color.r,
-                            shadow.color.g,
-                            shadow.color.b,
-                            (layer_alpha.clamp(0.0, 1.0) * 255.0) as u8,
-                        );
-                        paint.anti_alias = true;
-                        self.pixmap
-                            .fill_path(&path, &paint, FillRule::Winding, transform, mask);
-                    }
-                }
+            let shadows = style.effective_box_shadows();
+
+            // Outer box shadows (layered soft approximation)
+            for shadow in shadows.iter().filter(|s| !s.inset) {
+                self.paint_outer_shadow(
+                    *shadow, x, y, w, h, tl, tr, br, bl, opacity, transform, mask,
+                );
             }
 
             // Solid background fill
@@ -731,6 +785,39 @@ impl SkiaSoftwareRenderer {
                 };
                 self.pixmap
                     .fill_path(&path, &paint, FillRule::Winding, transform, mask);
+            }
+
+            // Radial gradient background
+            if let Some(ref grad) = style.background_radial_gradient
+                && grad.stops.len() >= 2
+                && let Some(path) = rounded_rect_path_radii(x, y, w, h, tl, tr, br, bl)
+                && let Some(shader) = build_radial_gradient_shader(grad, x, y, w, h, opacity)
+            {
+                let paint = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                self.pixmap
+                    .fill_path(&path, &paint, FillRule::Winding, transform, mask);
+            }
+
+            // Inset box shadows (clipped to the element's rounded rect, above background, below border)
+            if shadows.iter().any(|s| s.inset) {
+                let mut inset_mask = Mask::new(self.width, self.height);
+                if let Some(ref mut m) = inset_mask
+                    && let Some(clip_path) = rounded_rect_path_radii(x, y, w, h, tl, tr, br, bl)
+                {
+                    m.fill_path(&clip_path, FillRule::Winding, true, transform);
+                    if let Some(parent) = mask {
+                        intersect_mask_in_place(m, parent);
+                    }
+                    for shadow in shadows.iter().filter(|s| s.inset) {
+                        self.paint_inset_shadow(
+                            *shadow, x, y, w, h, tl, tr, br, bl, opacity, transform, m,
+                        );
+                    }
+                }
             }
 
             // Borders (per-side widths + solid/dashed/dotted/none)
@@ -816,22 +903,54 @@ impl SkiaSoftwareRenderer {
             }
         }
 
-        // Explicit Tailwind ring
+        // Explicit Tailwind ring (with optional ring-offset gap)
         if let Some(rw) = style.ring_width
             && rw > 0.0
         {
-            let rc = style.ring_color.unwrap_or(Color::rgba(59, 130, 246, 180));
-            if rc.a > 0 {
-                let expand = rw * 0.5;
+            let ro_w = style.ring_offset_width.unwrap_or(0.0).max(0.0);
+            if ro_w > 0.0
+                && let Some(roc) = style.ring_offset_color
+                && roc.a > 0
+            {
+                let expand = ro_w * 0.5;
                 if let Some(path) = rounded_rect_path_radii(
                     x - expand,
                     y - expand,
-                    w + rw,
-                    h + rw,
-                    tl + expand,
-                    tr + expand,
-                    br + expand,
-                    bl + expand,
+                    w + expand * 2.0,
+                    h + expand * 2.0,
+                    (tl + expand).max(0.0),
+                    (tr + expand).max(0.0),
+                    (br + expand).max(0.0),
+                    (bl + expand).max(0.0),
+                ) {
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(
+                        roc.r,
+                        roc.g,
+                        roc.b,
+                        ((roc.a as f32) * opacity).clamp(0.0, 255.0) as u8,
+                    );
+                    paint.anti_alias = true;
+                    let stroke = Stroke {
+                        width: ro_w,
+                        ..Default::default()
+                    };
+                    self.pixmap
+                        .stroke_path(&path, &paint, &stroke, transform, mask);
+                }
+            }
+            let rc = style.ring_color.unwrap_or(Color::rgba(59, 130, 246, 180));
+            if rc.a > 0 {
+                let expand = ro_w + rw * 0.5;
+                if let Some(path) = rounded_rect_path_radii(
+                    x - expand,
+                    y - expand,
+                    w + expand * 2.0,
+                    h + expand * 2.0,
+                    (tl + expand).max(0.0),
+                    (tr + expand).max(0.0),
+                    (br + expand).max(0.0),
+                    (bl + expand).max(0.0),
                 ) {
                     let mut paint = Paint::default();
                     paint.set_color_rgba8(
@@ -1274,6 +1393,17 @@ impl SkiaSoftwareRenderer {
             );
 
             let deco_thickness = (font_size / 14.0).max(1.0);
+            if inherited.text_decoration_overline {
+                self.draw_solid_rect(
+                    line_x,
+                    baseline_y - font_size * 0.88,
+                    line_w,
+                    deco_thickness,
+                    color,
+                    clip_logical,
+                    mask,
+                );
+            }
             if base.underline {
                 self.draw_solid_rect(
                     line_x,
@@ -1395,6 +1525,12 @@ impl SkiaSoftwareRenderer {
             0
         };
 
+        let sel_range = if is_focused && !is_placeholder {
+            active_selection_range(state, value_char_len)
+        } else {
+            None
+        };
+
         if is_textarea {
             let lines = self.fonts.wrap_preserved_lines(
                 &display,
@@ -1404,47 +1540,67 @@ impl SkiaSoftwareRenderer {
                 node.content_width.max(1.0),
             );
             let (caret_line_idx, caret_col) = if is_focused && !is_placeholder {
-                let mut found = (0usize, 0usize);
-                for (i, (start, line_str)) in lines.iter().enumerate() {
-                    if *start <= caret_idx {
-                        found = (i, (caret_idx - *start).min(line_str.chars().count()));
-                    }
-                }
-                found
+                locate_caret_in_lines(&lines, caret_idx)
             } else {
                 (0usize, 0usize)
             };
 
-            let caret_line_bottom = (caret_line_idx + 1) as f32 * line_height;
-            let scroll_y_in = if is_focused && caret_line_bottom > node.content_height {
-                caret_line_bottom - node.content_height
-            } else {
-                0.0
-            };
+            let total_h = lines.len() as f32 * line_height;
+            let max_scroll_y = (total_h - node.content_height).max(0.0);
+            let mut scroll_y_in = state
+                .input_scroll_y
+                .get(&node.focus_key)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, max_scroll_y);
+            if is_focused && !is_placeholder {
+                let caret_line_top = caret_line_idx as f32 * line_height;
+                let caret_line_bottom = caret_line_top + line_height;
+                if caret_line_top < scroll_y_in {
+                    scroll_y_in = caret_line_top;
+                } else if caret_line_bottom > scroll_y_in + node.content_height {
+                    scroll_y_in = caret_line_bottom - node.content_height;
+                }
+                scroll_y_in = scroll_y_in.clamp(0.0, max_scroll_y);
+            }
 
-            let show_selection = is_focused && state.selection_all && !value.is_empty();
-            for (i, (_, line_str)) in lines.iter().enumerate() {
+            for (i, (line_start, line_str)) in lines.iter().enumerate() {
                 let baseline_y = content_y - scroll_y_in + i as f32 * line_height + baseline_off;
                 if line_str.is_empty() {
                     continue;
                 }
-                if show_selection {
-                    let line_w = self.fonts.measure_text_with_family(
-                        line_str,
-                        font_size,
-                        weight,
-                        letter_spacing,
-                        family,
-                    );
-                    self.draw_solid_rect(
-                        content_x,
-                        baseline_y - font_size * 0.9,
-                        line_w,
-                        caret_h,
-                        sel_color,
-                        content_clip,
-                        mask,
-                    );
+                if let Some((sel_start, sel_end)) = sel_range {
+                    let line_len = line_str.chars().count();
+                    let line_end = line_start + line_len;
+                    let ov_start = sel_start.max(*line_start);
+                    let ov_end = sel_end.min(line_end);
+                    if ov_end > ov_start {
+                        let start_b = char_to_byte_idx(line_str, ov_start - line_start);
+                        let end_b = char_to_byte_idx(line_str, ov_end - line_start);
+                        let sx0 = self.fonts.measure_text_with_family(
+                            &line_str[..start_b],
+                            font_size,
+                            weight,
+                            letter_spacing,
+                            family,
+                        );
+                        let sx1 = self.fonts.measure_text_with_family(
+                            &line_str[..end_b],
+                            font_size,
+                            weight,
+                            letter_spacing,
+                            family,
+                        );
+                        self.draw_solid_rect(
+                            content_x + sx0,
+                            baseline_y - font_size * 0.9,
+                            (sx1 - sx0).max(1.0),
+                            caret_h,
+                            sel_color,
+                            content_clip,
+                            mask,
+                        );
+                    }
                 }
                 self.draw_text_run(
                     line_str,
@@ -1467,11 +1623,7 @@ impl SkiaSoftwareRenderer {
                         .get(caret_line_idx)
                         .map(|(_, s)| s.as_str())
                         .unwrap_or("");
-                    let byte_end = line_str
-                        .char_indices()
-                        .nth(caret_col)
-                        .map(|(idx, _)| idx)
-                        .unwrap_or(line_str.len());
+                    let byte_end = char_to_byte_idx(line_str, caret_col);
                     self.fonts.measure_text_with_family(
                         &line_str[..byte_end],
                         font_size,
@@ -1503,12 +1655,14 @@ impl SkiaSoftwareRenderer {
 
         let vertical_pad = ((node.content_height - line_height) * 0.5).max(0.0);
         let baseline_y = content_y + vertical_pad + baseline_off;
+        let text_w = if !is_placeholder && !display.is_empty() {
+            self.fonts
+                .measure_text_with_family(&display, font_size, weight, letter_spacing, family)
+        } else {
+            0.0
+        };
         let caret_offset_x = if is_focused && !is_placeholder && !display.is_empty() {
-            let byte_end = display
-                .char_indices()
-                .nth(caret_idx)
-                .map(|(idx, _)| idx)
-                .unwrap_or(display.len());
+            let byte_end = char_to_byte_idx(&display, caret_idx);
             self.fonts.measure_text_with_family(
                 &display[..byte_end],
                 font_size,
@@ -1521,25 +1675,44 @@ impl SkiaSoftwareRenderer {
         };
 
         let avail_w = (node.content_width - 2.0).max(0.0);
-        let scroll_x_in = if is_focused && !is_placeholder && caret_offset_x > avail_w {
-            caret_offset_x - avail_w
-        } else {
-            0.0
-        };
+        let max_scroll_x = (text_w - avail_w).max(0.0);
+        let mut scroll_x_in = state
+            .input_scroll_x
+            .get(&node.focus_key)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max_scroll_x);
+        if is_focused && !is_placeholder {
+            if caret_offset_x < scroll_x_in {
+                scroll_x_in = caret_offset_x;
+            } else if caret_offset_x > scroll_x_in + avail_w {
+                scroll_x_in = caret_offset_x - avail_w;
+            }
+            scroll_x_in = scroll_x_in.clamp(0.0, max_scroll_x);
+        }
         let draw_x = content_x - scroll_x_in;
 
-        if is_focused && state.selection_all && !value.is_empty() {
-            let sel_w = self.fonts.measure_text_with_family(
-                &display,
+        if let Some((sel_start, sel_end)) = sel_range {
+            let start_b = char_to_byte_idx(&display, sel_start);
+            let end_b = char_to_byte_idx(&display, sel_end);
+            let sx0 = self.fonts.measure_text_with_family(
+                &display[..start_b],
+                font_size,
+                weight,
+                letter_spacing,
+                family,
+            );
+            let sx1 = self.fonts.measure_text_with_family(
+                &display[..end_b],
                 font_size,
                 weight,
                 letter_spacing,
                 family,
             );
             self.draw_solid_rect(
-                draw_x,
+                draw_x + sx0,
                 baseline_y - font_size * 0.9,
-                sel_w,
+                (sx1 - sx0).max(1.0),
                 caret_h,
                 sel_color,
                 content_clip,
@@ -2056,118 +2229,367 @@ impl SkiaSoftwareRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_svg(
+    fn paint_outer_shadow(
+        &mut self,
+        shadow: BoxShadow,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        opacity: f32,
+        transform: Transform,
+        mask: Option<&Mask>,
+    ) {
+        let blur = shadow.blur.max(0.0);
+        let layers = if blur > 0.0 { 4u32 } else { 1u32 };
+        let alpha_scale = if layers == 1 {
+            1.0
+        } else {
+            1.0 / (layers as f32 * 0.85)
+        };
+        for i in (1..=layers).rev() {
+            let frac = i as f32 / layers as f32;
+            let expand = shadow.spread + blur * frac * 0.5;
+            let sx = x + shadow.offset_x - expand;
+            let sy = y + shadow.offset_y - expand;
+            let sw = w + expand * 2.0;
+            let sh = h + expand * 2.0;
+            if sw <= 0.0 || sh <= 0.0 {
+                continue;
+            }
+            let layer_alpha = opacity * (shadow.color.a as f32 / 255.0) * alpha_scale;
+            if let Some(path) = rounded_rect_path_radii(
+                sx,
+                sy,
+                sw,
+                sh,
+                (tl + expand * 0.5).max(0.0),
+                (tr + expand * 0.5).max(0.0),
+                (br + expand * 0.5).max(0.0),
+                (bl + expand * 0.5).max(0.0),
+            ) {
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(
+                    shadow.color.r,
+                    shadow.color.g,
+                    shadow.color.b,
+                    (layer_alpha.clamp(0.0, 1.0) * 255.0) as u8,
+                );
+                paint.anti_alias = true;
+                self.pixmap
+                    .fill_path(&path, &paint, FillRule::Winding, transform, mask);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_inset_shadow(
+        &mut self,
+        shadow: BoxShadow,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        opacity: f32,
+        transform: Transform,
+        clip_mask: &Mask,
+    ) {
+        let blur = shadow.blur.max(0.0);
+        let layers = if blur > 0.0 { 4u32 } else { 1u32 };
+        let alpha_scale = if layers == 1 {
+            1.0
+        } else {
+            1.0 / (layers as f32 * 0.85)
+        };
+        let pad = shadow.spread.abs() + blur + shadow.offset_x.abs() + shadow.offset_y.abs() + 2.0;
+
+        for i in (1..=layers).rev() {
+            let frac = i as f32 / layers as f32;
+            let inset_dist = shadow.spread + blur * frac * 0.5;
+            let ix = x + shadow.offset_x + inset_dist;
+            let iy = y + shadow.offset_y + inset_dist;
+            let iw = w - inset_dist * 2.0;
+            let ih = h - inset_dist * 2.0;
+            let mut pb = PathBuilder::new();
+            if let Some(outer) = Rect::from_xywh(x - pad, y - pad, w + pad * 2.0, h + pad * 2.0) {
+                pb.push_rect(outer);
+            } else {
+                continue;
+            }
+            if iw > 0.0 && ih > 0.0 {
+                push_rounded_rect_radii(
+                    &mut pb,
+                    ix,
+                    iy,
+                    iw,
+                    ih,
+                    (tl - inset_dist).max(0.0),
+                    (tr - inset_dist).max(0.0),
+                    (br - inset_dist).max(0.0),
+                    (bl - inset_dist).max(0.0),
+                );
+            }
+            if let Some(path) = pb.finish() {
+                let layer_alpha = opacity * (shadow.color.a as f32 / 255.0) * alpha_scale;
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(
+                    shadow.color.r,
+                    shadow.color.g,
+                    shadow.color.b,
+                    (layer_alpha.clamp(0.0, 1.0) * 255.0) as u8,
+                );
+                paint.anti_alias = true;
+                self.pixmap
+                    .fill_path(&path, &paint, FillRule::EvenOdd, transform, Some(clip_mask));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_dividers(
+        &mut self,
+        tree: &LayoutTree,
+        node: &ComputedNode,
+        style: &NativeStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        child_scroll: (f32, f32),
+        opacity: f32,
+        clip_logical: [f32; 4],
+        mask: Option<&Mask>,
+    ) {
+        let dx_w = style.divide_x_width.unwrap_or(0.0);
+        let dy_w = style.divide_y_width.unwrap_or(0.0);
+        if dx_w <= 0.0 && dy_w <= 0.0 {
+            return;
+        }
+        let color = apply_opacity(
+            style.divide_color.unwrap_or(Color::rgb(51, 65, 85)),
+            opacity,
+        );
+        let visible: Vec<&ComputedNode> = node
+            .children
+            .iter()
+            .filter_map(|&cid| tree.nodes.get(cid))
+            .filter(|c| {
+                !c.hidden
+                    && c.style.visibility != Some(Visibility::Hidden)
+                    && c.style.opacity.unwrap_or(1.0) > 0.001
+                    && c.width > 0.0
+                    && c.height > 0.0
+            })
+            .collect();
+        for pair in visible.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            if dx_w > 0.0 {
+                let prev_right = prev.x - child_scroll.0 + prev.width;
+                let next_left = next.x - child_scroll.0;
+                let line_x = (prev_right + next_left) * 0.5 - dx_w * 0.5;
+                self.draw_solid_rect(line_x, y, dx_w, h, color, clip_logical, mask);
+            }
+            if dy_w > 0.0 {
+                let prev_bottom = prev.y - child_scroll.1 + prev.height;
+                let next_top = next.y - child_scroll.1;
+                let line_y = (prev_bottom + next_top) * 0.5 - dy_w * 0.5;
+                self.draw_solid_rect(x, line_y, w, dy_w, color, clip_logical, mask);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_progress(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        node: &ComputedNode,
+        style: &NativeStyle,
+        opacity: f32,
+        mask: Option<&Mask>,
+    ) {
+        let value = node
+            .attrs
+            .get("value")
+            .map(String::as_str)
+            .or(node.input_value.as_deref())
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let max = node
+            .attrs
+            .get("max")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v > 0.0)
+            .unwrap_or(1.0);
+        let ratio = (value / max).clamp(0.0, 1.0);
+        let radius = style.border_radius.unwrap_or(h * 0.5).min(h * 0.5);
+        let transform = compose_element_transform(style, x, y, w, h, self.scale_factor);
+
+        if let Some(track) = rounded_rect_path(x, y, w, h, radius) {
+            let track_color = style
+                .background_color
+                .filter(|c| c.a > 0)
+                .unwrap_or(Color::rgb(30, 41, 59));
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(
+                track_color.r,
+                track_color.g,
+                track_color.b,
+                ((track_color.a as f32) * opacity).clamp(0.0, 255.0) as u8,
+            );
+            paint.anti_alias = true;
+            self.pixmap
+                .fill_path(&track, &paint, FillRule::Winding, transform, mask);
+
+            let fill_w = w * ratio;
+            if fill_w > 0.5
+                && let Some(fill_path) = rounded_rect_path(x, y, fill_w, h, radius)
+            {
+                let mut track_mask = Mask::new(self.width, self.height);
+                let fill_mask = if let Some(ref mut m) = track_mask {
+                    m.fill_path(&track, FillRule::Winding, true, transform);
+                    if let Some(parent) = mask {
+                        intersect_mask_in_place(m, parent);
+                    }
+                    Some(&*m)
+                } else {
+                    mask
+                };
+                let mut fill_paint = Paint::default();
+                fill_paint.set_color_rgba8(59, 130, 246, (255.0 * opacity).clamp(0.0, 255.0) as u8);
+                fill_paint.anti_alias = true;
+                self.pixmap.fill_path(
+                    &fill_path,
+                    &fill_paint,
+                    FillRule::Winding,
+                    transform,
+                    fill_mask,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_image(
+        &mut self,
+        src: &str,
+        style: &NativeStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        opacity: f32,
+        clip_logical: [f32; 4],
+        mask: Option<&Mask>,
+    ) {
+        let Some(img_pm) = crate::image_cache::load_image(src) else {
+            return;
+        };
+        let iw = img_pm.width() as f32;
+        let ih = img_pm.height() as f32;
+        let fit = style.object_fit.unwrap_or(ObjectFit::Fill);
+        let (dx, dy, dw, dh) =
+            crate::image_cache::compute_object_fit_rects(iw, ih, x, y, w, h, fit);
+        if dw <= 0.0 || dh <= 0.0 {
+            return;
+        }
+        let (tl, tr, br, bl) = style.effective_border_radii();
+        let base_transform = compose_element_transform(style, x, y, w, h, self.scale_factor);
+        let mut img_mask = Mask::new(self.width, self.height);
+        let eff_mask = if let Some(ref mut m) = img_mask
+            && let Some(clip_path) = rounded_rect_path_radii(x, y, w, h, tl, tr, br, bl)
+        {
+            m.fill_path(&clip_path, FillRule::Winding, true, base_transform);
+            clip_mask_to_rect_in_place(m, clip_logical, self.scale_factor);
+            if let Some(parent) = mask {
+                intersect_mask_in_place(m, parent);
+            }
+            Some(&*m)
+        } else {
+            mask
+        };
+        let img_transform = Transform::from_scale(dw / iw, dh / ih)
+            .post_translate(dx, dy)
+            .post_concat(base_transform);
+        let paint = PixmapPaint {
+            opacity: opacity.clamp(0.0, 1.0),
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Bilinear,
+        };
+        self.pixmap.draw_pixmap(
+            0,
+            0,
+            img_pm.as_ref().as_ref(),
+            &paint,
+            img_transform,
+            eff_mask,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_summary_disclosure(
         &mut self,
         tree: &LayoutTree,
         node: &ComputedNode,
         inherited: &RenderInherited,
         x: f32,
         y: f32,
-        w: f32,
         h: f32,
         opacity: f32,
-        _clip_logical: [f32; 4],
+        state: &InteractionState,
         mask: Option<&Mask>,
     ) {
-        let (vb_x, vb_y, vb_w, vb_h) = parse_svg_view_box(node.attrs.get("viewBox"), w, h);
-        let sx = if vb_w > 0.0 { w / vb_w } else { 1.0 };
-        let sy = if vb_h > 0.0 { h / vb_h } else { 1.0 };
-        let transform = Transform::from_translate(-vb_x, -vb_y)
-            .post_scale(sx, sy)
-            .post_translate(x, y)
-            .post_scale(self.scale_factor, self.scale_factor);
-
-        for &child_id in &node.children {
-            let Some(child) = tree.nodes.get(child_id) else {
-                continue;
-            };
-            let Some(tag) = child.tag() else {
-                continue;
-            };
-            let fill = parse_svg_paint_attr(
-                child.attrs.get("fill").map(String::as_str),
-                inherited.base.color,
+        let is_open = node
+            .parent
+            .and_then(|pid| tree.nodes.get(pid))
+            .filter(|p| p.tag() == Some("details"))
+            .map(|p| {
+                state
+                    .details_open
+                    .get(&p.focus_key)
+                    .copied()
+                    .unwrap_or_else(|| crate::layout::is_bool_attr_open(&p.attrs))
+            })
+            .unwrap_or(false);
+        let tri_x = if node.content_x - node.x >= 14.0 {
+            node.content_x - 10.0 - (node.x - x)
+        } else {
+            x + 2.0
+        };
+        let cy = y + h * 0.5;
+        let mut pb = PathBuilder::new();
+        if is_open {
+            pb.move_to(tri_x, cy - 3.0);
+            pb.line_to(tri_x + 7.0, cy - 3.0);
+            pb.line_to(tri_x + 3.5, cy + 3.5);
+        } else {
+            pb.move_to(tri_x + 1.0, cy - 4.0);
+            pb.line_to(tri_x + 6.5, cy);
+            pb.line_to(tri_x + 1.0, cy + 4.0);
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let color = apply_opacity(inherited.base.color, opacity);
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+            paint.anti_alias = true;
+            self.pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::from_scale(self.scale_factor, self.scale_factor),
+                mask,
             );
-            let stroke_col = parse_svg_paint_attr(
-                child.attrs.get("stroke").map(String::as_str),
-                inherited.base.color,
-            );
-            let stroke_w = child
-                .attrs
-                .get("stroke-width")
-                .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
-                .unwrap_or(1.0)
-                .max(0.0);
-
-            let path = match tag {
-                "rect" => {
-                    let rx_pos = parse_svg_f32(&child.attrs, "x", 0.0);
-                    let ry_pos = parse_svg_f32(&child.attrs, "y", 0.0);
-                    let rw = parse_svg_f32(&child.attrs, "width", 0.0);
-                    let rh = parse_svg_f32(&child.attrs, "height", 0.0);
-                    let cr = parse_svg_f32(&child.attrs, "rx", 0.0).max(parse_svg_f32(
-                        &child.attrs,
-                        "ry",
-                        0.0,
-                    ));
-                    rounded_rect_path(rx_pos, ry_pos, rw, rh, cr)
-                }
-                "circle" => {
-                    let cx = parse_svg_f32(&child.attrs, "cx", 0.0);
-                    let cy = parse_svg_f32(&child.attrs, "cy", 0.0);
-                    let r = parse_svg_f32(&child.attrs, "r", 0.0);
-                    circle_path(cx, cy, r)
-                }
-                "line" => {
-                    let x1 = parse_svg_f32(&child.attrs, "x1", 0.0);
-                    let y1 = parse_svg_f32(&child.attrs, "y1", 0.0);
-                    let x2 = parse_svg_f32(&child.attrs, "x2", 0.0);
-                    let y2 = parse_svg_f32(&child.attrs, "y2", 0.0);
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(x1, y1);
-                    pb.line_to(x2, y2);
-                    pb.finish()
-                }
-                _ => None,
-            };
-
-            let Some(path) = path else {
-                continue;
-            };
-            if tag != "line"
-                && let Some(c) = fill
-                && c.a > 0
-            {
-                let mut paint = Paint::default();
-                paint.set_color_rgba8(
-                    c.r,
-                    c.g,
-                    c.b,
-                    ((c.a as f32) * opacity).clamp(0.0, 255.0) as u8,
-                );
-                paint.anti_alias = true;
-                self.pixmap
-                    .fill_path(&path, &paint, FillRule::Winding, transform, mask);
-            }
-            if let Some(c) = stroke_col
-                && c.a > 0
-                && stroke_w > 0.0
-            {
-                let mut paint = Paint::default();
-                paint.set_color_rgba8(
-                    c.r,
-                    c.g,
-                    c.b,
-                    ((c.a as f32) * opacity).clamp(0.0, 255.0) as u8,
-                );
-                paint.anti_alias = true;
-                let stroke = Stroke {
-                    width: stroke_w,
-                    ..Default::default()
-                };
-                self.pixmap
-                    .stroke_path(&path, &paint, &stroke, transform, mask);
-            }
         }
     }
 
@@ -2370,6 +2792,7 @@ impl Renderer for SkiaSoftwareRenderer {
             viewport_logical,
             viewport_logical,
             None,
+            false,
             None,
             &mut open_select,
         );
@@ -2529,6 +2952,7 @@ fn compute_effective_style(
     is_hovered: bool,
     is_focused: bool,
     is_active: bool,
+    ancestor_group_hovered: bool,
 ) -> NativeStyle {
     let mut style = node.style.clone();
     if node.disabled {
@@ -2536,6 +2960,9 @@ fn compute_effective_style(
             style = style.merge(disabled);
         }
         return style;
+    }
+    if ancestor_group_hovered && let Some(ref group_hover) = node.style.group_hover {
+        style = style.merge(group_hover);
     }
     if is_hovered && let Some(ref hover) = node.style.hover {
         style = style.merge(hover);
@@ -2609,35 +3036,9 @@ fn make_border_stroke(width: f32, border_style: Option<BorderStyle>) -> Stroke {
     }
 }
 
-fn build_linear_gradient_shader(
-    grad: &CssLinearGradient,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    opacity: f32,
-) -> Option<tiny_skia::Shader<'static>> {
-    let n = grad.stops.len();
-    if n < 2 || w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-
-    // CSS gradient angle: 0deg = bottom-to-top, 90deg = left-to-right, 180deg = top-to-bottom.
-    let rad = grad.angle_deg.to_radians();
-    let dx = rad.sin();
-    let dy = -rad.cos();
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
-    let half_len = (w * dx.abs() + h * dy.abs()) * 0.5;
-    if half_len <= 0.001 {
-        return None;
-    }
-    let start = Point::from_xy(cx - dx * half_len, cy - dy * half_len);
-    let end = Point::from_xy(cx + dx * half_len, cy + dy * half_len);
-
-    // Resolve missing stop positions linearly between explicit neighbors.
-    let mut positions: Vec<Option<f32>> = grad
-        .stops
+fn resolve_gradient_stops(stops: &[GradientStop], opacity: f32) -> Vec<SkiaGradientStop> {
+    let n = stops.len();
+    let mut positions: Vec<Option<f32>> = stops
         .iter()
         .map(|s| s.position.map(|p| p.clamp(0.0, 1.0)))
         .collect();
@@ -2669,7 +3070,7 @@ fn build_linear_gradient_shader(
 
     let mut last_pos = 0.0_f32;
     let mut skia_stops = Vec::with_capacity(n);
-    for (stop, pos_opt) in grad.stops.iter().zip(positions) {
+    for (stop, pos_opt) in stops.iter().zip(positions) {
         let pos = pos_opt.unwrap_or(last_pos).clamp(last_pos, 1.0);
         last_pos = pos;
         let a = ((stop.color.a as f32) * opacity).clamp(0.0, 255.0) as u8;
@@ -2678,10 +3079,63 @@ fn build_linear_gradient_shader(
             tiny_skia::Color::from_rgba8(stop.color.r, stop.color.g, stop.color.b, a),
         ));
     }
+    skia_stops
+}
+
+fn build_linear_gradient_shader(
+    grad: &CssLinearGradient,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    opacity: f32,
+) -> Option<tiny_skia::Shader<'static>> {
+    if grad.stops.len() < 2 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+
+    // CSS gradient angle: 0deg = bottom-to-top, 90deg = left-to-right, 180deg = top-to-bottom.
+    let rad = grad.angle_deg.to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let half_len = (w * dx.abs() + h * dy.abs()) * 0.5;
+    if half_len <= 0.001 {
+        return None;
+    }
+    let start = Point::from_xy(cx - dx * half_len, cy - dy * half_len);
+    let end = Point::from_xy(cx + dx * half_len, cy + dy * half_len);
+    let skia_stops = resolve_gradient_stops(&grad.stops, opacity);
 
     SkiaLinearGradient::new(
         start,
         end,
+        skia_stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+}
+
+fn build_radial_gradient_shader(
+    grad: &CssRadialGradient,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    opacity: f32,
+) -> Option<tiny_skia::Shader<'static>> {
+    if grad.stops.len() < 2 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let center = Point::from_xy(x + w * 0.5, y + h * 0.5);
+    let radius = (0.5 * w.hypot(h)).max(0.001);
+    let skia_stops = resolve_gradient_stops(&grad.stops, opacity);
+
+    SkiaRadialGradient::new(
+        center,
+        center,
+        radius,
         skia_stops,
         SpreadMode::Pad,
         Transform::identity(),
@@ -2715,7 +3169,8 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rounded_rect_path_radii(
+fn push_rounded_rect_radii(
+    pb: &mut PathBuilder,
     x: f32,
     y: f32,
     w: f32,
@@ -2724,21 +3179,11 @@ fn rounded_rect_path_radii(
     tr: f32,
     br: f32,
     bl: f32,
-) -> Option<Path> {
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
+) {
     let mut tl = tl.max(0.0);
     let mut tr = tr.max(0.0);
     let mut br = br.max(0.0);
     let mut bl = bl.max(0.0);
-
-    // Uniform fast path
-    if (tl - tr).abs() < 0.01 && (tr - br).abs() < 0.01 && (br - bl).abs() < 0.01 {
-        return rounded_rect_path(x, y, w, h, tl);
-    }
-
-    // CSS corner overlap scaling
     let mut scale = 1.0_f32;
     if tl + tr > w && tl + tr > 0.0 {
         scale = scale.min(w / (tl + tr));
@@ -2756,13 +3201,13 @@ fn rounded_rect_path_radii(
     tr *= scale;
     br *= scale;
     bl *= scale;
-
     if tl <= 0.5 && tr <= 0.5 && br <= 0.5 && bl <= 0.5 {
-        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+        if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+            pb.push_rect(rect);
+        }
+        return;
     }
-
     const K: f32 = 0.552_284_8;
-    let mut pb = PathBuilder::new();
     pb.move_to(x + tl, y);
     pb.line_to(x + w - tr, y);
     if tr > 0.5 {
@@ -2792,6 +3237,27 @@ fn rounded_rect_path_radii(
         pb.cubic_to(x, y + tl - c, x + tl - c, y, x + tl, y);
     }
     pb.close();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rounded_rect_path_radii(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    if (tl - tr).abs() < 0.01 && (tr - br).abs() < 0.01 && (br - bl).abs() < 0.01 {
+        return rounded_rect_path(x, y, w, h, tl);
+    }
+    let mut pb = PathBuilder::new();
+    push_rounded_rect_radii(&mut pb, x, y, w, h, tl, tr, br, bl);
     pb.finish()
 }
 
@@ -2802,36 +3268,256 @@ fn circle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
     PathBuilder::from_circle(cx, cy, r)
 }
 
-fn parse_svg_view_box(view_box: Option<&String>, w: f32, h: f32) -> (f32, f32, f32, f32) {
-    if let Some(vb) = view_box {
-        let nums: Vec<f32> = vb
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<f32>().ok())
-            .collect();
-        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-            return (nums[0], nums[1], nums[2], nums[3]);
-        }
-    }
-    (0.0, 0.0, w.max(1.0), h.max(1.0))
+pub(crate) fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(s.len())
 }
 
-fn parse_svg_f32(attrs: &HashMap<String, String>, key: &str, default: f32) -> f32 {
-    attrs
-        .get(key)
-        .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
-        .unwrap_or(default)
-}
-
-fn parse_svg_paint_attr(raw: Option<&str>, current_color: Color) -> Option<Color> {
-    let s = raw?.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("transparent") {
+pub(crate) fn active_selection_range(
+    state: &InteractionState,
+    char_len: usize,
+) -> Option<(usize, usize)> {
+    if char_len == 0 {
         return None;
     }
-    if s.eq_ignore_ascii_case("currentcolor") {
-        return Some(current_color);
+    if state.selection_all {
+        return Some((0, char_len));
     }
-    parse_color(s)
+    let anchor = state.selection_anchor?;
+    let caret = state.caret_pos.unwrap_or(char_len).min(char_len);
+    let a = anchor.min(char_len);
+    if a == caret {
+        None
+    } else {
+        Some((a.min(caret), a.max(caret)))
+    }
+}
+
+fn locate_caret_in_lines(lines: &[(usize, String)], caret: usize) -> (usize, usize) {
+    let mut found = (0usize, 0usize);
+    for (i, (start, line_str)) in lines.iter().enumerate() {
+        if *start <= caret {
+            found = (i, (caret - *start).min(line_str.chars().count()));
+        }
+    }
+    found
+}
+
+fn input_display_text(font_engine: &FontEngine, node: &ComputedNode, value: &str) -> String {
+    let is_password = node
+        .input_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("password"));
+    if is_password {
+        let mask_ch = if font_engine.has_system_font() {
+            '•'
+        } else {
+            '*'
+        };
+        mask_ch.to_string().repeat(value.chars().count())
+    } else {
+        value.to_string()
+    }
+}
+
+fn nearest_char_in_text(
+    font_engine: &FontEngine,
+    text: &str,
+    rel_x: f32,
+    font_size: f32,
+    weight: FontWeight,
+    letter_spacing: f32,
+) -> usize {
+    if rel_x <= 0.0 || text.is_empty() {
+        return 0;
+    }
+    let mut prev_w = 0.0f32;
+    let mut best = 0usize;
+    for (idx, (b_idx, ch)) in text.char_indices().enumerate() {
+        let next_b = b_idx + ch.len_utf8();
+        let next_w = font_engine.measure_text_with_family(
+            &text[..next_b],
+            font_size,
+            weight,
+            letter_spacing,
+            None,
+        );
+        if rel_x < (prev_w + next_w) * 0.5 {
+            return idx;
+        }
+        prev_w = next_w;
+        best = idx + 1;
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_input_caret(
+    font_engine: &FontEngine,
+    node: &ComputedNode,
+    value: &str,
+    screen_x: f32,
+    screen_y: f32,
+    click_x: f32,
+    click_y: f32,
+    state: &InteractionState,
+) -> usize {
+    let content_sx = screen_x + (node.content_x - node.x);
+    let content_sy = screen_y + (node.content_y - node.y);
+    let font_size = node.inherited.font_size;
+    let weight = node.inherited.font_weight;
+    let letter_spacing = node.inherited.letter_spacing;
+    let display = input_display_text(font_engine, node, value);
+
+    if node.tag() == Some("textarea") {
+        let line_height = node.line_height.max(1.0);
+        let lines = font_engine.wrap_preserved_lines(
+            &display,
+            font_size,
+            weight,
+            letter_spacing,
+            node.content_width.max(1.0),
+        );
+        if lines.is_empty() {
+            return 0;
+        }
+        let scroll_y_in = state
+            .input_scroll_y
+            .get(&node.focus_key)
+            .copied()
+            .unwrap_or(0.0);
+        let rel_y = (click_y - content_sy + scroll_y_in).max(0.0);
+        let line_idx = ((rel_y / line_height).floor() as usize).min(lines.len() - 1);
+        let (line_start, ref line_str) = lines[line_idx];
+        let rel_x = (click_x - content_sx).max(0.0);
+        let col = nearest_char_in_text(
+            font_engine,
+            line_str,
+            rel_x,
+            font_size,
+            weight,
+            letter_spacing,
+        );
+        return (line_start + col).min(value.chars().count());
+    }
+
+    let scroll_x_in = state
+        .input_scroll_x
+        .get(&node.focus_key)
+        .copied()
+        .unwrap_or(0.0);
+    let rel_x = (click_x - content_sx + scroll_x_in).max(0.0);
+    nearest_char_in_text(
+        font_engine,
+        &display,
+        rel_x,
+        font_size,
+        weight,
+        letter_spacing,
+    )
+    .min(value.chars().count())
+}
+
+pub(crate) fn move_textarea_caret_vertical(
+    font_engine: &FontEngine,
+    node: &ComputedNode,
+    value: &str,
+    caret: usize,
+    delta_lines: isize,
+) -> usize {
+    let lines = font_engine.wrap_preserved_lines(
+        value,
+        node.inherited.font_size,
+        node.inherited.font_weight,
+        node.inherited.letter_spacing,
+        node.content_width.max(1.0),
+    );
+    if lines.is_empty() {
+        return caret;
+    }
+    let (line_idx, col) = locate_caret_in_lines(&lines, caret);
+    let target_idx = if delta_lines < 0 {
+        line_idx.saturating_sub((-delta_lines) as usize)
+    } else {
+        (line_idx + delta_lines as usize).min(lines.len() - 1)
+    };
+    let (target_start, ref target_str) = lines[target_idx];
+    target_start + col.min(target_str.chars().count())
+}
+
+pub(crate) fn update_input_scroll_for_caret(
+    font_engine: &FontEngine,
+    node: &ComputedNode,
+    value: &str,
+    caret: usize,
+    state: &mut InteractionState,
+) {
+    let font_size = node.inherited.font_size;
+    let weight = node.inherited.font_weight;
+    let letter_spacing = node.inherited.letter_spacing;
+    let display = input_display_text(font_engine, node, value);
+    let char_len = display.chars().count();
+    let caret = caret.min(char_len);
+
+    if node.tag() == Some("textarea") {
+        let lines = font_engine.wrap_preserved_lines(
+            &display,
+            font_size,
+            weight,
+            letter_spacing,
+            node.content_width.max(1.0),
+        );
+        let (caret_line_idx, _) = locate_caret_in_lines(&lines, caret);
+        let lh = node.line_height.max(1.0);
+        let total_h = lines.len() as f32 * lh;
+        let max_scroll_y = (total_h - node.content_height).max(0.0);
+        let mut cur = state
+            .input_scroll_y
+            .get(&node.focus_key)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max_scroll_y);
+        let caret_top = caret_line_idx as f32 * lh;
+        let caret_bottom = caret_top + lh;
+        if caret_top < cur {
+            cur = caret_top;
+        } else if caret_bottom > cur + node.content_height {
+            cur = caret_bottom - node.content_height;
+        }
+        state
+            .input_scroll_y
+            .insert(node.focus_key.clone(), cur.clamp(0.0, max_scroll_y));
+        return;
+    }
+
+    let avail_w = (node.content_width - 2.0).max(0.0);
+    let text_w =
+        font_engine.measure_text_with_family(&display, font_size, weight, letter_spacing, None);
+    let max_scroll_x = (text_w - avail_w).max(0.0);
+    let byte_end = char_to_byte_idx(&display, caret);
+    let caret_x = font_engine.measure_text_with_family(
+        &display[..byte_end],
+        font_size,
+        weight,
+        letter_spacing,
+        None,
+    );
+    let mut cur = state
+        .input_scroll_x
+        .get(&node.focus_key)
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, max_scroll_x);
+    if caret_x < cur {
+        cur = caret_x;
+    } else if caret_x > cur + avail_w {
+        cur = caret_x - avail_w;
+    }
+    state
+        .input_scroll_x
+        .insert(node.focus_key.clone(), cur.clamp(0.0, max_scroll_x));
 }
 
 pub(crate) fn is_checkbox_node(node: &ComputedNode) -> bool {

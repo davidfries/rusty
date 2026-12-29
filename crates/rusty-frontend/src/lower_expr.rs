@@ -22,6 +22,8 @@ pub struct ExprLowerer<'a, 'b> {
     pub source_file: &'a SourceFile<'a>,
     pub diagnostics: &'b mut Vec<Diagnostic>,
     shader_imports: Option<&'b HashMap<String, String>>,
+    css_modules: Option<&'b HashMap<String, HashMap<String, String>>>,
+    asset_imports: Option<&'b HashMap<String, String>>,
     keydown_param: Option<String>,
     destruct_counter: usize,
 }
@@ -32,6 +34,8 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             source_file,
             diagnostics,
             shader_imports: None,
+            css_modules: None,
+            asset_imports: None,
             keydown_param: None,
             destruct_counter: 0,
         }
@@ -40,6 +44,21 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
     /// Attach imported WGSL shader identifier mappings (`local_ident -> SHADER_CONST`).
     pub fn with_shader_imports(mut self, imports: &'b HashMap<String, String>) -> Self {
         self.shader_imports = Some(imports);
+        self
+    }
+
+    /// Attach imported CSS Module bindings (`local_ident -> { class_name -> scoped_class }`).
+    pub fn with_css_modules(
+        mut self,
+        modules: &'b HashMap<String, HashMap<String, String>>,
+    ) -> Self {
+        self.css_modules = Some(modules);
+        self
+    }
+
+    /// Attach imported static asset identifier mappings (`local_ident -> "assets/<file>"`).
+    pub fn with_asset_imports(mut self, imports: &'b HashMap<String, String>) -> Self {
+        self.asset_imports = Some(imports);
         self
     }
 
@@ -526,9 +545,20 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 {
                     return ExprIR::Ident(const_name.clone());
                 }
+                if let Some(asset_path) = self.asset_imports.and_then(|m| m.get(id.name.as_str())) {
+                    return ExprIR::StringLit(asset_path.clone());
+                }
                 ExprIR::Ident(id.name.to_string())
             }
             Expression::StaticMemberExpression(member) => {
+                if let Expression::Identifier(id) = unwrap_expr(&member.object)
+                    && let Some(scoped) = self
+                        .css_modules
+                        .and_then(|m| m.get(id.name.as_str()))
+                        .and_then(|classes| classes.get(member.property.name.as_str()))
+                {
+                    return ExprIR::StringLit(scoped.clone());
+                }
                 if is_event_target_value(member) {
                     return ExprIR::EventTargetValue;
                 }
@@ -551,6 +581,15 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::ComputedMemberExpression(member) => {
+                if let Expression::Identifier(id) = unwrap_expr(&member.object)
+                    && let Expression::StringLiteral(key) = unwrap_expr(&member.expression)
+                    && let Some(scoped) = self
+                        .css_modules
+                        .and_then(|m| m.get(id.name.as_str()))
+                        .and_then(|classes| classes.get(key.value.as_str()))
+                {
+                    return ExprIR::StringLit(scoped.clone());
+                }
                 if let Some(api_name) = match_browser_api_expr(expr) {
                     return self.emit_browser_api_warning(
                         member.span,
@@ -685,15 +724,28 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             }
             Expression::ObjectExpression(obj) => {
                 let mut spread = None;
+                let mut extra_spreads = Vec::new();
                 let mut fields = Vec::new();
+                let mut computed_fields = Vec::new();
                 for prop in &obj.properties {
                     match prop {
                         ObjectPropertyKind::SpreadProperty(s) => {
+                            let lowered = self.lower_expr(&s.argument);
                             if spread.is_none() {
-                                spread = Some(Box::new(self.lower_expr(&s.argument)));
+                                spread = Some(Box::new(lowered));
+                            } else {
+                                extra_spreads.push(lowered);
                             }
                         }
                         ObjectPropertyKind::ObjectProperty(p) => {
+                            if p.computed
+                                && let Some(key_expr) = p.key.as_expression()
+                            {
+                                let key = self.lower_expr(key_expr);
+                                let value = self.lower_expr(&p.value);
+                                computed_fields.push((key, value));
+                                continue;
+                            }
                             let Some(key) = property_key_name(&p.key) else {
                                 continue;
                             };
@@ -705,7 +757,9 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 ExprIR::ObjectLit {
                     type_hint: type_hint.map(str::to_string),
                     spread,
+                    extra_spreads,
                     fields,
+                    computed_fields,
                 }
             }
             Expression::ArrowFunctionExpression(arrow) => {
@@ -1360,9 +1414,19 @@ pub fn expr_contains_async(expr: &ExprIR) -> bool {
         ExprIR::ArrayLit(items) => items.iter().any(|item| match item {
             SpreadItem::Item(e) | SpreadItem::Spread(e) => expr_contains_async(e),
         }),
-        ExprIR::ObjectLit { spread, fields, .. } => {
+        ExprIR::ObjectLit {
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } => {
             spread.as_deref().is_some_and(expr_contains_async)
+                || extra_spreads.iter().any(expr_contains_async)
                 || fields.iter().any(|f| expr_contains_async(&f.value))
+                || computed_fields
+                    .iter()
+                    .any(|(k, v)| expr_contains_async(k) || expr_contains_async(v))
         }
         ExprIR::Call { callee, args } => {
             expr_contains_async(callee) || args.iter().any(expr_contains_async)
@@ -1396,6 +1460,7 @@ pub fn expr_contains_async(expr: &ExprIR) -> bool {
         | ExprIR::EventTargetChecked
         | ExprIR::EventKey
         | ExprIR::StopPropagation
+        | ExprIR::Jsx(_)
         | ExprIR::NativeRust(_)
         | ExprIR::Unsupported { .. } => false,
     }
