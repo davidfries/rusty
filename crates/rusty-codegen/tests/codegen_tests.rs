@@ -389,6 +389,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                             callee: Box::new(ExprIR::Ident("setFilter".to_string())),
                             args: vec![ExprIR::Ident("err".to_string())],
                         })],
+                        finally_body: vec![],
                     },
                     StmtIR::Return(Some(ExprIR::ArrowFn {
                         params: vec![],
@@ -417,7 +418,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                             args: vec![ExprIR::ArrowFn {
                                 params: vec![ParamIR {
                                     name: "todo".to_string(),
-                                    ty: None,
+                                    ty: None, default_value: None,
                                 }],
                                 body: ArrowBody::Expr(Box::new(ExprIR::Unary {
                                     op: UnaryOp::Not,
@@ -438,7 +439,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                 var_name: "notify".to_string(),
                 params: vec![ParamIR {
                     name: "msg".to_string(),
-                    ty: Some(TypeIR::String),
+                    ty: Some(TypeIR::String), default_value: None,
                 }],
                 body: vec![StmtIR::Expr(ExprIR::Call {
                     callee: Box::new(ExprIR::Ident("setFilter".to_string())),
@@ -453,8 +454,9 @@ fn build_todo_dashboard_ir() -> AppIR {
                 name: "handleAdd".to_string(),
                 params: vec![ParamIR {
                     name: "event".to_string(),
-                    ty: Some(TypeIR::Any),
+                    ty: Some(TypeIR::Any), default_value: None,
                 }],
+                return_type: None,
                 is_async: false,
                 body: vec![
                     StmtIR::PreventDefault,
@@ -529,8 +531,9 @@ fn build_todo_dashboard_ir() -> AppIR {
                 name: "handleToggle".to_string(),
                 params: vec![ParamIR {
                     name: "id".to_string(),
-                    ty: Some(TypeIR::Number),
+                    ty: Some(TypeIR::Number), default_value: None,
                 }],
+                return_type: None,
                 is_async: false,
                 body: vec![StmtIR::Expr(ExprIR::Call {
                     callee: Box::new(ExprIR::Ident("setTodos".to_string())),
@@ -540,7 +543,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                         args: vec![ExprIR::ArrowFn {
                             params: vec![ParamIR {
                                 name: "todo".to_string(),
-                                ty: None,
+                                ty: None, default_value: None,
                             }],
                             body: ArrowBody::Expr(Box::new(ExprIR::Conditional {
                                 test: Box::new(ExprIR::Binary {
@@ -578,8 +581,9 @@ fn build_todo_dashboard_ir() -> AppIR {
                 name: "handleDelete".to_string(),
                 params: vec![ParamIR {
                     name: "id".to_string(),
-                    ty: Some(TypeIR::Number),
+                    ty: Some(TypeIR::Number), default_value: None,
                 }],
+                return_type: None,
                 is_async: false,
                 body: vec![StmtIR::Expr(ExprIR::Call {
                     callee: Box::new(ExprIR::Ident("setTodos".to_string())),
@@ -589,7 +593,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                         args: vec![ExprIR::ArrowFn {
                             params: vec![ParamIR {
                                 name: "todo".to_string(),
-                                ty: None,
+                                ty: None, default_value: None,
                             }],
                             body: ArrowBody::Expr(Box::new(ExprIR::Binary {
                                 op: BinaryOp::Ne,
@@ -658,7 +662,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                                 handler: ExprIR::ArrowFn {
                                     params: vec![ParamIR {
                                         name: "e".to_string(),
-                                        ty: None,
+                                        ty: None, default_value: None,
                                     }],
                                     body: ArrowBody::Expr(Box::new(ExprIR::Call {
                                         callee: Box::new(ExprIR::Ident("setNewTitle".to_string())),
@@ -733,6 +737,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                             object: Box::new(ExprIR::Ident("todo".to_string())),
                             property: "id".to_string(),
                         }),
+                        item_stmts: vec![],
                         item_view: Box::new(ViewNodeIR::ComponentCall {
                             name: "TodoItem".to_string(),
                             props: vec![
@@ -935,6 +940,7 @@ fn build_todo_dashboard_ir() -> AppIR {
             filter_enum,
             map_alias,
         ],
+        classes: vec![],
         constants: vec![initial_todos],
         helpers: vec![],
         contexts: vec![],
@@ -951,6 +957,7 @@ fn build_todo_dashboard_ir() -> AppIR {
                 component: "DetailPage".to_string(),
             },
         ],
+        modules: vec![],
         stylesheet,
         diagnostics: vec![
             Diagnostic::warning("W001", "localStorage fallback used")
@@ -1069,15 +1076,27 @@ fn emits_styles_rs_and_style_expressions() {
     let app = build_todo_dashboard_ir();
     let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
     let styles = find_file(&proj, "src/styles.rs");
+    let styles_json = find_file(&proj, "assets/stylesheet.json");
     assert!(styles.contains("pub fn app_stylesheet() -> CssStylesheet"));
-    assert!(styles.contains("serde_json::from_str(r##\""));
-    assert!(styles.contains("btn-primary"));
+    assert!(styles.contains("include_str!(\"../assets/stylesheet.json\")"));
+    assert!(styles_json.contains("btn-primary"));
+    assert!(
+        !styles_json.contains(":null"),
+        "expected no :null fields in stylesheet.json"
+    );
 
     let mut empty_app = build_todo_dashboard_ir();
     empty_app.stylesheet = CssStylesheet::default();
     let empty_proj =
         generate_project(&empty_app, &CodegenOptions::default()).expect("generate project");
     assert!(find_file(&empty_proj, "src/styles.rs").contains("CssStylesheet::default()"));
+    assert!(
+        !empty_proj
+            .files
+            .iter()
+            .any(|f| f.relative_path == "assets/stylesheet.json"),
+        "empty stylesheet should not emit assets/stylesheet.json"
+    );
 
     let style = NativeStyle {
         display: Some(Display::Flex),
@@ -1802,7 +1821,9 @@ fn emits_react_types_setters_assignments_throw_and_try_closures() {
             params: vec![ParamIR {
                 name: "e".to_string(),
                 ty: Some(TypeIR::Named("React.FormEvent".to_string())),
+                default_value: None,
             }],
+            return_type: None,
             body: vec![
                 StmtIR::PreventDefault,
                 StmtIR::Expr(ExprIR::Call {
@@ -1811,6 +1832,7 @@ fn emits_react_types_setters_assignments_throw_and_try_closures() {
                         params: vec![ParamIR {
                             name: "prev".to_string(),
                             ty: None,
+                            default_value: None,
                         }],
                         body: ArrowBody::Expr(Box::new(ExprIR::Binary {
                             op: BinaryOp::Add,
@@ -1912,6 +1934,7 @@ fn emits_react_types_setters_assignments_throw_and_try_closures() {
                     ],
                     catch_param: Some("err".to_string()),
                     catch_body: vec![],
+                    finally_body: vec![],
                 },
             ],
             is_async: false,
@@ -1982,6 +2005,7 @@ fn emits_react_types_setters_assignments_throw_and_try_closures() {
         root_component: "EdgeCases".to_string(),
         source_files: vec!["src/EdgeCases.tsx".to_string()],
         types: vec![user_struct, form_props],
+        classes: vec![],
         constants: vec![],
         helpers: vec![],
         contexts: vec![],
@@ -1989,6 +2013,7 @@ fn emits_react_types_setters_assignments_throw_and_try_closures() {
         assets: vec![],
         components: vec![comp],
         routes: vec![],
+        modules: vec![],
         stylesheet: CssStylesheet::default(),
         diagnostics: vec![],
     };
@@ -2021,7 +2046,7 @@ fn emits_react_types_setters_assignments_throw_and_try_closures() {
     assert!(rs.contains("factor.update(|v| *v *= 3.0_f64);"));
     assert!(rs.contains("factor.update(|v| *v /= 2.0_f64);"));
     assert!(rs.contains("factor.update(|v| *v %= 5.0_f64);"));
-    assert!(rs.contains("// uncaught throw: \"outside\".to_string()"));
+    assert!(rs.contains("/* uncaught throw: \"outside\".to_string() */"));
     assert!(rs.contains("return Err(anyhow::anyhow!(\"{}\", \"inside\".to_string()));"));
     assert!(rs.contains("res.json::<serde_json::Value>().unwrap_or_default()"));
     assert!(rs.contains("return data.clone();"));
@@ -2169,6 +2194,7 @@ fn emits_js_builtins_and_string_array_methods() {
                         params: vec![ParamIR {
                             name: "x".to_string(),
                             ty: None,
+                            default_value: None,
                         }],
                         body: ArrowBody::Expr(Box::new(ExprIR::Binary {
                             op: BinaryOp::Eq,
@@ -2201,6 +2227,7 @@ fn emits_js_builtins_and_string_array_methods() {
         handlers: vec![HandlerIR {
             name: "logIt".to_string(),
             params: vec![],
+            return_type: None,
             body: vec![
                 StmtIR::Expr(ExprIR::MethodCall {
                     receiver: Box::new(ExprIR::Ident("console".to_string())),
@@ -2239,6 +2266,7 @@ fn emits_js_builtins_and_string_array_methods() {
         root_component: "Builtins".to_string(),
         source_files: vec!["src/Builtins.tsx".to_string()],
         types: vec![],
+        classes: vec![],
         constants: vec![],
         helpers: vec![],
         contexts: vec![],
@@ -2246,6 +2274,7 @@ fn emits_js_builtins_and_string_array_methods() {
         assets: vec![],
         components: vec![comp],
         routes: vec![],
+        modules: vec![],
         stylesheet: CssStylesheet::default(),
         diagnostics: vec![],
     };
@@ -2436,6 +2465,7 @@ fn emits_wave2_helpers_contexts_children_hooks_router_and_prunes_stale_files() {
                 params: vec![ParamIR {
                     name: "x".to_string(),
                     ty: Some(TypeIR::Number),
+                    default_value: None,
                 }],
                 body: vec![StmtIR::Expr(ExprIR::Call {
                     callee: Box::new(ExprIR::Ident("dispatch".to_string())),
@@ -2540,6 +2570,7 @@ fn emits_wave2_helpers_contexts_children_hooks_router_and_prunes_stale_files() {
                             params: vec![ParamIR {
                                 name: "e".to_string(),
                                 ty: None,
+                                default_value: None,
                             }],
                             body: ArrowBody::Block(vec![StmtIR::If {
                                 test: ExprIR::Binary {
@@ -2619,6 +2650,7 @@ fn emits_wave2_helpers_contexts_children_hooks_router_and_prunes_stale_files() {
                                 params: vec![ParamIR {
                                     name: "e".to_string(),
                                     ty: None,
+                                    default_value: None,
                                 }],
                                 body: ArrowBody::Expr(Box::new(ExprIR::Call {
                                     callee: Box::new(ExprIR::Ident("cb".to_string())),
@@ -2682,12 +2714,14 @@ fn emits_wave2_helpers_contexts_children_hooks_router_and_prunes_stale_files() {
         root_component: "App".to_string(),
         source_files: vec!["src/App.tsx".to_string()],
         types: vec![],
+        classes: vec![],
         constants: vec![],
         helpers: vec![HelperFnIR {
             name: "formatPrice".to_string(),
             params: vec![ParamIR {
                 name: "n".to_string(),
                 ty: Some(TypeIR::Number),
+                default_value: None,
             }],
             return_type: Some(TypeIR::String),
             body: vec![StmtIR::Return(Some(ExprIR::Template(vec![
@@ -2706,6 +2740,7 @@ fn emits_wave2_helpers_contexts_children_hooks_router_and_prunes_stale_files() {
         assets: vec![],
         components: vec![app_comp, card_comp],
         routes: vec![],
+        modules: vec![],
         stylesheet: CssStylesheet::default(),
         diagnostics: vec![],
     };
@@ -2806,14 +2841,17 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
             ParamIR {
                 name: "items".to_string(),
                 ty: Some(TypeIR::Array(Box::new(TypeIR::Number))),
+                default_value: None,
             },
             ParamIR {
                 name: "s".to_string(),
                 ty: Some(TypeIR::String),
+                default_value: None,
             },
             ParamIR {
                 name: "raw".to_string(),
                 ty: Some(TypeIR::JsonValue),
+                default_value: None,
             },
             ParamIR {
                 name: "map".to_string(),
@@ -2821,6 +2859,7 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
                     Box::new(TypeIR::String),
                     Box::new(TypeIR::String),
                 )),
+                default_value: None,
             },
         ],
         return_type: Some(TypeIR::String),
@@ -2951,10 +2990,12 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
                             ParamIR {
                                 name: "acc".to_string(),
                                 ty: None,
+                                default_value: None,
                             },
                             ParamIR {
                                 name: "x".to_string(),
                                 ty: None,
+                                default_value: None,
                             },
                         ],
                         body: ArrowBody::Expr(Box::new(bin(BinaryOp::Add, id("acc"), id("x")))),
@@ -2971,10 +3012,12 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
                         ParamIR {
                             name: "item".to_string(),
                             ty: None,
+                            default_value: None,
                         },
                         ParamIR {
                             name: "idx".to_string(),
                             ty: None,
+                            default_value: None,
                         },
                     ],
                     body: ArrowBody::Expr(Box::new(bin(BinaryOp::Add, id("item"), id("idx")))),
@@ -2989,10 +3032,12 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
                         ParamIR {
                             name: "item".to_string(),
                             ty: None,
+                            default_value: None,
                         },
                         ParamIR {
                             name: "idx".to_string(),
                             ty: None,
+                            default_value: None,
                         },
                     ],
                     body: ArrowBody::Expr(Box::new(bin(BinaryOp::Add, id("item"), id("idx")))),
@@ -3007,6 +3052,7 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
                     params: vec![ParamIR {
                         name: "x".to_string(),
                         ty: None,
+                        default_value: None,
                     }],
                     body: ArrowBody::Expr(Box::new(ExprIR::ArrayLit(vec![SpreadItem::Item(id(
                         "x",
@@ -3022,10 +3068,12 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
                         ParamIR {
                             name: "a".to_string(),
                             ty: None,
+                            default_value: None,
                         },
                         ParamIR {
                             name: "b".to_string(),
                             ty: None,
+                            default_value: None,
                         },
                     ],
                     body: ArrowBody::Expr(Box::new(bin(BinaryOp::Sub, id("a"), id("b")))),
@@ -3137,6 +3185,7 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
                         property: "message".to_string(),
                     }],
                 ))],
+                finally_body: vec![],
             },
             StmtIR::Return(Some(id("fallback"))),
         ],
@@ -3149,6 +3198,7 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
         root_component: "App".to_string(),
         source_files: vec!["src/App.tsx".to_string()],
         types: vec![],
+        classes: vec![],
         constants: vec![],
         helpers: vec![helper],
         contexts: vec![],
@@ -3168,6 +3218,7 @@ fn emits_wave2_control_flow_operators_builtins_storage_timers_and_fetch_headers(
             body: ViewNodeIR::Empty,
         }],
         routes: vec![],
+        modules: vec![],
         stylesheet: CssStylesheet::default(),
         diagnostics: vec![],
     };
@@ -3262,6 +3313,7 @@ fn emits_wave_b_hooks_events_clsx_map_jsx_props_multi_spread_css_attr_and_binary
         params: vec![ParamIR {
             name: "initial".to_string(),
             ty: Some(TypeIR::Number),
+            default_value: None,
         }],
         return_type: Some(TypeIR::Number),
         body: vec![
@@ -3298,6 +3350,7 @@ fn emits_wave_b_hooks_events_clsx_map_jsx_props_multi_spread_css_attr_and_binary
                     params: vec![ParamIR {
                         name: "prev".to_string(),
                         ty: Some(TypeIR::Number),
+                        default_value: None,
                     }],
                     body: ArrowBody::Block(vec![
                         StmtIR::Let {
@@ -3491,10 +3544,12 @@ fn emits_wave_b_hooks_events_clsx_map_jsx_props_multi_spread_css_attr_and_binary
                             ParamIR {
                                 name: "sx".to_string(),
                                 ty: None,
+                                default_value: None,
                             },
                             ParamIR {
                                 name: "sy".to_string(),
                                 ty: None,
+                                default_value: None,
                             },
                         ],
                         body: ArrowBody::Block(vec![]),
@@ -3521,6 +3576,7 @@ fn emits_wave_b_hooks_events_clsx_map_jsx_props_multi_spread_css_attr_and_binary
         root_component: "App".to_string(),
         source_files: vec!["src/App.tsx".to_string()],
         types: vec![],
+        classes: vec![],
         constants: vec![],
         helpers: vec![use_counter],
         contexts: vec![],
@@ -3532,6 +3588,7 @@ fn emits_wave_b_hooks_events_clsx_map_jsx_props_multi_spread_css_attr_and_binary
         }],
         components: vec![app_comp, card_comp],
         routes: vec![],
+        modules: vec![],
         stylesheet,
         diagnostics: vec![],
     };
@@ -3578,6 +3635,1353 @@ fn emits_wave_b_hooks_events_clsx_map_jsx_props_multi_spread_css_attr_and_binary
     proj.write_to_dir(&out_dir).expect("write wave b project");
     let copied = out_dir.join("assets/logo.png");
     assert_eq!(fs::read(&copied).unwrap(), asset_bytes);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emits_wave3a_js_language_features_and_spread_without_unimplemented() {
+    let helper = HelperFnIR {
+        name: "combine".to_string(),
+        is_async: false,
+        takes_cx: false,
+        params: vec![
+            ParamIR {
+                name: "a".to_string(),
+                ty: Some(TypeIR::Number),
+                default_value: None,
+            },
+            ParamIR {
+                name: "b".to_string(),
+                ty: Some(TypeIR::Number),
+                default_value: Some(ExprIR::NumberLit(10.0)),
+            },
+        ],
+        return_type: Some(TypeIR::Number),
+        body: vec![StmtIR::Return(Some(ExprIR::Binary {
+            op: BinaryOp::Add,
+            left: Box::new(ExprIR::Ident("a".to_string())),
+            right: Box::new(ExprIR::Ident("b".to_string())),
+        }))],
+    };
+
+    let base_cls = ClassDefIR {
+        name: "BaseNode".to_string(),
+        exported: true,
+        super_class: None,
+        fields: vec![ClassFieldIR {
+            name: "geometryId".to_string(),
+            rust_name: "geometry_id".to_string(),
+            ty: TypeIR::Number,
+            initial: Some(ExprIR::NumberLit(0.0)),
+        }],
+        constructor_params: vec![ParamIR {
+            name: "start".to_string(),
+            ty: Some(TypeIR::Number),
+            default_value: None,
+        }],
+        constructor_body: vec![StmtIR::Assign {
+            target: ExprIR::Member {
+                object: Box::new(ExprIR::Ident("this".to_string())),
+                property: "geometryId".to_string(),
+            },
+            op: AssignOp::Assign,
+            value: ExprIR::Ident("start".to_string()),
+        }],
+        methods: vec![
+            ClassMethodIR {
+                name: "label".to_string(),
+                is_async: false,
+                params: vec![],
+                return_type: Some(TypeIR::String),
+                body: vec![StmtIR::Return(Some(ExprIR::StringLit("base".to_string())))],
+            },
+            ClassMethodIR {
+                name: "inheritedOnly".to_string(),
+                is_async: false,
+                params: vec![ParamIR {
+                    name: "n".to_string(),
+                    ty: Some(TypeIR::Number),
+                    default_value: None,
+                }],
+                return_type: Some(TypeIR::Number),
+                body: vec![StmtIR::Return(Some(ExprIR::Binary {
+                    op: BinaryOp::Add,
+                    left: Box::new(ExprIR::Ident("n".to_string())),
+                    right: Box::new(ExprIR::NumberLit(1.0)),
+                }))],
+            },
+        ],
+    };
+
+    let child_cls = ClassDefIR {
+        name: "ChildNode".to_string(),
+        exported: true,
+        super_class: Some("BaseNode".to_string()),
+        fields: vec![ClassFieldIR {
+            name: "tag".to_string(),
+            rust_name: "tag".to_string(),
+            ty: TypeIR::String,
+            initial: Some(ExprIR::StringLit("c".to_string())),
+        }],
+        constructor_params: vec![ParamIR {
+            name: "start".to_string(),
+            ty: Some(TypeIR::Number),
+            default_value: None,
+        }],
+        constructor_body: vec![StmtIR::Expr(ExprIR::SuperCall(vec![ExprIR::Ident(
+            "start".to_string(),
+        )]))],
+        methods: vec![
+            ClassMethodIR {
+                name: "nextId".to_string(),
+                is_async: false,
+                params: vec![],
+                return_type: Some(TypeIR::Number),
+                body: vec![StmtIR::Return(Some(ExprIR::Update {
+                    target: Box::new(ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("this".to_string())),
+                        property: "geometryId".to_string(),
+                    }),
+                    op: UpdateOp::Inc,
+                    prefix: true,
+                }))],
+            },
+            ClassMethodIR {
+                name: "label".to_string(),
+                is_async: false,
+                params: vec![],
+                return_type: Some(TypeIR::String),
+                body: vec![StmtIR::Return(Some(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("super".to_string())),
+                    method: "label".to_string(),
+                    args: vec![],
+                }))],
+            },
+        ],
+    };
+
+    let event_cls = ClassDefIR {
+        name: "Bus".to_string(),
+        exported: true,
+        super_class: Some("EventTarget".to_string()),
+        fields: vec![],
+        constructor_params: vec![],
+        constructor_body: vec![StmtIR::Expr(ExprIR::SuperCall(vec![]))],
+        methods: vec![],
+    };
+
+    let test_fn = HelperFnIR {
+        name: "exerciseJs".to_string(),
+        is_async: false,
+        takes_cx: false,
+        params: vec![
+            ParamIR {
+                name: "s".to_string(),
+                ty: Some(TypeIR::String),
+                default_value: None,
+            },
+            ParamIR {
+                name: "xs".to_string(),
+                ty: Some(TypeIR::Array(Box::new(TypeIR::Number))),
+                default_value: None,
+            },
+            ParamIR {
+                name: "dict".to_string(),
+                ty: Some(TypeIR::Map(
+                    Box::new(TypeIR::String),
+                    Box::new(TypeIR::Number),
+                )),
+                default_value: None,
+            },
+            ParamIR {
+                name: "raw".to_string(),
+                ty: Some(TypeIR::JsonValue),
+                default_value: None,
+            },
+        ],
+        return_type: Some(TypeIR::Void),
+        body: vec![
+            // RegExp literal + methods
+            StmtIR::Let {
+                name: "re".to_string(),
+                ty: None,
+                init: ExprIR::RegExpLit {
+                    pattern: "\\d+".to_string(),
+                    flags: "gi".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "ok".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("re".to_string())),
+                    method: "test".to_string(),
+                    args: vec![ExprIR::Ident("s".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "ex".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("re".to_string())),
+                    method: "exec".to_string(),
+                    args: vec![ExprIR::Ident("s".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "m".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "match".to_string(),
+                    args: vec![ExprIR::Ident("re".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "sr".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "search".to_string(),
+                    args: vec![ExprIR::Ident("re".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "rep".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "replace".to_string(),
+                    args: vec![
+                        ExprIR::RegExpLit {
+                            pattern: "a".to_string(),
+                            flags: "g".to_string(),
+                        },
+                        ExprIR::StringLit("b".to_string()),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "repAll".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "replaceAll".to_string(),
+                    args: vec![
+                        ExprIR::Ident("re".to_string()),
+                        ExprIR::StringLit("x".to_string()),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "parts".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("s".to_string())),
+                    method: "split".to_string(),
+                    args: vec![ExprIR::Ident("re".to_string())],
+                },
+                mutable: false,
+            },
+            // Expression-position postfix update & assignment
+            StmtIR::Let {
+                name: "i".to_string(),
+                ty: Some(TypeIR::Number),
+                init: ExprIR::NumberLit(0.0),
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "prev".to_string(),
+                ty: None,
+                init: ExprIR::Update {
+                    target: Box::new(ExprIR::Ident("i".to_string())),
+                    op: UpdateOp::Inc,
+                    prefix: false,
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "assigned".to_string(),
+                ty: None,
+                init: ExprIR::Assign {
+                    target: Box::new(ExprIR::Ident("i".to_string())),
+                    op: AssignOp::AddAssign,
+                    value: Box::new(ExprIR::NumberLit(5.0)),
+                },
+                mutable: false,
+            },
+            // Delete on HashMap & JsonValue
+            StmtIR::Let {
+                name: "delMap".to_string(),
+                ty: None,
+                init: ExprIR::Delete(Box::new(ExprIR::Index {
+                    object: Box::new(ExprIR::Ident("dict".to_string())),
+                    index: Box::new(ExprIR::StringLit("k".to_string())),
+                })),
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "delJson".to_string(),
+                ty: None,
+                init: ExprIR::Delete(Box::new(ExprIR::Index {
+                    object: Box::new(ExprIR::Ident("raw".to_string())),
+                    index: Box::new(ExprIR::StringLit("old".to_string())),
+                })),
+                mutable: false,
+            },
+            // import.meta.env
+            StmtIR::Let {
+                name: "isDev".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Member {
+                        object: Box::new(ExprIR::ImportMeta),
+                        property: "env".to_string(),
+                    }),
+                    property: "DEV".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "apiUrl".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Member {
+                        object: Box::new(ExprIR::ImportMeta),
+                        property: "env".to_string(),
+                    }),
+                    property: "VITE_API".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "metaUrl".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::ImportMeta),
+                    property: "url".to_string(),
+                },
+                mutable: false,
+            },
+            // Spread args in Math.max, arr.push, helper call, and constructor call
+            StmtIR::Let {
+                name: "mx".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("Math".to_string())),
+                    method: "max".to_string(),
+                    args: vec![
+                        ExprIR::NumberLit(1.0),
+                        ExprIR::Spread(Box::new(ExprIR::Ident("xs".to_string()))),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "buf".to_string(),
+                ty: Some(TypeIR::Array(Box::new(TypeIR::Number))),
+                init: ExprIR::ArrayLit(vec![]),
+                mutable: false,
+            },
+            StmtIR::Expr(ExprIR::MethodCall {
+                receiver: Box::new(ExprIR::Ident("buf".to_string())),
+                method: "push".to_string(),
+                args: vec![
+                    ExprIR::NumberLit(9.0),
+                    ExprIR::Spread(Box::new(ExprIR::Ident("xs".to_string()))),
+                ],
+            }),
+            StmtIR::Let {
+                name: "sum".to_string(),
+                ty: None,
+                init: ExprIR::Call {
+                    callee: Box::new(ExprIR::Ident("combine".to_string())),
+                    args: vec![ExprIR::Spread(Box::new(ExprIR::Ident("xs".to_string())))],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "vSpread".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Vector3".to_string())),
+                    args: vec![ExprIR::Spread(Box::new(ExprIR::Ident("xs".to_string())))],
+                },
+                mutable: false,
+            },
+            // Class inheritance + instanceof
+            StmtIR::Let {
+                name: "child".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("ChildNode".to_string())),
+                    args: vec![ExprIR::NumberLit(4.0)],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "isBase".to_string(),
+                ty: None,
+                init: ExprIR::InstanceOf {
+                    expr: Box::new(ExprIR::Ident("child".to_string())),
+                    class_name: "BaseNode".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "fromParent".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("child".to_string())),
+                    method: "inheritedOnly".to_string(),
+                    args: vec![ExprIR::NumberLit(5.0)],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "bus".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Bus".to_string())),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+        ],
+    };
+
+    let app = AppIR {
+        name: "wave3a-js".to_string(),
+        title: "Wave 3A JS".to_string(),
+        entry_file: "src/App.tsx".to_string(),
+        root_component: "App".to_string(),
+        source_files: vec!["src/App.tsx".to_string()],
+        types: vec![],
+        classes: vec![base_cls, child_cls, event_cls],
+        constants: vec![],
+        helpers: vec![helper, test_fn],
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        components: vec![ComponentIR {
+            name: "App".to_string(),
+            source_file: "src/App.tsx".to_string(),
+            exported: true,
+            is_default_export: true,
+            props: vec![],
+            has_children: false,
+            hooks: vec![],
+            locals: vec![],
+            handlers: vec![],
+            native_directives: vec![],
+            body: ViewNodeIR::Empty,
+        }],
+        routes: vec![],
+        modules: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate wave3a js");
+    let types_rs = find_file(&proj, "src/types.rs");
+    let helpers_rs = find_file(&proj, "src/helpers.rs");
+
+    assert!(
+        !types_rs.contains("unimplemented!"),
+        "types.rs:\n{types_rs}"
+    );
+    assert!(
+        !helpers_rs.contains("unimplemented!"),
+        "helpers.rs:\n{helpers_rs}"
+    );
+
+    // RegExp assertions
+    assert!(helpers_rs.contains("JsRegExp::new(\"\\\\d+\", \"gi\")"));
+    assert!(helpers_rs.contains("re.test(s.as_str())"));
+    assert!(helpers_rs.contains("re.exec(s.as_str())"));
+    assert!(helpers_rs.contains("(re).match_str(s.as_str())"));
+    assert!(helpers_rs.contains("(re).search_str(s.as_str())"));
+    assert!(helpers_rs.contains("(JsRegExp::new(\"a\", \"g\")).replace_str(s.as_str(), \"b\")"));
+    assert!(helpers_rs.contains("(re).replace_all_str(s.as_str(), \"x\")"));
+    assert!(helpers_rs.contains("(re).split_str(s.as_str())"));
+
+    // Update, assign, delete, import.meta assertions
+    assert!(
+        helpers_rs.contains("let mut i: f64 = 0.0_f64;"),
+        "helpers_rs:\n{helpers_rs}"
+    );
+    assert!(helpers_rs.contains("{ let __prev = i; i += 1.0_f64; __prev }"));
+    assert!(helpers_rs.contains("{ i += 5.0_f64; i }"));
+    assert!(helpers_rs.contains("dict.remove(&__k).is_some()"));
+    assert!(
+        helpers_rs.contains("js_delete_json_key(&mut raw, &format!(\"{}\", \"old\".to_string()))")
+    );
+    assert!(
+        helpers_rs.contains("js_import_meta().env.get(\"DEV\").is_some_and(|v| v == \"true\")")
+    );
+    assert!(
+        helpers_rs.contains("js_import_meta().env.get(\"VITE_API\").cloned().unwrap_or_default()")
+    );
+    assert!(helpers_rs.contains("js_import_meta().url"));
+
+    // Spread assertions
+    assert!(helpers_rs.contains("__vals.into_iter().fold(f64::NEG_INFINITY, f64::max)"));
+    assert!(
+        helpers_rs
+            .contains("buf.push(9.0_f64); buf.extend((xs).iter().cloned()); (buf.len() as f64)")
+    );
+    assert!(helpers_rs.contains("crate::helpers::combine(__args.get(0)"));
+    assert!(helpers_rs.contains("Vector3::new(__spread.get(0)"));
+
+    // Class inheritance assertions
+    assert!(types_rs.contains("pub(crate) base: BaseNode,"));
+    assert!(types_rs.contains("base: BaseNode::new(start),"));
+    assert!(types_rs.contains("pub fn inherited_only(&self, n: f64) -> f64"));
+    assert!(types_rs.contains("let __b0 = self.inner.lock().unwrap().base.clone(); let mut __g = __b0.inner.lock().unwrap(); __g.geometry_id += 1.0_f64; __g.geometry_id"));
+    assert!(types_rs.contains("__base.label()"));
+    assert!(types_rs.contains("pub(crate) base: JsEventTarget,"));
+    assert!(types_rs.contains("base: JsEventTarget::new(),"));
+    assert!(helpers_rs.contains("let is_base = true;"));
+}
+
+#[test]
+fn emits_wave3a_web_dom_webgl2_webgpu_three_and_events() {
+    let web_fn = HelperFnIR {
+        name: "exerciseApis".to_string(),
+        is_async: true,
+        takes_cx: false,
+        params: vec![],
+        return_type: Some(TypeIR::Void),
+        body: vec![
+            // Web/DOM APIs
+            StmtIR::Let {
+                name: "dec".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("TextDecoder".to_string())),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "sp".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("URLSearchParams".to_string())),
+                    args: vec![ExprIR::StringLit("a=1".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "p2d".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Path2D".to_string())),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "ac".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("AbortController".to_string())),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "isAborted".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("ac".to_string())),
+                        property: "signal".to_string(),
+                    }),
+                    property: "aborted".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "df".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("Intl".to_string())),
+                        property: "DateTimeFormat".to_string(),
+                    }),
+                    args: vec![ExprIR::StringLit("en-US".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "worker".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Worker".to_string())),
+                    args: vec![ExprIR::StringLit("w.js".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "img".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Image".to_string())),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "canvas".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("document".to_string())),
+                    method: "createElement".to_string(),
+                    args: vec![ExprIR::StringLit("canvas".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "body".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("document".to_string())),
+                    property: "body".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "vis".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("document".to_string())),
+                    property: "visibilityState".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "fsEl".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("document".to_string())),
+                    property: "fullscreenElement".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "fonts".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("document".to_string())),
+                    property: "fonts".to_string(),
+                },
+                mutable: false,
+            },
+            // WebGL2
+            StmtIR::Let {
+                name: "gl".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("canvas".to_string())),
+                    method: "getContext".to_string(),
+                    args: vec![ExprIR::StringLit("webgl2".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Expr(ExprIR::MethodCall {
+                receiver: Box::new(ExprIR::Ident("gl".to_string())),
+                method: "activeTexture".to_string(),
+                args: vec![ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("gl".to_string())),
+                    property: "TEXTURE0".to_string(),
+                }],
+            }),
+            StmtIR::Let {
+                name: "tex".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("gl".to_string())),
+                    method: "createTexture".to_string(),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            StmtIR::Expr(ExprIR::MethodCall {
+                receiver: Box::new(ExprIR::Ident("gl".to_string())),
+                method: "bindTexture".to_string(),
+                args: vec![
+                    ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("gl".to_string())),
+                        property: "TEXTURE_2D".to_string(),
+                    },
+                    ExprIR::Ident("tex".to_string()),
+                ],
+            }),
+            StmtIR::Expr(ExprIR::MethodCall {
+                receiver: Box::new(ExprIR::Ident("gl".to_string())),
+                method: "uniform1fv".to_string(),
+                args: vec![
+                    ExprIR::NullLit,
+                    ExprIR::ArrayLit(vec![SpreadItem::Item(ExprIR::NumberLit(1.0))]),
+                ],
+            }),
+            StmtIR::Let {
+                name: "q".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("gl".to_string())),
+                    method: "createQuery".to_string(),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            // WebGPU
+            StmtIR::Let {
+                name: "gpuCtx".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("canvas".to_string())),
+                    method: "getContext".to_string(),
+                    args: vec![ExprIR::StringLit("webgpu".to_string())],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "adapter".to_string(),
+                ty: None,
+                init: ExprIR::Await(Box::new(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Member {
+                        object: Box::new(ExprIR::Ident("navigator".to_string())),
+                        property: "gpu".to_string(),
+                    }),
+                    method: "requestAdapter".to_string(),
+                    args: vec![],
+                })),
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "device".to_string(),
+                ty: None,
+                init: ExprIR::Await(Box::new(ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("adapter".to_string())),
+                    method: "requestDevice".to_string(),
+                    args: vec![],
+                })),
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "vbo".to_string(),
+                ty: None,
+                init: ExprIR::MethodCall {
+                    receiver: Box::new(ExprIR::Ident("device".to_string())),
+                    method: "createBuffer".to_string(),
+                    args: vec![ExprIR::ObjectLit {
+                        type_hint: None,
+                        spread: None,
+                        extra_spreads: vec![],
+                        fields: vec![
+                            ObjectFieldIR {
+                                key: "size".to_string(),
+                                value: ExprIR::NumberLit(64.0),
+                            },
+                            ObjectFieldIR {
+                                key: "usage".to_string(),
+                                value: ExprIR::Member {
+                                    object: Box::new(ExprIR::Ident("GPUBufferUsage".to_string())),
+                                    property: "VERTEX".to_string(),
+                                },
+                            },
+                        ],
+                        computed_fields: vec![],
+                    }],
+                },
+                mutable: false,
+            },
+            // Imperative Three.js
+            StmtIR::Let {
+                name: "v".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Vector3".to_string())),
+                    args: vec![
+                        ExprIR::NumberLit(1.0),
+                        ExprIR::NumberLit(2.0),
+                        ExprIR::NumberLit(3.0),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "geo".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("BoxGeometry".to_string())),
+                    args: vec![
+                        ExprIR::NumberLit(1.0),
+                        ExprIR::NumberLit(1.0),
+                        ExprIR::NumberLit(1.0),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "mat".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("NodeMaterial".to_string())),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "mesh".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Mesh".to_string())),
+                    args: vec![
+                        ExprIR::Ident("geo".to_string()),
+                        ExprIR::Ident("mat".to_string()),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "grp".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Group".to_string())),
+                    args: vec![],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "pixels".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Uint8Array".to_string())),
+                    args: vec![ExprIR::NumberLit(16.0)],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "dtex".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("DataTexture".to_string())),
+                    args: vec![
+                        ExprIR::Ident("pixels".to_string()),
+                        ExprIR::NumberLit(2.0),
+                        ExprIR::NumberLit(2.0),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "attr".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(ExprIR::Ident("Float32BufferAttribute".to_string())),
+                    args: vec![
+                        ExprIR::ArrayLit(vec![
+                            SpreadItem::Item(ExprIR::NumberLit(0.0)),
+                            SpreadItem::Item(ExprIR::NumberLit(1.0)),
+                            SpreadItem::Item(ExprIR::NumberLit(0.0)),
+                        ]),
+                        ExprIR::NumberLit(3.0),
+                    ],
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "side".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(ExprIR::Ident("THREE".to_string())),
+                    property: "DoubleSide".to_string(),
+                },
+                mutable: false,
+            },
+        ],
+    };
+
+    let comp = ComponentIR {
+        name: "App".to_string(),
+        source_file: "src/App.tsx".to_string(),
+        exported: true,
+        is_default_export: true,
+        props: vec![],
+        has_children: false,
+        hooks: vec![],
+        locals: vec![],
+        native_directives: vec![],
+        handlers: vec![
+            HandlerIR {
+                name: "onPtr".to_string(),
+                is_async: false,
+                params: vec![ParamIR {
+                    name: "e".to_string(),
+                    ty: Some(TypeIR::Named("PointerEvent".to_string())),
+                    default_value: None,
+                }],
+                return_type: None,
+                body: vec![],
+            },
+            HandlerIR {
+                name: "onWhl".to_string(),
+                is_async: false,
+                params: vec![ParamIR {
+                    name: "e".to_string(),
+                    ty: Some(TypeIR::Named("WheelEvent".to_string())),
+                    default_value: None,
+                }],
+                return_type: None,
+                body: vec![],
+            },
+            HandlerIR {
+                name: "onCtx".to_string(),
+                is_async: false,
+                params: vec![],
+                return_type: None,
+                body: vec![],
+            },
+        ],
+        body: ViewNodeIR::Element(ElementNode {
+            tag: "div".to_string(),
+            id_attr: None,
+            static_class: None,
+            style: NativeStyle::default(),
+            dynamic_class: None,
+            dynamic_style: vec![],
+            attrs: vec![],
+            key: None,
+            events: vec![
+                EventBinding {
+                    event: EventKind::PointerDown,
+                    handler: ExprIR::Ident("onPtr".to_string()),
+                },
+                EventBinding {
+                    event: EventKind::Wheel,
+                    handler: ExprIR::Ident("onWhl".to_string()),
+                },
+                EventBinding {
+                    event: EventKind::ContextMenu,
+                    handler: ExprIR::Ident("onCtx".to_string()),
+                },
+                EventBinding {
+                    event: EventKind::KeyPress,
+                    handler: ExprIR::ArrowFn {
+                        params: vec![ParamIR {
+                            name: "e".to_string(),
+                            ty: None,
+                            default_value: None,
+                        }],
+                        body: ArrowBody::Expr(Box::new(ExprIR::EventKey)),
+                        is_async: false,
+                    },
+                },
+            ],
+            children: vec![],
+        }),
+    };
+
+    let app = AppIR {
+        name: "wave3a-apis".to_string(),
+        title: "Wave 3A APIs".to_string(),
+        entry_file: "src/App.tsx".to_string(),
+        root_component: "App".to_string(),
+        source_files: vec!["src/App.tsx".to_string()],
+        types: vec![],
+        classes: vec![],
+        constants: vec![],
+        helpers: vec![web_fn],
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        components: vec![comp],
+        routes: vec![],
+        modules: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate wave3a apis");
+    let helpers_rs = find_file(&proj, "src/helpers.rs");
+    let app_rs = find_file(&proj, "src/components/app.rs");
+
+    assert!(
+        !helpers_rs.contains("unimplemented!"),
+        "helpers.rs:\n{helpers_rs}"
+    );
+
+    // Web/DOM assertions
+    assert!(helpers_rs.contains("TextDecoder::default_utf8()"));
+    assert!(helpers_rs.contains("URLSearchParams::new(\"a=1\")"));
+    assert!(helpers_rs.contains("Path2D::new()"));
+    assert!(helpers_rs.contains("AbortController::new()"));
+    assert!(helpers_rs.contains("ac.signal.aborted()"));
+    assert!(
+        helpers_rs
+            .contains("IntlDateTimeFormat::new(\"en-US\".to_string(), serde_json::json!({}))")
+    );
+    assert!(helpers_rs.contains("JsWorker::new(\"w.js\".to_string())"));
+    assert!(helpers_rs.contains("HTMLImageElement::new()"));
+    assert!(helpers_rs.contains("js_document().create_element_canvas()"));
+    assert!(helpers_rs.contains("js_document().body"));
+    assert!(helpers_rs.contains("js_document().visibility_state"));
+    assert!(helpers_rs.contains("js_document().fullscreen_element"));
+    assert!(helpers_rs.contains("js_document().fonts"));
+
+    // WebGL2 assertions
+    assert!(helpers_rs.contains("canvas.get_context_webgl2()"));
+    assert!(
+        helpers_rs
+            .contains("gl.as_ref().unwrap().active_texture(WebGL2RenderingContext::TEXTURE0)")
+    );
+    assert!(
+        helpers_rs.contains(
+            "gl.as_ref().unwrap().bind_texture(WebGL2RenderingContext::TEXTURE_2D, tex.clone())"
+        ),
+        "helpers_rs:\n{helpers_rs}"
+    );
+    assert!(helpers_rs.contains("gl.as_ref().unwrap().uniform1fv(None, vec![1.0_f64])"));
+    assert!(helpers_rs.contains("gl.as_ref().unwrap().create_query()"));
+
+    // WebGPU assertions
+    assert!(helpers_rs.contains("canvas.get_context_webgpu()"));
+    assert!(helpers_rs.contains(
+        "js_navigator().gpu.as_ref().unwrap().request_adapter(serde_json::json!({})).await"
+    ));
+    assert!(
+        helpers_rs
+            .contains("adapter.as_ref().unwrap().request_device(serde_json::json!({})).await")
+    );
+    assert!(helpers_rs.contains("GPUBufferUsage::VERTEX"));
+
+    // Imperative Three.js assertions
+    assert!(helpers_rs.contains("Vector3::new(1.0_f64, 2.0_f64, 3.0_f64)"));
+    assert!(helpers_rs.contains("BoxGeometry::new(1.0_f64, 1.0_f64, 1.0_f64)"));
+    assert!(helpers_rs.contains("NodeMaterial::new(serde_json::json!({}))"));
+    assert!(helpers_rs.contains("Mesh::new(geo.clone(), mat.clone())"));
+    assert!(helpers_rs.contains("Group::new()"));
+    assert!(helpers_rs.contains("DataTexture::new(pixels.0.iter().map(|__v| *__v as u8).collect::<Vec<u8>>(), 2.0_f64, 2.0_f64, three_const::RGBA_FORMAT, three_const::UNSIGNED_BYTE_TYPE)"));
+    assert!(
+        helpers_rs
+            .contains("Float32BufferAttribute::new(vec![0.0_f64, 1.0_f64, 0.0_f64], 3.0_f64)")
+    );
+    assert!(helpers_rs.contains("three_const::DOUBLE_SIDE"));
+
+    // Expanded events assertions
+    assert!(app_rs.contains(".on_pointer_down("));
+    assert!(app_rs.contains(".on_wheel("));
+    assert!(app_rs.contains(".on_context_menu("));
+    assert!(app_rs.contains(".on_key_press(move |__key: String| { __key.clone(); })"));
+}
+
+#[test]
+fn emits_per_module_tree_barrel_reexports_and_prunes_stale_modules() {
+    use rusty_ir::{ImportSpecIR, ModuleIR, ModuleImportIR, ModuleReExportIR};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let inline_ty = TypeIR::InlineStruct(vec![FieldDef {
+        name: "label".to_string(),
+        rust_name: "label".to_string(),
+        ty: TypeIR::String,
+        optional: false,
+    }]);
+
+    let panel_a = ModuleIR {
+        source_path: "src/features/panelA.tsx".to_string(),
+        mod_path: vec!["features".to_string(), "panel_a".to_string()],
+        imports: vec![],
+        re_exports: vec![],
+        default_export: None,
+        named_exports: vec!["PanelA".to_string()],
+        types: vec![],
+        classes: vec![],
+        constants: vec![LocalBindingIR {
+            name: "RAD".to_string(),
+            ty: Some(TypeIR::Number),
+            init: ExprIR::NumberLit(1.0),
+        }],
+        helpers: vec![HelperFnIR {
+            name: "row".to_string(),
+            params: vec![],
+            return_type: Some(TypeIR::Number),
+            body: vec![StmtIR::Return(Some(ExprIR::Ident("RAD".to_string())))],
+            takes_cx: false,
+            is_async: false,
+        }],
+        contexts: vec![],
+        components: vec![ComponentIR {
+            name: "PanelA".to_string(),
+            source_file: "src/features/panelA.tsx".to_string(),
+            exported: true,
+            is_default_export: false,
+            props: vec![PropDef {
+                name: "meta".to_string(),
+                rust_name: "meta".to_string(),
+                ty: inline_ty.clone(),
+                optional: false,
+                default_value: None,
+            }],
+            has_children: false,
+            hooks: vec![],
+            locals: vec![],
+            handlers: vec![],
+            body: ViewNodeIR::ExprText(ExprIR::Call {
+                callee: Box::new(ExprIR::Ident("row".to_string())),
+                args: vec![],
+            }),
+            native_directives: vec![],
+        }],
+    };
+
+    let panel_b = ModuleIR {
+        source_path: "src/features/panelB.tsx".to_string(),
+        mod_path: vec!["features".to_string(), "panel_b".to_string()],
+        imports: vec![],
+        re_exports: vec![],
+        default_export: None,
+        named_exports: vec!["PanelB".to_string()],
+        types: vec![],
+        classes: vec![],
+        constants: vec![LocalBindingIR {
+            name: "RAD".to_string(),
+            ty: Some(TypeIR::Number),
+            init: ExprIR::NumberLit(2.0),
+        }],
+        helpers: vec![HelperFnIR {
+            name: "row".to_string(),
+            params: vec![],
+            return_type: Some(TypeIR::Number),
+            body: vec![StmtIR::Return(Some(ExprIR::Ident("RAD".to_string())))],
+            takes_cx: false,
+            is_async: false,
+        }],
+        contexts: vec![],
+        components: vec![ComponentIR {
+            name: "PanelB".to_string(),
+            source_file: "src/features/panelB.tsx".to_string(),
+            exported: true,
+            is_default_export: false,
+            props: vec![],
+            has_children: false,
+            hooks: vec![],
+            locals: vec![],
+            handlers: vec![],
+            body: ViewNodeIR::ExprText(ExprIR::Call {
+                callee: Box::new(ExprIR::Ident("row".to_string())),
+                args: vec![],
+            }),
+            native_directives: vec![],
+        }],
+    };
+
+    // Parent module at both ["features"] and with children -> src/modules/features/mod.rs
+    let features_root = ModuleIR {
+        source_path: "src/features.ts".to_string(),
+        mod_path: vec!["features".to_string()],
+        imports: vec![],
+        re_exports: vec![],
+        default_export: None,
+        named_exports: vec!["FEATURES_TAG".to_string()],
+        types: vec![],
+        classes: vec![],
+        constants: vec![LocalBindingIR {
+            name: "FEATURES_TAG".to_string(),
+            ty: Some(TypeIR::String),
+            init: ExprIR::StringLit("feat".to_string()),
+        }],
+        helpers: vec![],
+        contexts: vec![],
+        components: vec![],
+    };
+
+    // Barrel with star re-export + deliberate cycle back to itself
+    let barrel = ModuleIR {
+        source_path: "src/features/index.ts".to_string(),
+        mod_path: vec!["features".to_string(), "index".to_string()],
+        imports: vec![],
+        re_exports: vec![
+            ModuleReExportIR {
+                source: "./panelA".to_string(),
+                resolved_module: Some("src/features/panelA.tsx".to_string()),
+                specifiers: vec![],
+            },
+            ModuleReExportIR {
+                source: "./panelB".to_string(),
+                resolved_module: Some("src/features/panelB.tsx".to_string()),
+                specifiers: vec![("PanelB".to_string(), "PanelB".to_string())],
+            },
+            ModuleReExportIR {
+                source: "./index".to_string(),
+                resolved_module: Some("src/features/index.ts".to_string()),
+                specifiers: vec![],
+            },
+        ],
+        default_export: None,
+        named_exports: vec![],
+        types: vec![],
+        classes: vec![],
+        constants: vec![],
+        helpers: vec![],
+        contexts: vec![],
+        components: vec![],
+    };
+
+    let app_mod = ModuleIR {
+        source_path: "src/App.tsx".to_string(),
+        mod_path: vec!["app".to_string()],
+        imports: vec![ModuleImportIR {
+            source: "./features".to_string(),
+            resolved_module: Some("src/features/index.ts".to_string()),
+            specifiers: vec![
+                ImportSpecIR {
+                    imported: "PanelA".to_string(),
+                    local: "PanelA".to_string(),
+                    is_type: false,
+                },
+                ImportSpecIR {
+                    imported: "PanelB".to_string(),
+                    local: "PanelB".to_string(),
+                    is_type: false,
+                },
+            ],
+        }],
+        re_exports: vec![],
+        default_export: Some("App".to_string()),
+        named_exports: vec!["App".to_string()],
+        types: vec![],
+        classes: vec![],
+        constants: vec![],
+        helpers: vec![],
+        contexts: vec![],
+        components: vec![ComponentIR {
+            name: "App".to_string(),
+            source_file: "src/App.tsx".to_string(),
+            exported: true,
+            is_default_export: true,
+            props: vec![],
+            has_children: false,
+            hooks: vec![],
+            locals: vec![],
+            handlers: vec![],
+            body: ViewNodeIR::Fragment(vec![
+                ViewNodeIR::ComponentCall {
+                    name: "PanelA".to_string(),
+                    props: vec![],
+                    children: vec![],
+                    key: None,
+                },
+                ViewNodeIR::ComponentCall {
+                    name: "PanelB".to_string(),
+                    props: vec![],
+                    children: vec![],
+                    key: None,
+                },
+            ]),
+            native_directives: vec![],
+        }],
+    };
+
+    let app = AppIR {
+        name: "mod-tree-test".to_string(),
+        title: "Mod Tree".to_string(),
+        entry_file: "src/App.tsx".to_string(),
+        root_component: "App".to_string(),
+        source_files: vec![],
+        types: vec![],
+        classes: vec![],
+        constants: vec![],
+        helpers: vec![],
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        components: vec![],
+        routes: vec![],
+        modules: vec![panel_a, panel_b, features_root, barrel, app_mod],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+
+    let lib_rs = find_file(&proj, "src/lib.rs");
+    assert!(lib_rs.contains("pub mod modules;"));
+    assert!(!lib_rs.contains("pub mod components;"));
+    assert!(!lib_rs.contains("pub mod helpers;"));
+    assert!(!lib_rs.contains("pub mod contexts;"));
+    assert!(lib_rs.contains("crate::modules::app::app(cx)"));
+
+    let types_rs = find_file(&proj, "src/types.rs");
+    assert!(types_rs.contains("pub struct InlineLabelH"));
+    assert!(!types_rs.contains("pub struct PanelAProps"));
+
+    let modules_mod = find_file(&proj, "src/modules/mod.rs");
+    assert!(modules_mod.contains("pub mod app;"));
+    assert!(modules_mod.contains("pub mod features;"));
+
+    let features_mod = find_file(&proj, "src/modules/features/mod.rs");
+    assert!(features_mod.contains("pub mod index;"));
+    assert!(features_mod.contains("pub mod panel_a;"));
+    assert!(features_mod.contains("pub mod panel_b;"));
+    assert!(features_mod.contains("pub fn const_features_tag()"));
+
+    let barrel_rs = find_file(&proj, "src/modules/features/index.rs");
+    assert!(barrel_rs.contains("pub use crate::modules::features::panel_a::panel_a;"));
+    assert!(barrel_rs.contains("pub use crate::modules::features::panel_a::PanelAProps;"));
+    assert!(barrel_rs.contains("pub use crate::modules::features::panel_b::panel_b;"));
+
+    let app_rs = find_file(&proj, "src/modules/app.rs");
+    assert!(app_rs.contains("use crate::modules::features::panel_a::panel_a;"));
+    assert!(app_rs.contains("use crate::modules::features::panel_a::PanelAProps;"));
+    assert!(app_rs.contains("use crate::modules::features::panel_b::panel_b;"));
+    assert!(app_rs.contains("panel_a(cx, PanelAProps {"));
+    assert!(app_rs.contains("panel_b(cx)"));
+
+    let pa_rs = find_file(&proj, "src/modules/features/panel_a.rs");
+    let pb_rs = find_file(&proj, "src/modules/features/panel_b.rs");
+    assert!(pa_rs.contains("pub fn const_rad() -> f64 {\n    1.0_f64\n}"));
+    assert!(pb_rs.contains("pub fn const_rad() -> f64 {\n    2.0_f64\n}"));
+    assert!(pa_rs.contains("row()"));
+    assert!(pb_rs.contains("row()"));
+
+    // Verify stale file and empty dir pruning under src/modules, src/components, src/, assets/
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rusty-codegen-prune-modules-{nanos}"));
+    fs::create_dir_all(dir.join("src/modules/obsolete/nested")).unwrap();
+    fs::write(
+        dir.join("src/modules/obsolete/nested/old.rs"),
+        "pub fn old() {}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("src/components")).unwrap();
+    fs::write(dir.join("src/components/old_comp.rs"), "pub fn old() {}\n").unwrap();
+    fs::write(dir.join("src/helpers.rs"), "pub fn old() {}\n").unwrap();
+    fs::write(dir.join("src/contexts.rs"), "pub fn old() {}\n").unwrap();
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/stylesheet.json"), "{}").unwrap();
+
+    proj.write_to_dir(&dir).expect("write project");
+    assert!(!dir.join("src/modules/obsolete").exists());
+    assert!(!dir.join("src/components").exists());
+    assert!(!dir.join("src/helpers.rs").exists());
+    assert!(!dir.join("src/contexts.rs").exists());
+    assert!(!dir.join("assets/stylesheet.json").exists());
+    assert!(dir.join("src/modules/features/panel_a.rs").is_file());
 
     let _ = fs::remove_dir_all(&dir);
 }

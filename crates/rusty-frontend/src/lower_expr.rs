@@ -9,7 +9,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rusty_ir::{
     ArrowBody, AssignOp, BinaryOp, Diagnostic, ExprIR, ObjectFieldIR, OptionalChainOp, ParamIR,
-    SpreadItem, StmtIR, SwitchCaseIR, TemplatePart, TypeIR, UnaryOp,
+    SpreadItem, StmtIR, SwitchCaseIR, TemplatePart, TypeIR, UnaryOp, UpdateOp,
 };
 
 use crate::lower_types::{
@@ -220,12 +220,31 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 });
             }
             Statement::ForOfStatement(for_of) => {
+                let mut prefix_stmts = Vec::new();
                 let binding = match &for_of.left {
-                    ForStatementLeft::VariableDeclaration(decl) => decl
-                        .declarations
-                        .first()
-                        .and_then(|d| binding_ident_name(&d.id))
-                        .unwrap_or_else(|| "item".to_string()),
+                    ForStatementLeft::VariableDeclaration(decl) => {
+                        if let Some(d) = decl.declarations.first() {
+                            if let Some(ident) = binding_ident_name(&d.id) {
+                                ident
+                            } else {
+                                let tmp = format!("__for_of_{}", self.destruct_counter);
+                                self.destruct_counter += 1;
+                                let mutable = matches!(
+                                    decl.kind,
+                                    VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                                );
+                                self.desugar_binding_pattern(
+                                    &d.id,
+                                    &ExprIR::Ident(tmp.clone()),
+                                    mutable,
+                                    &mut prefix_stmts,
+                                );
+                                tmp
+                            }
+                        } else {
+                            "item".to_string()
+                        }
+                    }
                     other => other
                         .as_assignment_target()
                         .and_then(|t| match t {
@@ -237,7 +256,8 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                         .unwrap_or_else(|| "item".to_string()),
                 };
                 let iterable = self.lower_expr(&for_of.right);
-                let body = self.lower_single_or_block(&for_of.body, local_fns);
+                let mut body = prefix_stmts;
+                body.extend(self.lower_single_or_block(&for_of.body, local_fns));
                 out.push(StmtIR::ForOf {
                     binding,
                     iterable,
@@ -276,14 +296,17 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     }
                     None => (None, Vec::new()),
                 };
+                let finally_body = try_stmt
+                    .finalizer
+                    .as_ref()
+                    .map(|f| self.lower_stmts(&f.body))
+                    .unwrap_or_default();
                 out.push(StmtIR::TryCatch {
                     try_body,
                     catch_param,
                     catch_body,
+                    finally_body,
                 });
-                if let Some(finalizer) = &try_stmt.finalizer {
-                    out.extend(self.lower_stmts(&finalizer.body));
-                }
             }
             Statement::ReturnStatement(ret) => {
                 let value = ret.argument.as_ref().map(|arg| self.lower_expr(arg));
@@ -526,15 +549,26 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             Expression::NumericLiteral(n) => ExprIR::NumberLit(n.value),
             Expression::BooleanLiteral(b) => ExprIR::BoolLit(b.value),
             Expression::NullLiteral(_) => ExprIR::NullLit,
+            Expression::RegExpLiteral(re) => ExprIR::RegExpLit {
+                pattern: re.regex.pattern.to_string(),
+                flags: re.regex.flags.to_string(),
+            },
             Expression::BigIntLiteral(n) => {
                 let parsed = n.raw.parse::<f64>().unwrap_or(0.0);
                 ExprIR::NumberLit(parsed)
             }
+            Expression::ThisExpression(_) => ExprIR::Ident("this".to_string()),
+            Expression::Super(_) => ExprIR::Ident("super".to_string()),
+            Expression::MetaProperty(_) => ExprIR::ImportMeta,
             Expression::Identifier(id) => {
                 if id.name == "undefined" {
                     return ExprIR::NullLit;
                 }
                 if is_browser_api_root(id.name.as_str()) {
+                    if matches!(id.name.as_str(), "document" | "navigator") {
+                        self.record_browser_api_warning(id.span, id.name.as_str());
+                        return ExprIR::Ident(id.name.to_string());
+                    }
                     return self.emit_browser_api_warning(
                         id.span,
                         id.name.as_str(),
@@ -551,6 +585,9 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 ExprIR::Ident(id.name.to_string())
             }
             Expression::StaticMemberExpression(member) => {
+                if matches!(unwrap_expr(&member.object), Expression::Super(_)) {
+                    return ExprIR::SuperMember(member.property.name.to_string());
+                }
                 if let Expression::Identifier(id) = unwrap_expr(&member.object)
                     && let Some(scoped) = self
                         .css_modules
@@ -569,6 +606,14 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     return ExprIR::EventKey;
                 }
                 if let Some(api_name) = match_browser_api_expr(expr) {
+                    if is_webgpu_api(&api_name) {
+                        self.record_wgpu_ported_info(member.span);
+                        return lower_bridged_member_chain(expr, self);
+                    }
+                    if is_bridged_browser_api(&api_name) {
+                        self.record_browser_api_warning(member.span, &api_name);
+                        return lower_bridged_member_chain(expr, self);
+                    }
                     return self.emit_browser_api_warning(
                         member.span,
                         &api_name,
@@ -591,6 +636,20 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     return ExprIR::StringLit(scoped.clone());
                 }
                 if let Some(api_name) = match_browser_api_expr(expr) {
+                    if is_webgpu_api(&api_name) {
+                        self.record_wgpu_ported_info(member.span);
+                        return ExprIR::Index {
+                            object: Box::new(lower_bridged_member_chain(&member.object, self)),
+                            index: Box::new(self.lower_expr(&member.expression)),
+                        };
+                    }
+                    if is_bridged_browser_api(&api_name) {
+                        self.record_browser_api_warning(member.span, &api_name);
+                        return ExprIR::Index {
+                            object: Box::new(lower_bridged_member_chain(&member.object, self)),
+                            index: Box::new(self.lower_expr(&member.expression)),
+                        };
+                    }
                     return self.emit_browser_api_warning(
                         member.span,
                         &api_name,
@@ -607,6 +666,16 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 property: field.field.name.to_string(),
             },
             Expression::BinaryExpression(bin) => {
+                if bin.operator == BinaryOperator::Instanceof {
+                    let class_name = match unwrap_expr(&bin.right) {
+                        Expression::Identifier(id) => id.name.to_string(),
+                        other => self.source_file.slice_span(other.span()).to_string(),
+                    };
+                    return ExprIR::InstanceOf {
+                        expr: Box::new(self.lower_expr(&bin.left)),
+                        class_name,
+                    };
+                }
                 let op = match bin.operator {
                     BinaryOperator::Addition => BinaryOp::Add,
                     BinaryOperator::Subtraction => BinaryOp::Sub,
@@ -673,10 +742,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     op: UnaryOp::TypeOf,
                     operand: Box::new(self.lower_expr(&un.argument)),
                 },
-                _ => ExprIR::Unsupported {
-                    source: self.source_file.slice_span(un.span).to_string(),
-                    reason: format!("unsupported unary operator {:?}", un.operator),
-                },
+                UnaryOperator::Delete => ExprIR::Delete(Box::new(self.lower_expr(&un.argument))),
             },
             Expression::ConditionalExpression(cond) => ExprIR::Conditional {
                 test: Box::new(self.lower_expr(&cond.test)),
@@ -763,7 +829,8 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::ArrowFunctionExpression(arrow) => {
-                let params = lower_formal_params(&arrow.params.items);
+                let (params, param_desugars) =
+                    self.lower_formal_params_desugared(&arrow.params.items);
                 let prev_keydown = if params
                     .iter()
                     .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
@@ -776,9 +843,18 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     && let Some(Statement::ExpressionStatement(stmt)) =
                         arrow.body.statements.first()
                 {
-                    ArrowBody::Expr(Box::new(self.lower_expr(&stmt.expression)))
+                    let lowered_expr = self.lower_expr(&stmt.expression);
+                    if param_desugars.is_empty() {
+                        ArrowBody::Expr(Box::new(lowered_expr))
+                    } else {
+                        let mut stmts = param_desugars;
+                        stmts.push(StmtIR::Return(Some(lowered_expr)));
+                        ArrowBody::Block(stmts)
+                    }
                 } else {
-                    ArrowBody::Block(self.lower_stmts(&arrow.body.statements))
+                    let mut stmts = param_desugars;
+                    stmts.extend(self.lower_stmts(&arrow.body.statements));
+                    ArrowBody::Block(stmts)
                 };
                 if prev_keydown.is_some() {
                     self.keydown_param = prev_keydown;
@@ -790,7 +866,8 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::FunctionExpression(func) => {
-                let params = lower_formal_params(&func.params.items);
+                let (params, param_desugars) =
+                    self.lower_formal_params_desugared(&func.params.items);
                 let prev_keydown = if params
                     .iter()
                     .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
@@ -799,11 +876,13 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 } else {
                     None
                 };
-                let body = func
-                    .body
-                    .as_ref()
-                    .map(|b| self.lower_stmts(&b.statements))
-                    .unwrap_or_default();
+                let mut body = param_desugars;
+                body.extend(
+                    func.body
+                        .as_ref()
+                        .map(|b| self.lower_stmts(&b.statements))
+                        .unwrap_or_default(),
+                );
                 if prev_keydown.is_some() {
                     self.keydown_param = prev_keydown;
                 }
@@ -819,17 +898,34 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             Expression::CallExpression(call) => self.lower_call(call),
             Expression::ChainExpression(chain) => self.lower_chain_element(&chain.expression),
             Expression::NewExpression(new_expr) => {
+                if let Expression::Identifier(id) = unwrap_expr(&new_expr.callee)
+                    && matches!(
+                        id.name.as_str(),
+                        "AudioContext"
+                            | "webkitAudioContext"
+                            | "ResizeObserver"
+                            | "IntersectionObserver"
+                    )
+                {
+                    self.record_browser_api_warning(new_expr.span, id.name.as_str());
+                }
                 let callee = Box::new(self.lower_expr(&new_expr.callee));
                 let args = self.lower_arguments(&new_expr.arguments);
-                ExprIR::Call { callee, args }
+                ExprIR::New { callee, args }
             }
-            Expression::AssignmentExpression(assign) => {
-                let source = self.source_file.slice_span(assign.span).to_string();
-                ExprIR::Unsupported {
-                    source,
-                    reason: "assignment expression inside value position".to_string(),
-                }
-            }
+            Expression::UpdateExpression(u) => ExprIR::Update {
+                target: Box::new(self.lower_simple_assignment_target(&u.argument)),
+                op: match u.operator {
+                    UpdateOperator::Increment => UpdateOp::Inc,
+                    UpdateOperator::Decrement => UpdateOp::Dec,
+                },
+                prefix: u.prefix,
+            },
+            Expression::AssignmentExpression(assign) => ExprIR::Assign {
+                target: Box::new(self.lower_assignment_target(&assign.left)),
+                op: lower_assign_op(assign.operator),
+                value: Box::new(self.lower_expr(&assign.right)),
+            },
             other => ExprIR::Unsupported {
                 source: self.source_file.slice_span(other.span()).to_string(),
                 reason: "unsupported expression".to_string(),
@@ -926,8 +1022,67 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
     fn lower_call(&mut self, call: &CallExpression<'a>) -> ExprIR {
         let callee = unwrap_expr(&call.callee);
 
+        if matches!(callee, Expression::Super(_)) {
+            return ExprIR::SuperCall(self.lower_arguments(&call.arguments));
+        }
+        if let Expression::StaticMemberExpression(member) = callee
+            && matches!(unwrap_expr(&member.object), Expression::Super(_))
+        {
+            let args = self.lower_arguments(&call.arguments);
+            return ExprIR::MethodCall {
+                receiver: Box::new(ExprIR::Ident("super".to_string())),
+                method: member.property.name.to_string(),
+                args,
+            };
+        }
+
         if let Some(api_name) = match_browser_api_expr(callee) {
-            return self.emit_browser_api_warning(call.span, &api_name, "browser-only API call");
+            if is_webgpu_api(&api_name) {
+                self.record_wgpu_ported_info(call.span);
+                if let Expression::StaticMemberExpression(member) = callee {
+                    let receiver = Box::new(lower_bridged_member_chain(&member.object, self));
+                    let method = member.property.name.to_string();
+                    let args = self.lower_arguments(&call.arguments);
+                    return ExprIR::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                    };
+                }
+            }
+            if is_bridged_browser_api(&api_name) {
+                self.record_browser_api_warning(call.span, &api_name);
+                if let Expression::StaticMemberExpression(member) = callee {
+                    let receiver = Box::new(lower_bridged_member_chain(&member.object, self));
+                    let method = member.property.name.to_string();
+                    let args = self.lower_arguments(&call.arguments);
+                    return ExprIR::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                    };
+                }
+            } else {
+                return self.emit_browser_api_warning(
+                    call.span,
+                    &api_name,
+                    "browser-only API call",
+                );
+            }
+        }
+
+        if let Expression::Identifier(id) = callee
+            && matches!(
+                id.name.as_str(),
+                "requestAnimationFrame" | "cancelAnimationFrame"
+            )
+        {
+            self.record_browser_api_warning(call.span, id.name.as_str());
+        }
+        if let Expression::StaticMemberExpression(member) = callee
+            && member.property.name == "getContext"
+        {
+            self.record_browser_api_warning(call.span, "HTMLCanvasElement.getContext");
         }
 
         if is_stop_propagation_call(callee)
@@ -1018,7 +1173,9 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
     fn lower_arguments(&mut self, args: &[Argument<'a>]) -> Vec<ExprIR> {
         args.iter()
             .filter_map(|arg| match arg {
-                Argument::SpreadElement(s) => Some(self.lower_expr(&s.argument)),
+                Argument::SpreadElement(s) => {
+                    Some(ExprIR::Spread(Box::new(self.lower_expr(&s.argument))))
+                }
                 other => other.as_expression().map(|e| self.lower_expr(e)),
             })
             .collect()
@@ -1060,6 +1217,105 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 reason: "unsupported update target".to_string(),
             },
         }
+    }
+
+    /// Lower formal parameters with default values and destructured parameter desugaring.
+    pub fn lower_formal_params_desugared(
+        &mut self,
+        params: &[oxc_ast::ast::FormalParameter<'a>],
+    ) -> (Vec<ParamIR>, Vec<StmtIR>) {
+        let mut out_params = Vec::with_capacity(params.len());
+        let mut desugars = Vec::new();
+        for (idx, param) in params.iter().enumerate() {
+            match &param.pattern.kind {
+                BindingPatternKind::BindingIdentifier(id) => {
+                    let mut ty = binding_pattern_type(&param.pattern);
+                    if param.pattern.optional
+                        && let Some(inner) = ty.take()
+                    {
+                        ty = Some(if matches!(inner, TypeIR::Option(_)) {
+                            inner
+                        } else {
+                            TypeIR::Option(Box::new(inner))
+                        });
+                    }
+                    out_params.push(ParamIR {
+                        name: id.name.to_string(),
+                        ty,
+                        default_value: None,
+                    });
+                }
+                BindingPatternKind::AssignmentPattern(assign) => {
+                    let default_expr = self.lower_expr(&assign.right);
+                    let inferred_default_ty =
+                        crate::lower_types::infer_type_from_expr(&default_expr, &HashMap::new());
+                    let ty = binding_pattern_type(&assign.left)
+                        .or_else(|| binding_pattern_type(&param.pattern))
+                        .or_else(|| {
+                            (inferred_default_ty != TypeIR::Any).then_some(inferred_default_ty)
+                        });
+                    if let Some(name) = binding_ident_name(&assign.left) {
+                        out_params.push(ParamIR {
+                            name,
+                            ty,
+                            default_value: Some(default_expr),
+                        });
+                    } else {
+                        let tmp = format!("arg{idx}");
+                        self.desugar_binding_pattern(
+                            &assign.left,
+                            &ExprIR::Ident(tmp.clone()),
+                            false,
+                            &mut desugars,
+                        );
+                        out_params.push(ParamIR {
+                            name: tmp,
+                            ty,
+                            default_value: Some(default_expr),
+                        });
+                    }
+                }
+                _ => {
+                    let tmp = format!("arg{idx}");
+                    let ty = binding_pattern_type(&param.pattern);
+                    self.desugar_binding_pattern(
+                        &param.pattern,
+                        &ExprIR::Ident(tmp.clone()),
+                        false,
+                        &mut desugars,
+                    );
+                    out_params.push(ParamIR {
+                        name: tmp,
+                        ty,
+                        default_value: None,
+                    });
+                }
+            }
+        }
+        (out_params, desugars)
+    }
+
+    fn record_wgpu_ported_info(&mut self, span: oxc_span::Span) {
+        let diag = Diagnostic::info(
+            "RUSTY_WGPU_PORTED",
+            "WebGPU `navigator.gpu` maps natively to Rusty's wgpu backend",
+        )
+        .with_span(self.source_file.source_span(span))
+        .with_snippet(self.source_file.line_snippet(span));
+        self.diagnostics.push(diag);
+    }
+
+    fn record_browser_api_warning(&mut self, span: oxc_span::Span, api_name: &str) {
+        let diag = Diagnostic::warning(
+            "RUSTY_BROWSER_API",
+            format!(
+                "Browser-only API `{api_name}` has no direct native equivalent (emitted with typed runtime bridge stub)"
+            ),
+        )
+        .with_span(self.source_file.source_span(span))
+        .with_snippet(self.source_file.line_snippet(span))
+        .with_suggestion("Replace with a native Rust implementation via // @rusty-native");
+        self.diagnostics.push(diag);
     }
 
     fn emit_browser_api_warning(
@@ -1145,18 +1401,67 @@ pub fn lower_formal_params(params: &[oxc_ast::ast::FormalParameter<'_>]) -> Vec<
     params
         .iter()
         .enumerate()
-        .map(|(idx, param)| {
-            let name = match &param.pattern.kind {
-                BindingPatternKind::BindingIdentifier(id) => id.name.to_string(),
-                BindingPatternKind::AssignmentPattern(a) => {
-                    binding_ident_name(&a.left).unwrap_or_else(|| format!("arg{idx}"))
+        .map(|(idx, param)| match &param.pattern.kind {
+            BindingPatternKind::BindingIdentifier(id) => {
+                let mut ty = binding_pattern_type(&param.pattern);
+                if param.pattern.optional
+                    && let Some(inner) = ty.take()
+                {
+                    ty = Some(if matches!(inner, TypeIR::Option(_)) {
+                        inner
+                    } else {
+                        TypeIR::Option(Box::new(inner))
+                    });
                 }
-                _ => format!("arg{idx}"),
-            };
-            let ty = binding_pattern_type(&param.pattern);
-            ParamIR { name, ty }
+                ParamIR {
+                    name: id.name.to_string(),
+                    ty,
+                    default_value: None,
+                }
+            }
+            BindingPatternKind::AssignmentPattern(a) => {
+                let name = binding_ident_name(&a.left).unwrap_or_else(|| format!("arg{idx}"));
+                let default_value = literal_default_expr(&a.right);
+                let inferred_ty = default_value.as_ref().and_then(|e| {
+                    let t = crate::lower_types::infer_type_from_expr(e, &HashMap::new());
+                    (t != TypeIR::Any).then_some(t)
+                });
+                let ty = binding_pattern_type(&a.left)
+                    .or_else(|| binding_pattern_type(&param.pattern))
+                    .or(inferred_ty);
+                ParamIR {
+                    name,
+                    ty,
+                    default_value,
+                }
+            }
+            _ => ParamIR {
+                name: format!("arg{idx}"),
+                ty: binding_pattern_type(&param.pattern),
+                default_value: None,
+            },
         })
         .collect()
+}
+
+fn literal_default_expr(expr: &Expression<'_>) -> Option<ExprIR> {
+    match unwrap_expr(expr) {
+        Expression::NumericLiteral(n) => Some(ExprIR::NumberLit(n.value)),
+        Expression::StringLiteral(s) => Some(ExprIR::StringLit(s.value.to_string())),
+        Expression::BooleanLiteral(b) => Some(ExprIR::BoolLit(b.value)),
+        Expression::NullLiteral(_) => Some(ExprIR::NullLit),
+        Expression::ArrayExpression(arr) if arr.elements.is_empty() => {
+            Some(ExprIR::ArrayLit(vec![]))
+        }
+        Expression::UnaryExpression(un) if un.operator == UnaryOperator::UnaryNegation => {
+            if let Expression::NumericLiteral(n) = unwrap_expr(&un.argument) {
+                Some(ExprIR::NumberLit(-n.value))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn is_prevent_default_call(expr: &Expression<'_>) -> bool {
@@ -1185,6 +1490,12 @@ fn lower_assign_op(op: AssignmentOperator) -> AssignOp {
         AssignmentOperator::Multiplication => AssignOp::MulAssign,
         AssignmentOperator::Division => AssignOp::DivAssign,
         AssignmentOperator::Remainder => AssignOp::ModAssign,
+        AssignmentOperator::BitwiseAnd => AssignOp::BitAndAssign,
+        AssignmentOperator::BitwiseOR => AssignOp::BitOrAssign,
+        AssignmentOperator::BitwiseXOR => AssignOp::BitXorAssign,
+        AssignmentOperator::ShiftLeft => AssignOp::ShlAssign,
+        AssignmentOperator::ShiftRight => AssignOp::ShrAssign,
+        AssignmentOperator::ShiftRightZeroFill => AssignOp::UShrAssign,
         AssignmentOperator::LogicalNullish => AssignOp::NullishAssign,
         AssignmentOperator::LogicalOr => AssignOp::OrAssign,
         AssignmentOperator::LogicalAnd => AssignOp::AndAssign,
@@ -1250,6 +1561,49 @@ fn is_browser_api_root(ident: &str) -> bool {
     matches!(ident, "sessionStorage" | "document" | "navigator")
 }
 
+fn lower_bridged_member_chain<'a>(
+    expr: &Expression<'a>,
+    lowerer: &mut ExprLowerer<'a, '_>,
+) -> ExprIR {
+    match unwrap_expr(expr) {
+        Expression::Identifier(id) => ExprIR::Ident(id.name.to_string()),
+        Expression::StaticMemberExpression(m) => ExprIR::Member {
+            object: Box::new(lower_bridged_member_chain(&m.object, lowerer)),
+            property: m.property.name.to_string(),
+        },
+        other => lowerer.lower_expr(other),
+    }
+}
+
+fn is_webgpu_api(api_name: &str) -> bool {
+    api_name == "navigator.gpu" || api_name.starts_with("navigator.gpu.")
+}
+
+fn is_bridged_browser_api(api_name: &str) -> bool {
+    api_name.starts_with("document.")
+        || is_webgpu_api(api_name)
+        || api_name == "navigator.userAgent"
+        || api_name == "navigator.mediaDevices"
+        || api_name.starts_with("navigator.mediaDevices.")
+        || api_name.starts_with("window.innerWidth")
+        || api_name.starts_with("window.innerHeight")
+        || api_name == "window.location"
+        || api_name.starts_with("window.location.")
+        || api_name == "window.navigator"
+        || api_name.starts_with("window.navigator.")
+        || api_name == "window.document"
+        || api_name.starts_with("window.document.")
+        || api_name == "window.performance"
+        || api_name.starts_with("window.performance.")
+        || api_name.starts_with("window.AudioContext")
+        || api_name.starts_with("window.webkitAudioContext")
+        || api_name.starts_with("window.addEventListener")
+        || api_name.starts_with("window.removeEventListener")
+        || api_name.starts_with("window.devicePixelRatio")
+        || api_name.starts_with("URL.createObjectURL")
+        || api_name.starts_with("URL.revokeObjectURL")
+}
+
 fn match_browser_api_expr(expr: &Expression<'_>) -> Option<String> {
     let expr = unwrap_expr(expr);
     match expr {
@@ -1264,6 +1618,13 @@ fn match_browser_api_expr(expr: &Expression<'_>) -> Option<String> {
                     | "window.alert"
                     | "window.confirm"
                     | "window.prompt"
+                    | "window.AudioContext"
+                    | "window.webkitAudioContext"
+                    | "window.addEventListener"
+                    | "window.removeEventListener"
+                    | "window.devicePixelRatio"
+                    | "URL.createObjectURL"
+                    | "URL.revokeObjectURL"
                     | "sessionStorage"
                     | "document"
                     | "navigator"
@@ -1300,6 +1661,13 @@ fn member_chain_prefix(expr: &Expression<'_>) -> Option<String> {
         ["window", "alert", ..] => Some("window.alert".to_string()),
         ["window", "confirm", ..] => Some("window.confirm".to_string()),
         ["window", "prompt", ..] => Some("window.prompt".to_string()),
+        ["window", "AudioContext", ..] => Some("window.AudioContext".to_string()),
+        ["window", "webkitAudioContext", ..] => Some("window.webkitAudioContext".to_string()),
+        ["window", "addEventListener", ..] => Some("window.addEventListener".to_string()),
+        ["window", "removeEventListener", ..] => Some("window.removeEventListener".to_string()),
+        ["window", "devicePixelRatio", ..] => Some("window.devicePixelRatio".to_string()),
+        ["URL", "createObjectURL", ..] => Some("URL.createObjectURL".to_string()),
+        ["URL", "revokeObjectURL", ..] => Some("URL.revokeObjectURL".to_string()),
         ["sessionStorage", ..] => Some("sessionStorage".to_string()),
         ["document", ..] => Some("document".to_string()),
         ["navigator", ..] => Some("navigator".to_string()),
@@ -1376,8 +1744,13 @@ fn stmt_contains_async(stmt: &StmtIR) -> bool {
         StmtIR::TryCatch {
             try_body,
             catch_body,
+            finally_body,
             ..
-        } => stmts_contain_async(try_body) || stmts_contain_async(catch_body),
+        } => {
+            stmts_contain_async(try_body)
+                || stmts_contain_async(catch_body)
+                || stmts_contain_async(finally_body)
+        }
         StmtIR::Return(None)
         | StmtIR::Break
         | StmtIR::Continue
@@ -1428,8 +1801,11 @@ pub fn expr_contains_async(expr: &ExprIR) -> bool {
                     .iter()
                     .any(|(k, v)| expr_contains_async(k) || expr_contains_async(v))
         }
-        ExprIR::Call { callee, args } => {
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
             expr_contains_async(callee) || args.iter().any(expr_contains_async)
+        }
+        ExprIR::Spread(inner) | ExprIR::InstanceOf { expr: inner, .. } => {
+            expr_contains_async(inner)
         }
         ExprIR::MethodCall { receiver, args, .. } => {
             expr_contains_async(receiver) || args.iter().any(expr_contains_async)
@@ -1451,6 +1827,11 @@ pub fn expr_contains_async(expr: &ExprIR) -> bool {
                     ArrowBody::Block(s) => stmts_contain_async(s),
                 }
         }
+        ExprIR::Update { target: inner, .. } | ExprIR::Delete(inner) => expr_contains_async(inner),
+        ExprIR::Assign { target, value, .. } => {
+            expr_contains_async(target) || expr_contains_async(value)
+        }
+        ExprIR::SuperCall(args) => args.iter().any(expr_contains_async),
         ExprIR::StringLit(_)
         | ExprIR::NumberLit(_)
         | ExprIR::BoolLit(_)
@@ -1462,6 +1843,9 @@ pub fn expr_contains_async(expr: &ExprIR) -> bool {
         | ExprIR::StopPropagation
         | ExprIR::Jsx(_)
         | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
         | ExprIR::Unsupported { .. } => false,
     }
 }

@@ -5,17 +5,20 @@ pub mod lower_types;
 pub mod parser;
 pub mod scanner;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use oxc_allocator::Allocator;
-use rusty_ir::{AppIR, FieldDef, ShaderAssetIR, TypeDef, to_snake_case};
+use rusty_ir::{
+    AppIR, FieldDef, ModuleIR, ModuleImportIR, ModuleReExportIR, ShaderAssetIR, TypeDef,
+    sanitize_rust_ident, to_snake_case,
+};
 use rusty_style::CssStylesheet;
 
 pub use lower_component::ParsedModule;
-use lower_component::{ModuleImportContext, lower_program_with_context};
+use lower_component::{ModuleImportContext, lower_program_with_context, normalize_posix_path};
 use lower_types::{lower_interface_with_extends, lower_type_alias};
 use parser::{SourceFile, parse_ast};
 use scanner::scan_project;
@@ -53,6 +56,148 @@ pub(crate) fn shader_const_name(stem: &str) -> String {
     } else {
         format!("SHADER_{snake}")
     }
+}
+
+/// Resolve a TypeScript module import specifier relative to `from_file` against `known_files`.
+pub fn resolve_ts_import(
+    from_file: &str,
+    specifier: &str,
+    known_files: &HashSet<String>,
+) -> Option<String> {
+    let clean = specifier.split(['?', '#']).next().unwrap_or(specifier);
+    if clean.is_empty() {
+        return None;
+    }
+
+    let bases = if let Some(rest) = clean
+        .strip_prefix("@/")
+        .or_else(|| clean.strip_prefix("~/"))
+    {
+        if from_file.starts_with("frontend/src/") {
+            vec![
+                normalize_posix_path(&format!("frontend/src/{rest}")),
+                normalize_posix_path(&format!("src/{rest}")),
+                normalize_posix_path(rest),
+            ]
+        } else {
+            vec![
+                normalize_posix_path(&format!("src/{rest}")),
+                normalize_posix_path(rest),
+            ]
+        }
+    } else if let Some(rest) = clean.strip_prefix('/') {
+        let mut cands = vec![normalize_posix_path(rest)];
+        if from_file.starts_with("frontend/src/") {
+            cands.push(normalize_posix_path(&format!("frontend/src/{rest}")));
+        }
+        cands.push(normalize_posix_path(&format!("src/{rest}")));
+        cands
+    } else if clean.starts_with("./") || clean.starts_with("../") {
+        let parent = Path::new(from_file)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        let joined = if parent.is_empty() {
+            clean.to_string()
+        } else {
+            format!("{parent}/{clean}")
+        };
+        vec![normalize_posix_path(&joined)]
+    } else {
+        return None;
+    };
+
+    const TS_EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx"];
+    const STRIP_EXTS: &[&str] = &[".js", ".jsx", ".mjs", ".cjs"];
+
+    for base in bases {
+        if known_files.contains(&base) {
+            return Some(base);
+        }
+        for strip_ext in STRIP_EXTS {
+            if let Some(stem) = base.strip_suffix(strip_ext) {
+                for ext in TS_EXTS {
+                    let cand = format!("{stem}{ext}");
+                    if known_files.contains(&cand) {
+                        return Some(cand);
+                    }
+                }
+                break;
+            }
+        }
+        for ext in TS_EXTS {
+            let cand = format!("{base}{ext}");
+            if known_files.contains(&cand) {
+                return Some(cand);
+            }
+        }
+        for ext in TS_EXTS {
+            let cand = format!("{base}/index{ext}");
+            if known_files.contains(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    None
+}
+
+/// Compute unique Rust module paths (`Vec<String>`) for every source file path.
+pub fn compute_mod_paths(source_files: &[String]) -> HashMap<String, Vec<String>> {
+    let mut result = HashMap::with_capacity(source_files.len());
+    let mut used: HashSet<Vec<String>> = HashSet::new();
+
+    for file in source_files {
+        let stripped = file
+            .strip_prefix("frontend/src/")
+            .or_else(|| file.strip_prefix("src/"))
+            .unwrap_or(file.as_str());
+        let without_ext = match stripped.rfind('.') {
+            Some(dot) => {
+                let slash = stripped.rfind('/');
+                if slash.is_none_or(|s| dot > s) {
+                    &stripped[..dot]
+                } else {
+                    stripped
+                }
+            }
+            None => stripped,
+        };
+
+        let mut segments: Vec<String> = without_ext
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| {
+                let snake = to_snake_case(seg);
+                if snake.is_empty() {
+                    "mod_".to_string()
+                } else {
+                    sanitize_rust_ident(&snake)
+                }
+            })
+            .collect();
+        if segments.is_empty() {
+            segments.push("mod_".to_string());
+        }
+
+        if !used.insert(segments.clone()) {
+            let base_last = segments.pop().unwrap_or_else(|| "mod_".to_string());
+            let mut idx = 2usize;
+            loop {
+                let mut candidate = segments.clone();
+                candidate.push(sanitize_rust_ident(&format!("{base_last}_{idx}")));
+                if used.insert(candidate.clone()) {
+                    segments = candidate;
+                    break;
+                }
+                idx += 1;
+            }
+        }
+
+        result.insert(file.clone(), segments);
+    }
+
+    result
 }
 
 /// Parse an entire React/TypeScript project directory into a typed [`AppIR`].
@@ -107,13 +252,27 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
     }
 
     let mut types = Vec::new();
+    let mut classes = Vec::new();
     let mut constants = Vec::new();
-    let mut helpers = Vec::new();
+    let mut helpers: Vec<rusty_ir::HelperFnIR> = Vec::new();
+    let mut seen_helper_names: HashMap<String, usize> = HashMap::new();
+    let mut seen_type_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_class_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_const_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_context_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut seen_component_names: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut contexts = Vec::new();
     let mut components = Vec::new();
     let mut routes = Vec::new();
+    let mut modules = Vec::with_capacity(parsed.len());
     let mut entry_rendered_root: Option<String> = None;
     let mut fallback_rendered_root: Option<String> = None;
+
+    let source_file_list: Vec<String> = loaded.iter().map(|(rel, _)| rel.clone()).collect();
+    let known_source_files: HashSet<String> = source_file_list.iter().cloned().collect();
+    let mod_paths = compute_mod_paths(&source_file_list);
 
     let mut known_css_modules: HashMap<String, HashMap<String, String>> = HashMap::new();
     for (abs_path, class_map) in scanned.module_css {
@@ -145,11 +304,165 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         } else if fallback_rendered_root.is_none() {
             fallback_rendered_root = module.rendered_root;
         }
-        types.extend(module.types);
-        constants.extend(module.constants);
-        helpers.extend(module.helpers);
-        contexts.extend(module.contexts);
-        components.extend(module.components);
+
+        let resolved_imports = module
+            .imports
+            .into_iter()
+            .map(|imp| ModuleImportIR {
+                resolved_module: resolve_ts_import(
+                    source_file.path,
+                    &imp.source,
+                    &known_source_files,
+                ),
+                source: imp.source,
+                specifiers: imp.specifiers,
+            })
+            .collect();
+        let resolved_re_exports = module
+            .re_exports
+            .into_iter()
+            .map(|re| ModuleReExportIR {
+                resolved_module: resolve_ts_import(
+                    source_file.path,
+                    &re.source,
+                    &known_source_files,
+                ),
+                source: re.source,
+                specifiers: re.specifiers,
+            })
+            .collect();
+
+        let mut mod_seen_types = HashSet::new();
+        let mut mod_types = Vec::new();
+        for td in &module.types {
+            let tname = match td {
+                TypeDef::Struct { name, .. }
+                | TypeDef::Enum { name, .. }
+                | TypeDef::Alias { name, .. } => name.clone(),
+            };
+            if mod_seen_types.insert(tname) {
+                mod_types.push(td.clone());
+            }
+        }
+        let mut mod_seen_classes = HashSet::new();
+        let mut mod_classes = Vec::new();
+        for cls in &module.classes {
+            if mod_seen_classes.insert(cls.name.clone()) {
+                mod_classes.push(cls.clone());
+            }
+        }
+        let mut mod_seen_consts = HashSet::new();
+        let mut mod_constants = Vec::new();
+        for c in &module.constants {
+            if mod_seen_consts.insert(to_snake_case(&c.name)) {
+                mod_constants.push(c.clone());
+            }
+        }
+        let mut mod_seen_helpers = HashSet::new();
+        let mut mod_helpers = Vec::new();
+        for h in &module.helpers {
+            if mod_seen_helpers.insert(to_snake_case(&h.name)) {
+                mod_helpers.push(h.clone());
+            }
+        }
+        let mut mod_seen_contexts = HashSet::new();
+        let mut mod_contexts = Vec::new();
+        for ctx_def in &module.contexts {
+            if mod_seen_contexts.insert(to_snake_case(&ctx_def.name)) {
+                mod_contexts.push(ctx_def.clone());
+            }
+        }
+        let mut mod_seen_components = HashSet::new();
+        let mut mod_components = Vec::new();
+        for comp in &module.components {
+            if mod_seen_components.insert(to_snake_case(&comp.name)) {
+                mod_components.push(comp.clone());
+            }
+        }
+
+        modules.push(ModuleIR {
+            source_path: source_file.path.to_string(),
+            mod_path: mod_paths
+                .get(source_file.path)
+                .cloned()
+                .unwrap_or_else(|| vec!["mod_".to_string()]),
+            imports: resolved_imports,
+            re_exports: resolved_re_exports,
+            default_export: module.default_export,
+            named_exports: module.named_exports,
+            types: mod_types,
+            classes: mod_classes,
+            constants: mod_constants,
+            helpers: mod_helpers,
+            contexts: mod_contexts,
+            components: mod_components,
+        });
+
+        for td in module.types {
+            let tname = match &td {
+                TypeDef::Struct { name, .. }
+                | TypeDef::Enum { name, .. }
+                | TypeDef::Alias { name, .. } => name.clone(),
+            };
+            if seen_type_names.insert(tname) {
+                types.push(td);
+            }
+        }
+        for cls in module.classes {
+            if seen_type_names.insert(cls.name.clone()) && seen_class_names.insert(cls.name.clone())
+            {
+                classes.push(cls);
+            }
+        }
+        for c in module.constants {
+            let key = to_snake_case(&c.name);
+            if seen_const_names.insert(key) {
+                constants.push(c);
+            }
+        }
+        for helper in module.helpers {
+            let rust_name = to_snake_case(&helper.name);
+            if let Some(&existing_idx) = seen_helper_names.get(&rust_name) {
+                // Deduplicate identical helpers defined across multiple modules (e.g. `clamp`).
+                if helpers[existing_idx].params == helper.params
+                    && helpers[existing_idx].return_type == helper.return_type
+                {
+                    continue;
+                }
+                // Disambiguate colliding helpers with different signatures using the file stem.
+                let stem = Path::new(&source_file.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mod");
+                let mut disambiguated = helper;
+                let base_name = format!("{stem}_{}", disambiguated.name);
+                let mut candidate = base_name.clone();
+                let mut suffix = 2usize;
+                while seen_helper_names.contains_key(&to_snake_case(&candidate)) {
+                    candidate = format!("{base_name}_{suffix}");
+                    suffix += 1;
+                }
+                disambiguated.name = candidate;
+                let dis_key = to_snake_case(&disambiguated.name);
+                seen_helper_names.insert(dis_key, helpers.len());
+                helpers.push(disambiguated);
+            } else {
+                seen_helper_names.insert(rust_name, helpers.len());
+                helpers.push(helper);
+            }
+        }
+        for ctx_def in module.contexts {
+            let key = to_snake_case(&ctx_def.name);
+            if seen_context_names.insert(key) {
+                contexts.push(ctx_def);
+            }
+        }
+        for comp in module.components {
+            let key = to_snake_case(&comp.name);
+            if seen_component_names.insert(key) {
+                components.push(comp);
+            }
+        }
         routes.extend(module.routes);
         diagnostics.extend(module.diagnostics);
     }
@@ -180,6 +493,7 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         root_component,
         source_files,
         types,
+        classes,
         constants,
         helpers,
         contexts,
@@ -187,6 +501,7 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         assets: import_ctx.assets,
         components,
         routes,
+        modules,
         stylesheet: scanned.stylesheet,
         diagnostics,
     })

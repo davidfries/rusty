@@ -23,6 +23,18 @@ impl<Arg> Clone for Callback<Arg> {
     }
 }
 
+impl<Arg> PartialEq for Callback<Arg> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<Arg> std::fmt::Debug for Callback<Arg> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Callback(..)")
+    }
+}
+
 impl<Arg: 'static> Callback<Arg> {
     pub fn new<F>(f: F) -> Self
     where
@@ -100,6 +112,12 @@ impl<T> Clone for RefHandle<T> {
 }
 
 impl<T: Send + Sync + 'static> RefHandle<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(value)),
+        }
+    }
+
     pub fn get(&self) -> T
     where
         T: Clone,

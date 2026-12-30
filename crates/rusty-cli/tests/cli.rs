@@ -207,7 +207,9 @@ fn init_check_and_port_roundtrip_generates_expected_files() {
         "src/lib.rs",
         "src/types.rs",
         "src/styles.rs",
-        "src/components/mod.rs",
+        "assets/stylesheet.json",
+        "src/modules/mod.rs",
+        "src/modules/app.rs",
         "PORTING_REPORT.md",
     ] {
         assert!(
@@ -455,10 +457,11 @@ export default function App() {
         String::from_utf8_lossy(&port.stderr)
     );
     for rel in [
-        "src/helpers.rs",
-        "src/contexts.rs",
+        "src/modules/mod.rs",
+        "src/modules/app.rs",
         "src/types.rs",
         "src/styles.rs",
+        "assets/stylesheet.json",
     ] {
         assert!(out_dir.path().join(rel).is_file(), "missing {rel}");
     }
@@ -565,5 +568,556 @@ export default function App() {
         String::from_utf8_lossy(&port.stderr)
     );
     assert!(out_dir.path().join("assets/logo.png").is_file());
-    assert!(out_dir.path().join("src/helpers.rs").is_file());
+    assert!(out_dir.path().join("assets/stylesheet.json").is_file());
+    assert!(out_dir.path().join("src/modules/app.rs").is_file());
+}
+
+#[test]
+fn end_to_end_parity_classes_polyfills_try_returns_dedup_and_browser_warnings() {
+    let app_dir = TempDir::new("parity-app");
+    let out_dir = TempDir::new("parity-out");
+    fs::create_dir_all(app_dir.path().join("src")).expect("create src");
+    fs::write(
+        app_dir.path().join("package.json"),
+        r#"{ "name": "parity-app", "version": "0.1.0" }"#,
+    )
+    .expect("write package.json");
+
+    fs::write(
+        app_dir.path().join("src/dsp.ts"),
+        r#"
+export function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+export function mixHash(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state ^= state << 13;
+    return (state >>> 0) / 4294967296;
+  };
+}
+
+export function makePairs(): [number, string][] {
+  return [[1, "one"], [2, "two"]];
+}
+
+export function buildMap(items: { key: string; val: number }[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(out)) {
+    out[k] = v + 1;
+  }
+  return out;
+}
+
+export function switchGuard(kind: number, targets: { a: number; b: number }): number {
+  switch (kind) {
+    case targets.a:
+      return 1;
+    case targets.b:
+      return 2;
+    default:
+      return 0;
+  }
+}
+"#,
+    )
+    .expect("write dsp.ts");
+
+    fs::write(
+        app_dir.path().join("src/capture.ts"),
+        r#"
+export function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+export interface SampleResult {
+  pcm: Float32Array;
+  sampleRate: number;
+}
+
+export class AudioRecorder {
+  private ctx: AudioContext | null = null;
+  private running = false;
+
+  async start(): Promise<number> {
+    const AudioCtx = window.AudioContext;
+    this.ctx = new AudioCtx();
+    this.running = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      this.ctx.createMediaStreamSource(stream);
+      return this.ctx.sampleRate;
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
+  }
+
+  async stop(): Promise<{ pcm: Float32Array; sampleRate: number }> {
+    this.running = false;
+    if (this.ctx) {
+      await this.ctx.close();
+    }
+    return { pcm: new Float32Array(4), sampleRate: 16000 };
+  }
+}
+
+export class ChildRecorder extends AudioRecorder {}
+
+export function loadCount(key: string): number {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return 0;
+    return Number(raw);
+  } catch {
+    return -1;
+  } finally {
+    console.log("done");
+  }
+}
+"#,
+    )
+    .expect("write capture.ts");
+
+    fs::write(
+        app_dir.path().join("src/App.tsx"),
+        r##"
+import React, { useEffect, useRef, useState } from "react";
+import { AudioRecorder } from "./capture";
+
+export default function App() {
+  const [items] = useState<string[]>(["alpha", "beta"]);
+  const recRef = useRef<AudioRecorder | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    let raf: number | null = null;
+    const stopRaf = () => {
+      if (raf !== null) {
+        cancelAnimationFrame(raf);
+        raf = null;
+      }
+    };
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, 10, 10);
+      }
+    }
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      stopRaf();
+      recRef.current?.stop();
+    };
+  }, []);
+
+  return (
+    <div>
+      {items.map((item, idx) => {
+        const label = `${idx}:${item}`;
+        return <span key={item}>{label}</span>;
+      })}
+      {(() => {
+        const note = "iife";
+        return <p>{note}</p>;
+      })()}
+    </div>
+  );
+}
+"##,
+    )
+    .expect("write App.tsx");
+
+    let check = rusty_bin()
+        .args(["check"])
+        .arg(app_dir.path())
+        .args(["--json"])
+        .output()
+        .expect("run rusty check");
+    assert!(check.status.success());
+    let report: PortabilityReport = serde_json::from_slice(&check.stdout).expect("parse json");
+    assert_eq!(report.error_count, 0);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_BROWSER_API"),
+        "expected RUSTY_BROWSER_API warnings"
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_CLASS_EXTENDS"),
+        "named class extends should no longer emit RUSTY_CLASS_EXTENDS warning"
+    );
+
+    let port = rusty_bin()
+        .args(["port"])
+        .arg(app_dir.path())
+        .arg("-o")
+        .arg(out_dir.path())
+        .output()
+        .expect("run rusty port");
+    assert!(
+        port.status.success(),
+        "port failed: {}",
+        String::from_utf8_lossy(&port.stderr)
+    );
+
+    let dsp_rs =
+        fs::read_to_string(out_dir.path().join("src/modules/dsp.rs")).expect("read dsp.rs");
+    let capture_rs =
+        fs::read_to_string(out_dir.path().join("src/modules/capture.rs")).expect("read capture.rs");
+    let app_rs =
+        fs::read_to_string(out_dir.path().join("src/modules/app.rs")).expect("read app.rs");
+
+    assert_eq!(
+        dsp_rs.matches("pub fn clamp(").count(),
+        1,
+        "expected clamp helper in dsp.rs"
+    );
+    assert_eq!(
+        capture_rs.matches("pub fn clamp(").count(),
+        1,
+        "expected separate clamp helper in capture.rs without colliding"
+    );
+    assert!(capture_rs.contains("pub struct AudioRecorder {"));
+    assert!(capture_rs.contains("Arc<std::sync::Mutex<AudioRecorderInner>>"));
+    assert!(capture_rs.contains("pub async fn start(&self) -> f64"));
+    assert!(capture_rs.contains("let __v = self.inner.lock().unwrap().ctx.clone(); __v"));
+    assert!(capture_rs.contains("pub(crate) base: AudioRecorder,"));
+    assert!(capture_rs.contains("pub struct ChildRecorder {"));
+
+    assert!(capture_rs.contains("let __try_res: anyhow::Result<f64>"));
+    assert!(capture_rs.contains("Ok(__ret) => return __ret"));
+    assert!(capture_rs.contains("println!(\"{}\", \"done\".to_string());"));
+    assert!(dsp_rs.contains("pub fn mix_hash(seed: f64) -> Box<dyn FnMut() -> f64>"));
+    assert!(dsp_rs.contains("RefHandle::new("));
+    assert!(dsp_rs.contains("let mut out: HashMap<String, f64> = HashMap::new();"));
+    assert!(dsp_rs.contains("__sw if __sw == targets.a"));
+
+    assert!(app_rs.contains("let raf: RefHandle<Option<f64>> = RefHandle::new(None);"));
+    assert!(app_rs.contains("let label = format!(\"{}:{}\", idx, item);"));
+    assert!(app_rs.contains("let note = \"iife\".to_string();"));
+    assert!(app_rs.contains("let rec_ref = rec_ref.clone();"));
+}
+
+#[test]
+fn studio_scale_modules_styles_js_web_webgl2_webgpu_three_compiles() {
+    let app_dir = TempDir::new("studio-scale-src");
+    let out_dir = TempDir::new("studio-scale-out");
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime_path = workspace_root.join("crates/rusty-runtime");
+
+    fs::create_dir_all(app_dir.path().join("src/features")).expect("create src/features");
+    fs::write(
+        app_dir.path().join("package.json"),
+        r#"{ "name": "studio-scale", "version": "0.1.0" }"#,
+    )
+    .expect("write package.json");
+
+    fs::write(
+        app_dir.path().join("src/styles.css"),
+        r#"
+:root { --accent: #38bdf8; }
+.panel {
+  background: color-mix(in srgb, var(--accent) 40%, #0f172a);
+  width: min(320px, 100%);
+  padding: clamp(8px, 2vw, 16px);
+  margin: calc(4px + 4px);
+  backdrop-filter: blur(8px);
+  border-radius: 50%;
+  font-variant-numeric: tabular-nums;
+  touch-action: none;
+}
+"#,
+    )
+    .expect("write styles.css");
+
+    fs::write(
+        app_dir.path().join("src/features/panelA.tsx"),
+        r#"
+import React from "react";
+
+const RAD = Math.PI / 180;
+const KEY = "panel-a";
+const STORAGE_KEY = "studio.panelA";
+
+interface Row { label: string; value: number; }
+interface Toggle { enabled: boolean; }
+interface NumberField { min: number; max: number; }
+interface Scratch { temp: number; }
+interface Cache { entries: Record<string, string>; }
+
+class BaseNode {
+  geometryId: number = 0;
+  bump(): number {
+    return ++this.geometryId;
+  }
+}
+
+export class PanelNode extends BaseNode {
+  scale: number;
+  constructor(scale: number) {
+    super();
+    this.scale = scale;
+  }
+}
+
+export function PanelA() {
+  const row: Row = { label: KEY, value: RAD };
+  const toggle: Toggle = { enabled: true };
+  const field: NumberField = { min: 0, max: 10 };
+  const scratch: Scratch = { temp: 1 };
+  const cache: Cache = { entries: { a: STORAGE_KEY } };
+  delete cache.entries["a"];
+  const node = new PanelNode(2);
+  const nextId = node.bump();
+  let i = 0;
+  const before = i++;
+  const envMode = import.meta.env.MODE;
+  return (
+    <div
+      className="panel"
+      onPointerDown={() => console.log("down")}
+      onWheel={() => console.log("wheel")}
+      onContextMenu={() => console.log("ctx")}
+    >
+      {row.label}:{row.value}:{toggle.enabled}:{field.max}:{scratch.temp}:{nextId}:{before}:{i}:{envMode}
+    </div>
+  );
+}
+"#,
+    )
+    .expect("write panelA.tsx");
+
+    fs::write(
+        app_dir.path().join("src/features/panelB.tsx"),
+        r##"
+import React from "react";
+
+const RAD = 180 / Math.PI;
+const KEY = "panel-b";
+const STORAGE_KEY = "studio.panelB";
+
+interface Row { id: string; count: number; }
+interface Toggle { active: boolean; }
+interface NumberField { step: number; }
+interface Scratch { tag: string; }
+interface Cache { count: number; }
+
+function sumAll(a: number, b: number): number {
+  return a + b;
+}
+
+export function runWebAndGraphics(): number {
+  const ws = /\s+/g;
+  const digits = /^\d{10}$/;
+  const hex = /^#[0-9a-f]{6}$/i;
+  const _m = ws.test("a b") && digits.test("1234567890") && hex.test("#38bdf8");
+
+  const vals: number[] = [1, 2, 3];
+  const extra: number[] = [4, 5];
+  vals.push(...extra);
+  const mx = Math.max(...vals);
+  const pair: number[] = [10, 20];
+  const _s = sumAll(...pair);
+
+  const decoder = new TextDecoder();
+  const _txt = decoder.decode(new Uint8Array(4));
+  const params = new URLSearchParams("a=1");
+  const _a = params.get("a");
+  const _path = new Path2D();
+  const _ac = new AbortController();
+  const _fmt = new Intl.DateTimeFormat("en-US");
+  const _worker = new Worker("worker.js");
+  const _img = new Image();
+  const canvas = document.createElement("canvas");
+  const _body = document.body;
+  const _vis = document.visibilityState;
+  const _fs = document.fullscreenElement;
+  const _fonts = document.fonts;
+  const _raf = requestAnimationFrame(() => {});
+
+  const gl = canvas.getContext("webgl2");
+  if (gl) {
+    gl.activeTexture(gl.TEXTURE0);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1fv(null, [1.0, 2.0]);
+    const _q = gl.createQuery();
+  }
+
+  const _gpuCtx = canvas.getContext("webgpu");
+  const _usage = GPUBufferUsage.VERTEX;
+
+  const _v = new THREE.Vector3(1, 2, 3);
+  const geo = new THREE.BoxGeometry(1, 1, 1);
+  const mat = new THREE.NodeMaterial({});
+  const _mesh = new THREE.Mesh(geo, mat);
+  const _group = new THREE.Group();
+  const _dtex = new THREE.DataTexture(new Uint8Array(4), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+  const _attr = new THREE.Float32BufferAttribute([0, 1, 0], 3);
+
+  return mx;
+}
+
+export async function probeWebGpu(): Promise<boolean> {
+  const adapter = await navigator.gpu?.requestAdapter({});
+  return adapter !== null;
+}
+
+export function PanelB() {
+  const row: Row = { id: KEY, count: RAD };
+  const toggle: Toggle = { active: true };
+  const field: NumberField = { step: 0.5 };
+  const scratch: Scratch = { tag: STORAGE_KEY };
+  const cache: Cache = { count: 1 };
+  const score = runWebAndGraphics();
+  return <div>{row.id}:{row.count}:{toggle.active}:{field.step}:{scratch.tag}:{cache.count}:{score}</div>;
+}
+"##,
+    )
+    .expect("write panelB.tsx");
+
+    fs::write(
+        app_dir.path().join("src/features/index.ts"),
+        r#"
+export { PanelA } from "./panelA";
+export { PanelB } from "./panelB";
+"#,
+    )
+    .expect("write features/index.ts");
+
+    fs::write(
+        app_dir.path().join("src/App.tsx"),
+        r#"
+import React from "react";
+import { PanelA, PanelB } from "./features";
+
+export default function App() {
+  return (
+    <div className="panel">
+      <PanelA />
+      <PanelB />
+    </div>
+  );
+}
+"#,
+    )
+    .expect("write App.tsx");
+
+    let check = rusty_bin()
+        .args(["check"])
+        .arg(app_dir.path())
+        .args(["--json"])
+        .output()
+        .expect("run rusty check");
+    assert!(
+        check.status.success(),
+        "rusty check failed: stderr={}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let report: PortabilityReport = serde_json::from_slice(&check.stdout).expect("parse report");
+    assert_eq!(
+        report.error_count, 0,
+        "diagnostics: {:?}",
+        report.diagnostics
+    );
+    for forbidden in [
+        "RUSTY_CSS",
+        "RUSTY_STYLE",
+        "RUSTY_CLASS_EXTENDS",
+        "RUSTY_UNSUPPORTED_EVENT",
+    ] {
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with(forbidden)),
+            "unexpected diagnostic prefix {forbidden}: {:?}",
+            report.diagnostics
+        );
+    }
+
+    let port = rusty_bin()
+        .args(["port"])
+        .arg(app_dir.path())
+        .arg("-o")
+        .arg(out_dir.path())
+        .arg("--runtime-path")
+        .arg(&runtime_path)
+        .output()
+        .expect("run rusty port");
+    assert!(
+        port.status.success(),
+        "rusty port failed: stderr={}",
+        String::from_utf8_lossy(&port.stderr)
+    );
+
+    let styles_rs =
+        fs::read_to_string(out_dir.path().join("src/styles.rs")).expect("read styles.rs");
+    assert!(
+        styles_rs.lines().count() < 20,
+        "expected tiny styles.rs, got {} lines:\n{styles_rs}",
+        styles_rs.lines().count()
+    );
+    assert!(styles_rs.contains("include_str!(\"../assets/stylesheet.json\")"));
+
+    let sheet_json = fs::read_to_string(out_dir.path().join("assets/stylesheet.json"))
+        .expect("read assets/stylesheet.json");
+    assert!(
+        !sheet_json.contains(":null"),
+        "assets/stylesheet.json should have zero :null fields"
+    );
+
+    let panel_a_rs = out_dir.path().join("src/modules/features/panel_a.rs");
+    let panel_b_rs = out_dir.path().join("src/modules/features/panel_b.rs");
+    assert!(panel_a_rs.is_file(), "missing panel_a.rs");
+    assert!(panel_b_rs.is_file(), "missing panel_b.rs");
+
+    // Verify no generated .rs file contains unimplemented! or unsupported_browser_api.
+    fn check_rs_clean(dir: &Path) {
+        for entry in fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                check_rs_clean(&path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(&path).expect("read rs");
+                assert!(
+                    !text.contains("unimplemented!"),
+                    "found unimplemented! in {}:\n{text}",
+                    path.display()
+                );
+                assert!(
+                    !text.contains("unsupported_browser_api"),
+                    "found unsupported_browser_api in {}:\n{text}",
+                    path.display()
+                );
+            }
+        }
+    }
+    check_rs_clean(&out_dir.path().join("src"));
+
+    // Actually compile the generated crate offline to prove end-to-end Rust validity!
+    let target_dir = workspace_root.join("target");
+    let cargo_check = Command::new("cargo")
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(out_dir.path().join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("run cargo check on generated crate");
+    assert!(
+        cargo_check.status.success(),
+        "generated crate failed cargo check:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cargo_check.stdout),
+        String::from_utf8_lossy(&cargo_check.stderr)
+    );
 }

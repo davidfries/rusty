@@ -9,8 +9,10 @@ pub enum TypeIR {
     Void,
     Null,
     Array(Box<TypeIR>),
+    Tuple(Vec<TypeIR>),
     Option(Box<TypeIR>),
     Map(Box<TypeIR>, Box<TypeIR>),
+    InlineStruct(Vec<FieldDef>),
     Named(String),
     Callback {
         params: Vec<TypeIR>,

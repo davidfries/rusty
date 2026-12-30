@@ -1,9 +1,9 @@
 use rusty_style::{
     AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint, Color,
     CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection, FlexWrap, FontFamily,
-    FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient, NativeStyle, ObjectFit,
-    Overflow, PointerEvents, Position, RadialGradient, TextAlign, TextTransform, Transform2D,
-    Visibility, WhiteSpace,
+    FontVariantNumeric, FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient,
+    NativeStyle, ObjectFit, Overflow, PointerEvents, Position, RadialGradient, TextAlign,
+    TextTransform, TouchAction, Transform2D, Visibility, WhiteSpace,
 };
 
 use crate::util::{format_f32, rust_raw_string};
@@ -221,11 +221,17 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     if let Some(v) = style.pointer_events {
         fields.push(format!("pointer_events: Some({})", emit_pointer_events(v)));
     }
+    if let Some(v) = style.touch_action {
+        fields.push(format!("touch_action: Some({})", emit_touch_action(v)));
+    }
     if let Some(v) = style.object_fit {
         fields.push(format!("object_fit: Some({})", emit_object_fit(v)));
     }
     if let Some(v) = style.opacity {
         fields.push(format!("opacity: Some({})", format_f32(v)));
+    }
+    if let Some(v) = style.backdrop_blur {
+        fields.push(format!("backdrop_blur: Some({})", format_f32(v)));
     }
     if let Some(v) = style.box_shadow {
         fields.push(format!("box_shadow: Some({})", emit_box_shadow(v)));
@@ -255,6 +261,12 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     }
     if let Some(v) = style.font_italic {
         fields.push(format!("font_italic: Some({v})"));
+    }
+    if let Some(v) = style.font_variant_numeric {
+        fields.push(format!(
+            "font_variant_numeric: Some({})",
+            emit_font_variant_numeric(v)
+        ));
     }
     if let Some(v) = style.line_height {
         fields.push(format!("line_height: Some({})", format_f32(v)));
@@ -356,22 +368,40 @@ pub fn emit_style_expr(style: &NativeStyle) -> String {
     )
 }
 
-/// Emit `src/styles.rs` embedding the parsed `CssStylesheet` losslessly via JSON.
-pub fn emit_styles_rs(stylesheet: &CssStylesheet) -> anyhow::Result<String> {
-    if stylesheet.classes.is_empty()
+fn is_stylesheet_empty(stylesheet: &CssStylesheet) -> bool {
+    stylesheet.classes.is_empty()
         && stylesheet.tags.is_empty()
         && stylesheet.ids.is_empty()
         && stylesheet.rules.is_empty()
         && stylesheet.variables.is_empty()
         && stylesheet.warnings.is_empty()
-    {
-        return Ok(
-            "use rusty_runtime::prelude::*;\n\npub fn app_stylesheet() -> CssStylesheet {\n    CssStylesheet::default()\n}\n"
-                .to_string(),
-        );
+}
+
+/// Serialize a non-empty `CssStylesheet` to compact single-line JSON for asset embedding.
+pub fn emit_styles_json(stylesheet: &CssStylesheet) -> anyhow::Result<Option<String>> {
+    if is_stylesheet_empty(stylesheet) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(stylesheet)?))
+}
+
+/// Emit `src/styles.rs` loading `../assets/stylesheet.json` via `include_str!`.
+pub fn emit_styles_rs_from_asset(has_asset: bool) -> String {
+    if !has_asset {
+        return "use rusty_runtime::prelude::*;\n\npub fn app_stylesheet() -> CssStylesheet {\n    CssStylesheet::default()\n}\n"
+            .to_string();
     }
 
-    let json = serde_json::to_string_pretty(stylesheet)?;
+    "use rusty_runtime::prelude::*;\n\nconst STYLESHEET_JSON: &str = include_str!(\"../assets/stylesheet.json\");\n\npub fn app_stylesheet() -> CssStylesheet {\n    serde_json::from_str(STYLESHEET_JSON).unwrap_or_default()\n}\n"
+        .to_string()
+}
+
+/// Emit `src/styles.rs` embedding the parsed `CssStylesheet` losslessly via compact JSON.
+pub fn emit_styles_rs(stylesheet: &CssStylesheet) -> anyhow::Result<String> {
+    let Some(json) = emit_styles_json(stylesheet)? else {
+        return Ok(emit_styles_rs_from_asset(false));
+    };
+
     let raw = rust_raw_string(&json);
     Ok(format!(
         "use rusty_runtime::prelude::*;\n\npub fn app_stylesheet() -> CssStylesheet {{\n    serde_json::from_str({raw}).unwrap_or_default()\n}}\n"
@@ -383,6 +413,8 @@ pub fn dynamic_style_field_expects_number(prop: &str) -> bool {
     matches!(
         prop,
         "opacity"
+            | "backdropBlur"
+            | "backdrop-blur"
             | "borderRadius"
             | "border-radius"
             | "borderWidth"
@@ -419,6 +451,19 @@ pub fn dynamic_style_field_expects_number(prop: &str) -> bool {
 pub fn dynamic_style_field(prop: &str, expr: &str) -> Option<String> {
     match prop {
         "opacity" => Some(format!("opacity: Some(({expr}) as f32)")),
+        "backdropBlur" | "backdrop-blur" => Some(format!("backdrop_blur: Some(({expr}) as f32)")),
+        "backdropFilter"
+        | "backdrop-filter"
+        | "WebkitBackdropFilter"
+        | "-webkit-backdrop-filter" => Some(format!(
+            "backdrop_blur: {{ let __bf = format!(\"{{}}\", {expr}).to_ascii_lowercase(); __bf.find(\"blur(\").and_then(|__i| {{ let __r = &__bf[__i + 5..]; let __e = __r.find(')')?; __r[..__e].trim().strip_suffix(\"px\").and_then(|__v| __v.trim().parse::<f32>().ok()) }}) }}"
+        )),
+        "fontVariantNumeric" | "font-variant-numeric" => Some(format!(
+            "font_variant_numeric: match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"normal\" => Some(FontVariantNumeric::Normal), \"tabular-nums\" => Some(FontVariantNumeric::TabularNums), \"slashed-zero\" => Some(FontVariantNumeric::SlashedZero), \"ordinal\" => Some(FontVariantNumeric::Ordinal), \"proportional-nums\" => Some(FontVariantNumeric::ProportionalNums), _ => None }}"
+        )),
+        "touchAction" | "touch-action" => Some(format!(
+            "touch_action: match format!(\"{{}}\", {expr}).trim().to_ascii_lowercase().as_str() {{ \"auto\" => Some(TouchAction::Auto), \"none\" => Some(TouchAction::None), \"pan-x\" | \"pan-left\" | \"pan-right\" => Some(TouchAction::PanX), \"pan-y\" | \"pan-up\" | \"pan-down\" => Some(TouchAction::PanY), \"manipulation\" => Some(TouchAction::Manipulation), \"pinch-zoom\" => Some(TouchAction::PinchZoom), _ => None }}"
+        )),
         "borderRadius" | "border-radius" => Some(format!("border_radius: Some(({expr}) as f32)")),
         "borderWidth" | "border-width" => Some(format!("border_width: Some(({expr}) as f32)")),
         "fontSize" | "font-size" => Some(format!("font_size: Some(({expr}) as f32)")),
@@ -663,6 +708,27 @@ fn emit_pointer_events(v: PointerEvents) -> &'static str {
     }
 }
 
+fn emit_font_variant_numeric(v: FontVariantNumeric) -> &'static str {
+    match v {
+        FontVariantNumeric::Normal => "FontVariantNumeric::Normal",
+        FontVariantNumeric::TabularNums => "FontVariantNumeric::TabularNums",
+        FontVariantNumeric::SlashedZero => "FontVariantNumeric::SlashedZero",
+        FontVariantNumeric::Ordinal => "FontVariantNumeric::Ordinal",
+        FontVariantNumeric::ProportionalNums => "FontVariantNumeric::ProportionalNums",
+    }
+}
+
+fn emit_touch_action(v: TouchAction) -> &'static str {
+    match v {
+        TouchAction::Auto => "TouchAction::Auto",
+        TouchAction::None => "TouchAction::None",
+        TouchAction::PanX => "TouchAction::PanX",
+        TouchAction::PanY => "TouchAction::PanY",
+        TouchAction::Manipulation => "TouchAction::Manipulation",
+        TouchAction::PinchZoom => "TouchAction::PinchZoom",
+    }
+}
+
 fn emit_object_fit(v: ObjectFit) -> &'static str {
     match v {
         ObjectFit::Fill => "ObjectFit::Fill",
@@ -849,4 +915,94 @@ fn emit_box_shadow(s: BoxShadow) -> String {
         emit_color(s.color),
         s.inset,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_style::parse_css;
+
+    #[test]
+    fn compact_stylesheet_json_and_asset_emission() {
+        assert_eq!(emit_styles_json(&CssStylesheet::default()).unwrap(), None);
+        assert!(emit_styles_rs_from_asset(false).contains("CssStylesheet::default()"));
+        assert!(
+            emit_styles_rs_from_asset(true).contains("include_str!(\"../assets/stylesheet.json\")")
+        );
+
+        let sheet = parse_css(
+            ".pill { display: flex; backdrop-filter: blur(6px); font-variant-numeric: tabular-nums; touch-action: pan-x; }",
+        );
+        let json = emit_styles_json(&sheet)
+            .expect("serialize")
+            .expect("non-empty json");
+        assert!(!json.contains('\n'), "expected compact single-line json");
+        assert!(!json.contains("\"width\""), "omitted None fields: {json}");
+        assert!(!json.contains("\"padding\""), "omitted empty Edges: {json}");
+        assert!(
+            !json.contains("\"border_widths\""),
+            "omitted empty BorderWidths: {json}"
+        );
+        assert!(
+            !json.contains("\"border_radii\""),
+            "omitted empty BorderRadii: {json}"
+        );
+        assert!(
+            !json.contains("\"transform\""),
+            "omitted empty Transform2D: {json}"
+        );
+        assert!(!json.contains("\"tags\""), "omitted empty tags: {json}");
+        assert!(!json.contains("\"ids\""), "omitted empty ids: {json}");
+        assert!(!json.contains("\"rules\""), "omitted empty rules: {json}");
+        assert!(
+            !json.contains("\"warnings\""),
+            "omitted empty warnings: {json}"
+        );
+        assert!(json.contains("\"backdrop_blur\":6.0"));
+        assert!(json.contains("\"font_variant_numeric\":\"TabularNums\""));
+        assert!(json.contains("\"touch_action\":\"PanX\""));
+
+        let roundtrip: CssStylesheet = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtrip, sheet);
+
+        let rs = emit_styles_rs(&sheet).expect("emit_styles_rs");
+        assert!(rs.contains(&json));
+        assert!(!rs.contains("\n    \"classes\""));
+    }
+
+    #[test]
+    fn emits_new_style_fields_and_dynamic_fields() {
+        let style = NativeStyle {
+            backdrop_blur: Some(8.0),
+            font_variant_numeric: Some(FontVariantNumeric::TabularNums),
+            touch_action: Some(TouchAction::Manipulation),
+            ..NativeStyle::default()
+        };
+        let expr = emit_style_expr(&style);
+        assert!(expr.contains("backdrop_blur: Some(8.0_f32)"));
+        assert!(expr.contains("font_variant_numeric: Some(FontVariantNumeric::TabularNums)"));
+        assert!(expr.contains("touch_action: Some(TouchAction::Manipulation)"));
+
+        assert!(dynamic_style_field_expects_number("backdropBlur"));
+        assert!(
+            dynamic_style_field("backdropBlur", "val")
+                .unwrap()
+                .contains("backdrop_blur: Some((val) as f32)")
+        );
+        assert!(
+            dynamic_style_field("backdropFilter", "val")
+                .unwrap()
+                .contains("backdrop_blur:")
+        );
+        assert!(
+            dynamic_style_field("fontVariantNumeric", "val")
+                .unwrap()
+                .contains("FontVariantNumeric::TabularNums")
+        );
+        assert!(
+            dynamic_style_field("touchAction", "val")
+                .unwrap()
+                .contains("TouchAction::PanX")
+        );
+    }
 }

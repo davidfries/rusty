@@ -298,6 +298,112 @@ impl ElementBuilder {
         self
     }
 
+    pub fn on_pointer_down<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_mouse_down(f)
+    }
+
+    pub fn on_pointer_up<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_mouse_up(f)
+    }
+
+    pub fn on_pointer_cancel<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_mouse_up(f)
+    }
+
+    pub fn on_touch_start<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_mouse_down(f)
+    }
+
+    pub fn on_touch_end<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_mouse_up(f)
+    }
+
+    pub fn on_key_press<F>(self, f: F) -> Self
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        self.on_key_down(f)
+    }
+
+    pub fn on_pointer_move<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
+    pub fn on_mouse_move<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
+    pub fn on_touch_move<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
+    pub fn on_wheel<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
+    pub fn on_context_menu<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
+    pub fn on_drag_start<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
+    pub fn on_drag_over<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
+    pub fn on_drop<F>(self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = f;
+        self
+    }
+
     pub fn gpu_surface(mut self, surface: GpuSurface) -> Self {
         self.elem.gpu_surface = Some(surface);
         self

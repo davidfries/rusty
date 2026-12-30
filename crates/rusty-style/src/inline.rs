@@ -1,4 +1,6 @@
-use crate::css::apply_css_property;
+use std::collections::BTreeMap;
+
+use crate::css::{apply_css_property, resolve_css_vars};
 use crate::types::NativeStyle;
 
 /// Parse React inline style entries (camelCase keys, bare numeric lengths in px).
@@ -15,6 +17,45 @@ pub fn parse_inline_style(entries: &[(String, String)]) -> (NativeStyle, Vec<Str
                 "unsupported inline style property or value: {}: {}",
                 raw_key.trim(),
                 raw_val.trim()
+            ));
+        }
+    }
+
+    (style, warnings)
+}
+
+/// Parse React inline style entries while resolving CSS custom properties (`var(--...)`).
+/// Custom property declarations (`--*`) in `entries` are collected first without warning
+/// and override entries from `vars`.
+pub fn parse_inline_style_with_vars(
+    entries: &[(String, String)],
+    vars: &BTreeMap<String, String>,
+) -> (NativeStyle, Vec<String>) {
+    let mut merged_vars = vars.clone();
+    for (raw_key, raw_val) in entries {
+        let key = raw_key.trim();
+        if key.starts_with("--") {
+            merged_vars.insert(key.to_string(), raw_val.trim().to_string());
+        }
+    }
+
+    let mut style = NativeStyle::new();
+    let mut warnings = Vec::new();
+
+    for (raw_key, raw_val) in entries {
+        let key = raw_key.trim();
+        if key.starts_with("--") {
+            continue;
+        }
+        let kebab = camel_to_kebab(key);
+        let raw_trimmed = raw_val.trim();
+        let resolved = resolve_css_vars(raw_trimmed, &merged_vars, 0);
+        let val = normalize_inline_value(&kebab, resolved.trim());
+
+        if !apply_css_property(&mut style, &kebab, &val) {
+            warnings.push(format!(
+                "unsupported inline style property or value: {}: {}",
+                key, raw_trimmed
             ));
         }
     }

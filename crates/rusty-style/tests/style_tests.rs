@@ -1,10 +1,11 @@
 use rusty_style::{
     AlignItems, AlignSelf, BorderRadii, BorderStyle, BorderWidths, BoxShadow, Breakpoint, Color,
     CssCombinator, CssRule, CssSelectorPart, Cursor, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, FontFamily, FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient,
-    NativeStyle, ObjectFit, Overflow, PointerEvents, Position, PseudoSelector, RadialGradient,
-    TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace, apply_css_property,
-    default_tag_style, parse_color, parse_css, parse_dimension, parse_inline_style,
+    FlexWrap, FontFamily, FontVariantNumeric, FontWeight, GradientStop, GridTrack, JustifyContent,
+    LinearGradient, NativeStyle, ObjectFit, Overflow, PointerEvents, Position, PseudoSelector,
+    RadialGradient, TextAlign, TextTransform, TouchAction, Transform2D, Visibility, WhiteSpace,
+    apply_css_property, default_tag_style, extract_css_variables, parse_color, parse_css,
+    parse_css_with_vars, parse_dimension, parse_inline_style, parse_inline_style_with_vars,
     parse_tailwind_class, parse_tailwind_classes, resolve_element_style,
     resolve_element_style_with_id, tailwind_color,
 };
@@ -253,8 +254,9 @@ fn parses_css_stylesheet_with_comments_hover_ids_and_warnings() {
             padding: 8px 16px;
             background-color: #2563eb;
             color: white;
-            /* unsupported property */
             backdrop-filter: blur(4px);
+            /* unsupported property */
+            writing-mode: vertical-rl;
         }
 
         button {
@@ -279,6 +281,7 @@ fn parses_css_stylesheet_with_comments_hover_ids_and_warnings() {
     let btn = sheet.classes.get("btn").expect("btn class");
     assert_eq!(btn.display, Some(Display::Flex));
     assert_eq!(btn.background_color, Some(Color::rgb(37, 99, 235)));
+    assert_eq!(btn.backdrop_blur, Some(4.0));
     assert_eq!(
         btn.padding,
         Edges::xy(Dimension::Px(16.0), Dimension::Px(8.0))
@@ -308,7 +311,7 @@ fn parses_css_stylesheet_with_comments_hover_ids_and_warnings() {
     );
 
     assert_eq!(sheet.warnings.len(), 1);
-    assert!(sheet.warnings[0].contains("backdrop-filter"));
+    assert!(sheet.warnings[0].contains("writing-mode"));
     assert_eq!(sheet.rules.len(), 1);
     assert_eq!(
         sheet.rules[0].segments,
@@ -1395,4 +1398,235 @@ fn provides_rich_html_element_default_styles() {
     assert_eq!(select.border_width, Some(1.0));
     assert_eq!(select.border_radius, Some(6.0));
     assert_eq!(select.cursor, Some(Cursor::Pointer));
+}
+
+#[test]
+fn parses_color_mix_oklch_oklab_color_srgb_and_currentcolor() {
+    assert_eq!(
+        parse_color("color-mix(in srgb, #ff0000 50%, #0000ff 50%)"),
+        Some(Color::rgb(128, 0, 128))
+    );
+    assert_eq!(
+        parse_color("color-mix(in srgb, red 40%, transparent)"),
+        Some(Color::rgba(255, 0, 0, 102))
+    );
+    assert_eq!(
+        parse_color("color-mix(in srgb, 20% #ff0000, transparent 20%)"),
+        Some(Color::rgba(255, 0, 0, 51))
+    );
+    assert_eq!(
+        parse_color("color-mix(in srgb, color-mix(in srgb, #ff0000, #0000ff), #00ff00 50%)"),
+        Some(Color::rgb(64, 128, 64))
+    );
+    assert_eq!(
+        parse_color("color-mix(in srgb, currentColor 50%, transparent)"),
+        Some(Color::rgba(0, 0, 0, 128))
+    );
+    assert_eq!(parse_color("currentColor"), Some(Color::BLACK));
+    assert_eq!(parse_color("oklch(1 0 0)"), Some(Color::WHITE));
+    assert_eq!(parse_color("oklch(0 0 0)"), Some(Color::BLACK));
+    assert!(parse_color("oklch(70% 0.15 200deg / 50%)").is_some_and(|c| c.a == 128));
+    assert_eq!(parse_color("oklab(1 0 0)"), Some(Color::WHITE));
+    assert!(parse_color("oklab(0.6 -0.1 0.1 / 0.25)").is_some_and(|c| c.a == 64));
+    assert_eq!(
+        parse_color("color(srgb 1 0 0 / 0.5)"),
+        Some(Color::rgba(255, 0, 0, 128))
+    );
+    assert_eq!(
+        parse_color("color(srgb 0% 100% 50%)"),
+        Some(Color::rgb(0, 255, 128))
+    );
+}
+
+#[test]
+fn parses_min_max_clamp_nested_calc_and_percent_border_radius() {
+    assert_eq!(
+        parse_dimension("min(200px, 120px, 400px)"),
+        Some(Dimension::Px(120.0))
+    );
+    assert_eq!(
+        parse_dimension("max(200px, 120px, 400px)"),
+        Some(Dimension::Px(400.0))
+    );
+    assert_eq!(
+        parse_dimension("clamp(12px, 18px, 24px)"),
+        Some(Dimension::Px(18.0))
+    );
+    assert_eq!(
+        parse_dimension("min(100%, 480px)"),
+        Some(Dimension::Px(480.0))
+    );
+    assert_eq!(
+        parse_dimension("max(100%, 480px)"),
+        Some(Dimension::Percent(100.0))
+    );
+    assert_eq!(
+        parse_dimension("clamp(12px, 2vw, 24px)"),
+        Some(Dimension::Px(24.0))
+    );
+    assert_eq!(
+        parse_dimension("calc(100vh - 64px)"),
+        Some(Dimension::Vh(100.0))
+    );
+    assert_eq!(
+        parse_dimension("calc(100% - 2rem)"),
+        Some(Dimension::Percent(100.0))
+    );
+    assert_eq!(
+        parse_dimension("calc(100vw - 20px)"),
+        Some(Dimension::Vw(100.0))
+    );
+    assert_eq!(
+        parse_dimension("calc(min(100%, 480px) - 2rem)"),
+        Some(Dimension::Px(448.0))
+    );
+    assert_eq!(
+        parse_dimension("calc(10px * 2 / 4)"),
+        Some(Dimension::Px(5.0))
+    );
+
+    let mut s = NativeStyle::new();
+    assert!(apply_css_property(
+        &mut s,
+        "font-size",
+        "clamp(12px, 2vw, 24px)"
+    ));
+    assert_eq!(s.font_size, Some(24.0));
+    assert!(apply_css_property(&mut s, "border-radius", "50%"));
+    assert_eq!(s.border_radius, Some(9999.0));
+    assert!(apply_css_property(&mut s, "border-top-left-radius", "25%"));
+    assert_eq!(s.border_radii.top_left, Some(25.0));
+}
+
+#[test]
+fn parses_modern_css_properties_and_tailwind_utilities() {
+    let mut s = NativeStyle::new();
+    assert!(apply_css_property(
+        &mut s,
+        "-webkit-backdrop-filter",
+        "blur(10px) saturate(180%)"
+    ));
+    assert_eq!(s.backdrop_blur, Some(10.0));
+    assert!(apply_css_property(&mut s, "backdrop-filter", "none"));
+    assert_eq!(s.backdrop_blur, Some(0.0));
+    assert!(apply_css_property(
+        &mut s,
+        "font-variant-numeric",
+        "lining-nums tabular-nums"
+    ));
+    assert_eq!(
+        s.font_variant_numeric,
+        Some(FontVariantNumeric::TabularNums)
+    );
+    assert!(apply_css_property(&mut s, "touch-action", "manipulation"));
+    assert_eq!(s.touch_action, Some(TouchAction::Manipulation));
+
+    for (prop, val) in [
+        ("overscroll-behavior", "contain"),
+        ("isolation", "isolate"),
+        ("contain", "layout style"),
+        ("content-visibility", "auto"),
+        ("filter", "brightness(1.1)"),
+        ("mix-blend-mode", "multiply"),
+        ("accent-color", "#3b82f6"),
+        ("caret-color", "auto"),
+        ("scrollbar-width", "thin"),
+        ("scrollbar-color", "gray black"),
+        ("scrollbar-gutter", "stable"),
+        ("text-wrap", "balance"),
+        ("word-break", "break-word"),
+        ("overflow-wrap", "anywhere"),
+        ("hyphens", "auto"),
+        ("tab-size", "4"),
+        ("-webkit-font-smoothing", "antialiased"),
+        ("-moz-osx-font-smoothing", "grayscale"),
+        ("text-rendering", "optimizeLegibility"),
+        ("font-feature-settings", "\"tnum\""),
+        ("vertical-align", "middle"),
+        ("list-style", "none"),
+        ("border-collapse", "collapse"),
+        ("table-layout", "fixed"),
+        ("flex-flow", "row wrap"),
+        ("place-content", "center"),
+        ("place-self", "center"),
+        ("grid-auto-flow", "column"),
+        ("inset-inline", "0"),
+        ("padding-inline", "12px"),
+        ("margin-block", "8px"),
+        ("inline-size", "100%"),
+        ("block-size", "auto"),
+        ("outline-style", "solid"),
+        ("fill", "currentColor"),
+        ("stroke", "currentColor"),
+        ("stroke-width", "2"),
+        ("background-size", "cover"),
+        ("background-position", "center"),
+        ("background-repeat", "no-repeat"),
+        ("-webkit-background-clip", "text"),
+    ] {
+        assert!(
+            apply_css_property(&mut s, prop, val),
+            "expected {prop}: {val} to be accepted"
+        );
+    }
+    assert!(!apply_css_property(&mut s, "writing-mode", "vertical-rl"));
+
+    let (tw, unknown) = parse_tailwind_classes(
+        "tabular-nums normal-nums proportional-nums slashed-zero \
+         touch-auto touch-none touch-pan-x touch-pan-y touch-manipulation touch-pinch-zoom \
+         backdrop-blur backdrop-blur-sm backdrop-blur-xl backdrop-blur-[10px]",
+    );
+    assert!(unknown.is_empty(), "unexpected unknown: {unknown:?}");
+    assert_eq!(
+        tw.font_variant_numeric,
+        Some(FontVariantNumeric::SlashedZero)
+    );
+    assert_eq!(tw.touch_action, Some(TouchAction::PinchZoom));
+    assert_eq!(tw.backdrop_blur, Some(10.0));
+    assert_eq!(
+        parse_tailwind_class("backdrop-blur-md").and_then(|st| st.backdrop_blur),
+        Some(12.0)
+    );
+    assert_eq!(
+        parse_tailwind_class("backdrop-blur-none").and_then(|st| st.backdrop_blur),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn resolves_cross_file_and_inline_css_variables() {
+    let vars = extract_css_variables(":root { --accent: #3b82f6; --blur: 8px; }");
+    let sheet = parse_css_with_vars(
+        r#"
+        .chip {
+            color: var(--accent);
+            backdrop-filter: blur(var(--blur));
+            background-color: var(--runtime-bg);
+            border-color: var(--missing, #10b981);
+            writing-mode: var(--wm);
+        }
+        "#,
+        &vars,
+    );
+    let chip = sheet.classes.get("chip").expect("chip class");
+    assert_eq!(chip.color, Some(Color::rgb(59, 130, 246)));
+    assert_eq!(chip.backdrop_blur, Some(8.0));
+    assert_eq!(chip.border_color, Some(Color::rgb(16, 185, 129)));
+    assert_eq!(sheet.warnings.len(), 1);
+    assert!(sheet.warnings[0].contains("writing-mode"));
+
+    let (inline_style, inline_warnings) = parse_inline_style_with_vars(
+        &entries(&[
+            ("--local", "#ef4444"),
+            ("color", "var(--local)"),
+            ("borderColor", "var(--accent)"),
+            ("backgroundColor", "var(--dynamic-token)"),
+            ("padding", "var(--pad, 12px)"),
+        ]),
+        &vars,
+    );
+    assert!(inline_warnings.is_empty(), "warnings: {inline_warnings:?}");
+    assert_eq!(inline_style.color, Some(Color::rgb(239, 68, 68)));
+    assert_eq!(inline_style.border_color, Some(Color::rgb(59, 130, 246)));
+    assert_eq!(inline_style.padding, Edges::all(Dimension::Px(12.0)));
 }

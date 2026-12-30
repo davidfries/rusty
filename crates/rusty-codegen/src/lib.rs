@@ -1,5 +1,6 @@
 mod emit_component;
 mod emit_expr;
+mod emit_modules;
 mod emit_style;
 mod emit_types;
 mod emit_view;
@@ -13,11 +14,12 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use rusty_ir::{AppIR, ShaderAssetIR};
 
-pub use emit_style::emit_style_expr;
+pub use emit_style::{emit_style_expr, emit_styles_rs};
 
 use emit_component::{emit_component_file, emit_components_mod, emit_contexts_rs, emit_helpers_rs};
 use emit_expr::CodegenCtx;
-use emit_style::emit_styles_rs;
+use emit_modules::generate_module_files;
+use emit_style::{emit_styles_json, emit_styles_rs_from_asset};
 use emit_types::emit_types_rs;
 use report::emit_porting_report;
 use util::{
@@ -125,6 +127,39 @@ impl GeneratedProject {
                         .with_context(|| format!("removing stale file {}", path.display()))?;
                 }
             }
+            if keep.is_empty()
+                && fs::read_dir(&components_dir)
+                    .with_context(|| format!("reading directory {}", components_dir.display()))?
+                    .next()
+                    .is_none()
+            {
+                fs::remove_dir(&components_dir).with_context(|| {
+                    format!("removing empty directory {}", components_dir.display())
+                })?;
+            }
+        }
+
+        let modules_dir = out_dir.join("src/modules");
+        if modules_dir.is_dir() {
+            let keep_modules: HashSet<PathBuf> = self
+                .files
+                .iter()
+                .filter_map(|f| {
+                    let path = Path::new(&f.relative_path);
+                    path.strip_prefix("src/modules").ok().map(Path::to_path_buf)
+                })
+                .collect();
+            prune_dir_rs(&modules_dir, Path::new(""), &keep_modules)?;
+            if keep_modules.is_empty()
+                && fs::read_dir(&modules_dir)
+                    .with_context(|| format!("reading directory {}", modules_dir.display()))?
+                    .next()
+                    .is_none()
+            {
+                fs::remove_dir(&modules_dir).with_context(|| {
+                    format!("removing empty directory {}", modules_dir.display())
+                })?;
+            }
         }
 
         let keep_src: HashSet<&str> = self
@@ -148,34 +183,74 @@ impl GeneratedProject {
                 }
             }
         }
+
+        let has_stylesheet_json = self
+            .files
+            .iter()
+            .any(|f| Path::new(&f.relative_path) == Path::new("assets/stylesheet.json"));
+        if !has_stylesheet_json {
+            let stale_sheet = out_dir.join("assets/stylesheet.json");
+            if stale_sheet.is_file() {
+                fs::remove_file(&stale_sheet)
+                    .with_context(|| format!("removing stale file {}", stale_sheet.display()))?;
+            }
+        }
         Ok(())
     }
 }
 
+fn prune_dir_rs(dir: &Path, rel_dir: &Path, keep: &HashSet<PathBuf>) -> anyhow::Result<()> {
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading entry in {}", dir.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let rel_path = rel_dir.join(&name);
+        if path.is_dir() {
+            prune_dir_rs(&path, &rel_path, keep)?;
+            if fs::read_dir(&path)
+                .with_context(|| format!("reading directory {}", path.display()))?
+                .next()
+                .is_none()
+            {
+                fs::remove_dir(&path)
+                    .with_context(|| format!("removing empty directory {}", path.display()))?;
+            }
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && !keep.contains(&rel_path)
+        {
+            fs::remove_file(&path)
+                .with_context(|| format!("removing stale file {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Generate a standalone native Rust crate targeting `rusty-runtime` from an [`AppIR`].
 pub fn generate_project(app: &AppIR, opts: &CodegenOptions) -> anyhow::Result<GeneratedProject> {
-    let ctx = CodegenCtx::from_app(app);
     let crate_name = sanitize_crate_name(&app.name);
     let crate_id = crate_ident(&crate_name);
 
-    let mut files = vec![
-        GeneratedFile {
-            relative_path: "Cargo.toml".to_string(),
-            content: emit_cargo_toml(&crate_name, opts),
-        },
-        GeneratedFile {
-            relative_path: "src/types.rs".to_string(),
-            content: emit_types_rs(app, &ctx),
-        },
-        GeneratedFile {
-            relative_path: "src/styles.rs".to_string(),
-            content: emit_styles_rs(&app.stylesheet)?,
-        },
-        GeneratedFile {
-            relative_path: "src/components/mod.rs".to_string(),
-            content: emit_components_mod(app),
-        },
-    ];
+    let styles_json = emit_styles_json(&app.stylesheet)?;
+    let has_styles_asset = styles_json.is_some();
+
+    let mut files = vec![GeneratedFile {
+        relative_path: "Cargo.toml".to_string(),
+        content: emit_cargo_toml(&crate_name, opts),
+    }];
+
+    if let Some(json) = styles_json {
+        files.push(GeneratedFile {
+            relative_path: "assets/stylesheet.json".to_string(),
+            content: json,
+        });
+    }
+    files.push(GeneratedFile {
+        relative_path: "src/styles.rs".to_string(),
+        content: emit_styles_rs_from_asset(has_styles_asset),
+    });
 
     if !app.shaders.is_empty() {
         files.push(GeneratedFile {
@@ -183,31 +258,48 @@ pub fn generate_project(app: &AppIR, opts: &CodegenOptions) -> anyhow::Result<Ge
             content: emit_shaders_rs(&app.shaders),
         });
     }
-    if !app.helpers.is_empty() {
+
+    if app.modules.is_empty() {
+        let ctx = CodegenCtx::from_app(app);
         files.push(GeneratedFile {
-            relative_path: "src/helpers.rs".to_string(),
-            content: emit_helpers_rs(app, &ctx),
+            relative_path: "src/types.rs".to_string(),
+            content: emit_types_rs(app, &ctx),
         });
-    }
-    if !app.contexts.is_empty() {
         files.push(GeneratedFile {
-            relative_path: "src/contexts.rs".to_string(),
-            content: emit_contexts_rs(app, &ctx),
+            relative_path: "src/components/mod.rs".to_string(),
+            content: emit_components_mod(app),
+        });
+        if !app.helpers.is_empty() {
+            files.push(GeneratedFile {
+                relative_path: "src/helpers.rs".to_string(),
+                content: emit_helpers_rs(app, &ctx),
+            });
+        }
+        if !app.contexts.is_empty() {
+            files.push(GeneratedFile {
+                relative_path: "src/contexts.rs".to_string(),
+                content: emit_contexts_rs(app, &ctx),
+            });
+        }
+        for comp in &app.components {
+            let fn_name = component_fn_name(&comp.name);
+            files.push(GeneratedFile {
+                relative_path: format!("src/components/{fn_name}.rs"),
+                content: emit_component_file(comp, &ctx),
+            });
+        }
+        files.push(GeneratedFile {
+            relative_path: "src/lib.rs".to_string(),
+            content: emit_lib_rs(app, &ctx, opts),
+        });
+    } else {
+        let root_call = generate_module_files(app, &mut files);
+        files.push(GeneratedFile {
+            relative_path: "src/lib.rs".to_string(),
+            content: emit_lib_rs_module_mode(app, &root_call, opts),
         });
     }
 
-    for comp in &app.components {
-        let fn_name = component_fn_name(&comp.name);
-        files.push(GeneratedFile {
-            relative_path: format!("src/components/{fn_name}.rs"),
-            content: emit_component_file(comp, &ctx),
-        });
-    }
-
-    files.push(GeneratedFile {
-        relative_path: "src/lib.rs".to_string(),
-        content: emit_lib_rs(app, &ctx, opts),
-    });
     files.push(GeneratedFile {
         relative_path: "src/main.rs".to_string(),
         content: emit_main_rs(&crate_id),
@@ -287,6 +379,19 @@ fn emit_lib_rs(app: &AppIR, ctx: &CodegenCtx, opts: &CodegenOptions) -> String {
 
     format!(
         "#![allow(dead_code, unused_imports, unused_mut, unused_parens, unused_variables)]\n\npub mod components;\n{contexts_mod}{helpers_mod}{shaders_mod}pub mod styles;\npub mod types;\n\nuse rusty_runtime::prelude::*;\n\npub fn build_app_config() -> AppConfig {{\n    AppConfig {{\n        title: \"{title}\".to_string(),\n        width: {},\n        height: {},\n        stylesheet: styles::app_stylesheet(),\n    }}\n}}\n\npub fn root_view(cx: &mut Cx) -> VNode {{\n    {root_call}\n}}\n",
+        opts.window_width, opts.window_height
+    )
+}
+
+fn emit_lib_rs_module_mode(app: &AppIR, root_call: &str, opts: &CodegenOptions) -> String {
+    let title = escape_rust_string(&app.title);
+    let shaders_mod = if app.shaders.is_empty() {
+        ""
+    } else {
+        "pub mod shaders;\n"
+    };
+    format!(
+        "#![allow(dead_code, unused_imports, unused_mut, unused_parens, unused_variables)]\n\npub mod modules;\n{shaders_mod}pub mod styles;\npub mod types;\n\nuse rusty_runtime::prelude::*;\n\npub fn build_app_config() -> AppConfig {{\n    AppConfig {{\n        title: \"{title}\".to_string(),\n        width: {},\n        height: {},\n        stylesheet: styles::app_stylesheet(),\n    }}\n}}\n\npub fn root_view(cx: &mut Cx) -> VNode {{\n    {root_call}\n}}\n",
         opts.window_width, opts.window_height
     )
 }

@@ -21,6 +21,59 @@ pub struct AssetIR {
     pub source_path: String,
 }
 
+/// Single specifier inside a [`ModuleImportIR`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSpecIR {
+    pub imported: String,
+    pub local: String,
+    #[serde(default)]
+    pub is_type: bool,
+}
+
+/// Import declaration recorded in a [`ModuleIR`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleImportIR {
+    pub source: String,
+    pub resolved_module: Option<String>,
+    pub specifiers: Vec<ImportSpecIR>,
+}
+
+/// Re-export declaration recorded in a [`ModuleIR`].
+/// An empty `specifiers` list represents `export * from "..."`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleReExportIR {
+    pub source: String,
+    pub resolved_module: Option<String>,
+    pub specifiers: Vec<(String, String)>,
+}
+
+/// Per-file module graph IR preserving module-private declarations without cross-file collisions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModuleIR {
+    pub source_path: String,
+    pub mod_path: Vec<String>,
+    #[serde(default)]
+    pub imports: Vec<ModuleImportIR>,
+    #[serde(default)]
+    pub re_exports: Vec<ModuleReExportIR>,
+    #[serde(default)]
+    pub default_export: Option<String>,
+    #[serde(default)]
+    pub named_exports: Vec<String>,
+    #[serde(default)]
+    pub types: Vec<TypeDef>,
+    #[serde(default)]
+    pub classes: Vec<ClassDefIR>,
+    #[serde(default)]
+    pub constants: Vec<LocalBindingIR>,
+    #[serde(default)]
+    pub helpers: Vec<HelperFnIR>,
+    #[serde(default)]
+    pub contexts: Vec<ContextDefIR>,
+    #[serde(default)]
+    pub components: Vec<ComponentIR>,
+}
+
 /// Complete typed IR for a React/TypeScript application ready for Rust codegen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppIR {
@@ -30,6 +83,8 @@ pub struct AppIR {
     pub root_component: String,
     pub source_files: Vec<String>,
     pub types: Vec<TypeDef>,
+    #[serde(default)]
+    pub classes: Vec<ClassDefIR>,
     pub constants: Vec<LocalBindingIR>,
     #[serde(default)]
     pub helpers: Vec<HelperFnIR>,
@@ -41,6 +96,8 @@ pub struct AppIR {
     pub assets: Vec<AssetIR>,
     pub components: Vec<ComponentIR>,
     pub routes: Vec<RouteIR>,
+    #[serde(default)]
+    pub modules: Vec<ModuleIR>,
     pub stylesheet: CssStylesheet,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -174,6 +231,7 @@ mod tests {
                             catch_body: vec![StmtIR::NativeRust(
                                 "tracing::error!(\"failed\");".to_string(),
                             )],
+                            finally_body: vec![],
                         },
                     ],
                     deps: Some(vec![]),
@@ -193,7 +251,9 @@ mod tests {
                 params: vec![ParamIR {
                     name: "e".to_string(),
                     ty: Some(TypeIR::Any),
+                    default_value: None,
                 }],
+                return_type: None,
                 body: vec![
                     StmtIR::PreventDefault,
                     StmtIR::If {
@@ -259,6 +319,7 @@ mod tests {
                                             params: vec![ParamIR {
                                                 name: "e".to_string(),
                                                 ty: None,
+                                                default_value: None,
                                             }],
                                             body: ArrowBody::Expr(Box::new(ExprIR::Call {
                                                 callee: Box::new(ExprIR::Ident(
@@ -279,6 +340,7 @@ mod tests {
                                             object: Box::new(ExprIR::Ident("item".to_string())),
                                             property: "id".to_string(),
                                         }),
+                                        item_stmts: vec![],
                                         item_view: Box::new(ViewNodeIR::ComponentCall {
                                             name: "TodoRow".to_string(),
                                             props: vec![(
@@ -362,6 +424,7 @@ mod tests {
                 "src/Header.tsx".to_string(),
             ],
             types: vec![todo_type, status_enum, alias],
+            classes: vec![],
             constants: vec![],
             helpers: vec![],
             contexts: vec![],
@@ -372,6 +435,7 @@ mod tests {
                 path: "/".to_string(),
                 component: "App".to_string(),
             }],
+            modules: vec![],
             stylesheet,
             diagnostics: vec![
                 Diagnostic::warning("W001", "Dynamic style fallback")
@@ -404,6 +468,7 @@ mod tests {
             params: vec![ParamIR {
                 name: "n".to_string(),
                 ty: Some(TypeIR::Number),
+                default_value: None,
             }],
             return_type: Some(TypeIR::String),
             body: vec![
@@ -659,6 +724,7 @@ mod tests {
             params: vec![ParamIR {
                 name: "initial".to_string(),
                 ty: Some(TypeIR::Number),
+                default_value: None,
             }],
             return_type: Some(TypeIR::Number),
             body: vec![StmtIR::Return(Some(ExprIR::Ident("initial".to_string())))],
@@ -727,6 +793,142 @@ mod tests {
 
         let json = serde_json::to_string_pretty(&app).expect("serialize wave_b AppIR");
         let decoded: AppIR = serde_json::from_str(&json).expect("deserialize wave_b AppIR");
+        assert_eq!(app, decoded);
+    }
+
+    #[test]
+    fn wave2_module_graph_and_new_expr_event_variants_serde_roundtrip() {
+        let mut app = sample_app();
+        app.classes.push(ClassDefIR {
+            name: "Derived".to_string(),
+            exported: true,
+            super_class: Some("Base".to_string()),
+            fields: vec![],
+            constructor_params: vec![],
+            constructor_body: vec![StmtIR::Expr(ExprIR::SuperCall(vec![ExprIR::NumberLit(
+                1.0,
+            )]))],
+            methods: vec![ClassMethodIR {
+                name: "read".to_string(),
+                params: vec![],
+                return_type: None,
+                body: vec![StmtIR::Return(Some(ExprIR::SuperMember(
+                    "value".to_string(),
+                )))],
+                is_async: false,
+            }],
+        });
+        app.modules.push(ModuleIR {
+            source_path: "src/utils/math.ts".to_string(),
+            mod_path: vec!["utils".to_string(), "math".to_string()],
+            imports: vec![ModuleImportIR {
+                source: "./base".to_string(),
+                resolved_module: Some("src/utils/base.ts".to_string()),
+                specifiers: vec![
+                    ImportSpecIR {
+                        imported: "Base".to_string(),
+                        local: "Base".to_string(),
+                        is_type: false,
+                    },
+                    ImportSpecIR {
+                        imported: "Cfg".to_string(),
+                        local: "Cfg".to_string(),
+                        is_type: true,
+                    },
+                ],
+            }],
+            re_exports: vec![ModuleReExportIR {
+                source: "./extra".to_string(),
+                resolved_module: Some("src/utils/extra.ts".to_string()),
+                specifiers: vec![],
+            }],
+            default_export: Some("Derived".to_string()),
+            named_exports: vec!["Derived".to_string()],
+            types: vec![],
+            classes: app.classes.clone(),
+            constants: vec![
+                LocalBindingIR {
+                    name: "re".to_string(),
+                    ty: None,
+                    init: ExprIR::RegExpLit {
+                        pattern: r"^\d+$".to_string(),
+                        flags: "gi".to_string(),
+                    },
+                },
+                LocalBindingIR {
+                    name: "meta".to_string(),
+                    ty: None,
+                    init: ExprIR::ImportMeta,
+                },
+                LocalBindingIR {
+                    name: "upd".to_string(),
+                    ty: None,
+                    init: ExprIR::Update {
+                        target: Box::new(ExprIR::Ident("i".to_string())),
+                        op: UpdateOp::Inc,
+                        prefix: false,
+                    },
+                },
+                LocalBindingIR {
+                    name: "del".to_string(),
+                    ty: None,
+                    init: ExprIR::Delete(Box::new(ExprIR::Index {
+                        object: Box::new(ExprIR::Ident("obj".to_string())),
+                        index: Box::new(ExprIR::StringLit("k".to_string())),
+                    })),
+                },
+                LocalBindingIR {
+                    name: "asg".to_string(),
+                    ty: None,
+                    init: ExprIR::Assign {
+                        target: Box::new(ExprIR::Ident("m".to_string())),
+                        op: AssignOp::Assign,
+                        value: Box::new(ExprIR::NullLit),
+                    },
+                },
+            ],
+            helpers: vec![],
+            contexts: vec![],
+            components: vec![],
+        });
+        let all_new_events = [
+            EventKind::PointerDown,
+            EventKind::PointerUp,
+            EventKind::PointerMove,
+            EventKind::PointerCancel,
+            EventKind::MouseMove,
+            EventKind::Wheel,
+            EventKind::ContextMenu,
+            EventKind::DragStart,
+            EventKind::DragOver,
+            EventKind::Drop,
+            EventKind::TouchStart,
+            EventKind::TouchMove,
+            EventKind::TouchEnd,
+            EventKind::KeyPress,
+        ];
+        app.components[0].body = ViewNodeIR::Element(ElementNode {
+            tag: "div".to_string(),
+            style: NativeStyle::default(),
+            static_class: None,
+            dynamic_class: None,
+            dynamic_style: vec![],
+            id_attr: None,
+            key: None,
+            attrs: vec![],
+            events: all_new_events
+                .into_iter()
+                .map(|event| EventBinding {
+                    event,
+                    handler: ExprIR::Ident("h".to_string()),
+                })
+                .collect(),
+            children: vec![],
+        });
+
+        let json = serde_json::to_string_pretty(&app).expect("serialize wave2 module graph AppIR");
+        let decoded: AppIR =
+            serde_json::from_str(&json).expect("deserialize wave2 module graph AppIR");
         assert_eq!(app, decoded);
     }
 }

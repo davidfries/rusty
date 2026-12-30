@@ -78,6 +78,20 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         self
     }
 
+    fn make_expr_lowerer(&mut self) -> ExprLowerer<'a, '_> {
+        let mut lowerer = ExprLowerer::new(self.source_file, self.diagnostics);
+        if let Some(s) = self.shader_imports {
+            lowerer = lowerer.with_shader_imports(s);
+        }
+        if let Some(c) = self.css_modules {
+            lowerer = lowerer.with_css_modules(c);
+        }
+        if let Some(a) = self.asset_imports {
+            lowerer = lowerer.with_asset_imports(a);
+        }
+        lowerer
+    }
+
     /// Lower an expression known to represent a JSX view (e.g. a component's return expression).
     pub fn lower_view_expr(&mut self, expr: &Expression<'a>) -> ViewNodeIR {
         let expr = unwrap_expr(expr);
@@ -133,6 +147,8 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             Expression::CallExpression(call) => {
                 if let Some(list_node) = self.try_lower_map_call(call) {
                     list_node
+                } else if let Some(block_node) = self.try_lower_jsx_iife(call) {
+                    block_node
                 } else {
                     ViewNodeIR::ExprText(self.lower_expr(expr))
                 }
@@ -393,7 +409,10 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             if static_inline.is_empty() {
                 NativeStyle::default()
             } else {
-                let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
+                let (inline_style, warnings) = rusty_style::parse_inline_style_with_vars(
+                    &static_inline,
+                    &self.stylesheet.variables,
+                );
                 self.emit_style_warnings(warnings, class_span);
                 inline_style
             }
@@ -410,7 +429,10 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         };
 
         let active_style = if !active_inline.is_empty() {
-            let (st, warnings) = rusty_style::parse_inline_style(&active_inline);
+            let (st, warnings) = rusty_style::parse_inline_style_with_vars(
+                &active_inline,
+                &self.stylesheet.variables,
+            );
             self.emit_style_warnings(warnings, class_span);
             Some(st)
         } else {
@@ -479,7 +501,10 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             if static_inline.is_empty() {
                 NativeStyle::default()
             } else {
-                let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
+                let (inline_style, warnings) = rusty_style::parse_inline_style_with_vars(
+                    &static_inline,
+                    &self.stylesheet.variables,
+                );
                 self.emit_style_warnings(warnings, class_span);
                 inline_style
             }
@@ -1216,7 +1241,10 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
 
             if let Some(event_kind) = match_event_kind(&attr_name) {
                 if let Some(val) = &a.value {
-                    let handler = if matches!(event_kind, EventKind::KeyDown | EventKind::KeyUp) {
+                    let handler = if matches!(
+                        event_kind,
+                        EventKind::KeyDown | EventKind::KeyUp | EventKind::KeyPress
+                    ) {
                         self.lower_keydown_attr_expr(val)
                     } else {
                         self.lower_attr_expr(val)
@@ -1248,6 +1276,10 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
                 continue;
             }
 
+            if attr_name == "ref" {
+                continue;
+            }
+
             let attr_val = match &a.value {
                 None => AttrValue::Bool(true),
                 Some(JSXAttributeValue::StringLiteral(s)) => AttrValue::Static(s.value.to_string()),
@@ -1275,7 +1307,10 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             if static_inline.is_empty() {
                 NativeStyle::default()
             } else {
-                let (inline_style, warnings) = rusty_style::parse_inline_style(&static_inline);
+                let (inline_style, warnings) = rusty_style::parse_inline_style_with_vars(
+                    &static_inline,
+                    &self.stylesheet.variables,
+                );
                 self.emit_style_warnings(warnings, class_span);
                 inline_style
             }
@@ -1342,6 +1377,57 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
         out
     }
 
+    fn try_lower_jsx_iife(
+        &mut self,
+        call: &oxc_ast::ast::CallExpression<'a>,
+    ) -> Option<ViewNodeIR> {
+        if !call.arguments.is_empty() {
+            return None;
+        }
+        let (stmts_slice, body_expr) = match unwrap_expr(&call.callee) {
+            Expression::ArrowFunctionExpression(arrow) if arrow.params.items.is_empty() => {
+                if arrow.expression {
+                    let Statement::ExpressionStatement(s) = arrow.body.statements.first()? else {
+                        return None;
+                    };
+                    (&[][..], &s.expression)
+                } else {
+                    let (last, rest) = arrow.body.statements.split_last()?;
+                    let Statement::ReturnStatement(r) = last else {
+                        return None;
+                    };
+                    (rest, r.argument.as_ref()?)
+                }
+            }
+            Expression::FunctionExpression(func) if func.params.items.is_empty() => {
+                let body_stmts = &func.body.as_ref()?.statements;
+                let (last, rest) = body_stmts.split_last()?;
+                let Statement::ReturnStatement(r) = last else {
+                    return None;
+                };
+                (rest, r.argument.as_ref()?)
+            }
+            _ => return None,
+        };
+        if !expr_contains_jsx(body_expr) {
+            return None;
+        }
+        let stmts = if stmts_slice.is_empty() {
+            Vec::new()
+        } else {
+            self.make_expr_lowerer().lower_stmts(stmts_slice)
+        };
+        let view = self.lower_view_expr(body_expr);
+        if stmts.is_empty() {
+            Some(view)
+        } else {
+            Some(ViewNodeIR::Block {
+                stmts,
+                view: Box::new(view),
+            })
+        }
+    }
+
     fn try_lower_map_call(
         &mut self,
         call: &oxc_ast::ast::CallExpression<'a>,
@@ -1353,28 +1439,31 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             return None;
         }
         let callback = call.arguments.first()?.as_expression()?;
-        let (params, body_expr) = match unwrap_expr(callback) {
+        let (params, prefix_stmts, body_expr) = match unwrap_expr(callback) {
             Expression::ArrowFunctionExpression(arrow) => {
-                let body = if arrow.expression {
-                    match arrow.body.statements.first()? {
+                if arrow.expression {
+                    let body = match arrow.body.statements.first()? {
                         Statement::ExpressionStatement(s) => &s.expression,
                         _ => return None,
-                    }
+                    };
+                    (&arrow.params.items, &[][..], body)
                 } else {
-                    match arrow.body.statements.last()? {
+                    let (last, rest) = arrow.body.statements.split_last()?;
+                    let body = match last {
                         Statement::ReturnStatement(r) => r.argument.as_ref()?,
                         _ => return None,
-                    }
-                };
-                (&arrow.params.items, body)
+                    };
+                    (&arrow.params.items, rest, body)
+                }
             }
             Expression::FunctionExpression(func) => {
                 let body_stmts = &func.body.as_ref()?.statements;
-                let body = match body_stmts.last()? {
+                let (last, rest) = body_stmts.split_last()?;
+                let body = match last {
                     Statement::ReturnStatement(r) => r.argument.as_ref()?,
                     _ => return None,
                 };
-                (&func.params.items, body)
+                (&func.params.items, rest, body)
             }
             _ => return None,
         };
@@ -1383,6 +1472,7 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             return None;
         }
 
+        let mut item_stmts = Vec::new();
         let (item_var, destructured_fields) = match params.first().map(|p| &p.pattern.kind) {
             Some(BindingPatternKind::BindingIdentifier(id)) => (id.name.to_string(), None),
             Some(BindingPatternKind::ObjectPattern(obj)) => {
@@ -1397,8 +1487,30 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
                 }
                 ("__item".to_string(), Some(map))
             }
+            Some(BindingPatternKind::ArrayPattern(arr)) => {
+                for (idx, elem) in arr.elements.iter().enumerate() {
+                    if let Some(pat) = elem
+                        && let Some(local) = binding_ident_name(pat)
+                    {
+                        item_stmts.push(rusty_ir::StmtIR::Let {
+                            name: local,
+                            ty: crate::lower_types::binding_pattern_type(pat),
+                            init: ExprIR::Index {
+                                object: Box::new(ExprIR::Ident("__item".to_string())),
+                                index: Box::new(ExprIR::NumberLit(idx as f64)),
+                            },
+                            mutable: false,
+                        });
+                    }
+                }
+                ("__item".to_string(), None)
+            }
             _ => ("item".to_string(), None),
         };
+
+        if !prefix_stmts.is_empty() {
+            item_stmts.extend(self.make_expr_lowerer().lower_stmts(prefix_stmts));
+        }
 
         let index_var = params.get(1).and_then(|p| match &p.pattern.kind {
             BindingPatternKind::BindingIdentifier(id) => Some(id.name.to_string()),
@@ -1421,6 +1533,7 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
             item_var,
             index_var,
             key_expr,
+            item_stmts,
             item_view: Box::new(item_view),
         })
     }
@@ -1625,8 +1738,26 @@ fn match_event_kind(attr_name: &str) -> Option<EventKind> {
         "onBlur" => Some(EventKind::Blur),
         "onMouseDown" => Some(EventKind::MouseDown),
         "onMouseUp" => Some(EventKind::MouseUp),
-        "onMouseEnter" => Some(EventKind::MouseEnter),
-        "onMouseLeave" => Some(EventKind::MouseLeave),
+        "onMouseEnter" | "onPointerEnter" | "onPointerOver" | "onMouseOver" => {
+            Some(EventKind::MouseEnter)
+        }
+        "onMouseLeave" | "onPointerLeave" | "onPointerOut" | "onMouseOut" => {
+            Some(EventKind::MouseLeave)
+        }
+        "onPointerDown" => Some(EventKind::PointerDown),
+        "onPointerUp" => Some(EventKind::PointerUp),
+        "onPointerMove" => Some(EventKind::PointerMove),
+        "onPointerCancel" => Some(EventKind::PointerCancel),
+        "onMouseMove" => Some(EventKind::MouseMove),
+        "onWheel" => Some(EventKind::Wheel),
+        "onContextMenu" => Some(EventKind::ContextMenu),
+        "onDragStart" => Some(EventKind::DragStart),
+        "onDragOver" => Some(EventKind::DragOver),
+        "onDrop" => Some(EventKind::Drop),
+        "onTouchStart" => Some(EventKind::TouchStart),
+        "onTouchMove" => Some(EventKind::TouchMove),
+        "onTouchEnd" => Some(EventKind::TouchEnd),
+        "onKeyPress" => Some(EventKind::KeyPress),
         "onScroll" => Some(EventKind::Scroll),
         _ => None,
     }
@@ -1822,6 +1953,7 @@ fn substitute_destructured_view(
         ViewNodeIR::List {
             iterable,
             key_expr,
+            item_stmts: _,
             item_view,
             item_var: inner_item,
             index_var: inner_idx,
@@ -1838,6 +1970,9 @@ fn substitute_destructured_view(
                 }
                 substitute_destructured_view(item_view, item_var, &filtered);
             }
+        }
+        ViewNodeIR::Block { view, .. } => {
+            substitute_destructured_view(view, item_var, fields);
         }
         ViewNodeIR::Fragment(children) | ViewNodeIR::Router { children } => {
             for child in children {
@@ -1967,11 +2102,14 @@ fn substitute_destructured_expr(
                 substitute_destructured_expr(v, item_var, fields);
             }
         }
-        ExprIR::Call { callee, args } => {
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
             substitute_destructured_expr(callee, item_var, fields);
             for a in args {
                 substitute_destructured_expr(a, item_var, fields);
             }
+        }
+        ExprIR::Spread(inner) | ExprIR::InstanceOf { expr: inner, .. } => {
+            substitute_destructured_expr(inner, item_var, fields);
         }
         ExprIR::MethodCall { receiver, args, .. } => {
             substitute_destructured_expr(receiver, item_var, fields);
@@ -2024,6 +2162,18 @@ fn substitute_destructured_expr(
             }
         }
         ExprIR::Jsx(view) => substitute_destructured_view(view, item_var, fields),
+        ExprIR::Update { target: inner, .. } | ExprIR::Delete(inner) => {
+            substitute_destructured_expr(inner, item_var, fields);
+        }
+        ExprIR::Assign { target, value, .. } => {
+            substitute_destructured_expr(target, item_var, fields);
+            substitute_destructured_expr(value, item_var, fields);
+        }
+        ExprIR::SuperCall(args) => {
+            for a in args {
+                substitute_destructured_expr(a, item_var, fields);
+            }
+        }
         ExprIR::StringLit(_)
         | ExprIR::NumberLit(_)
         | ExprIR::BoolLit(_)
@@ -2033,6 +2183,9 @@ fn substitute_destructured_expr(
         | ExprIR::EventKey
         | ExprIR::StopPropagation
         | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
         | ExprIR::Unsupported { .. } => {}
     }
 }
@@ -2129,6 +2282,7 @@ fn substitute_destructured_stmt(
             try_body,
             catch_param,
             catch_body,
+            finally_body,
         } => {
             let mut inner = fields.clone();
             for s in try_body {
@@ -2140,6 +2294,10 @@ fn substitute_destructured_stmt(
             }
             for s in catch_body {
                 substitute_destructured_stmt(s, item_var, &mut catch_fields);
+            }
+            let mut fin_fields = fields.clone();
+            for s in finally_body {
+                substitute_destructured_stmt(s, item_var, &mut fin_fields);
             }
         }
         rusty_ir::StmtIR::Return(None)

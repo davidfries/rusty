@@ -175,6 +175,9 @@ fn collect_escape_hatches(component: &str, node: &ViewNodeIR, out: &mut Vec<Stri
         ViewNodeIR::List { item_view, .. } => {
             collect_escape_hatches(component, item_view, out);
         }
+        ViewNodeIR::Block { view, .. } => {
+            collect_escape_hatches(component, view, out);
+        }
         ViewNodeIR::Routes { routes } => {
             for route in routes {
                 collect_route_escape_hatches(component, route, out);

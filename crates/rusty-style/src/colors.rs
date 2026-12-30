@@ -1,7 +1,9 @@
+use crate::css::{find_matching_paren, split_top_level, split_ws_top_level};
 use crate::types::Color;
 
 /// Parse a CSS color string (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`,
-/// `rgba(...)`, `hsl(...)`, `hsla(...)`, CSS3 named colors, or Tailwind color tokens).
+/// `rgba(...)`, `hsl(...)`, `hsla(...)`, `oklch(...)`, `oklab(...)`, `color(srgb ...)`,
+/// `color-mix(...)`, CSS3 named colors, `currentcolor`, or Tailwind color tokens).
 pub fn parse_color(input: &str) -> Option<Color> {
     let s = input.trim();
     if s.is_empty() {
@@ -13,10 +15,22 @@ pub fn parse_color(input: &str) -> Option<Color> {
     }
 
     let lower = s.to_ascii_lowercase();
+    if let Some(color) = parse_color_mix(&lower) {
+        return Some(color);
+    }
     if let Some(color) = parse_rgb_function(&lower) {
         return Some(color);
     }
     if let Some(color) = parse_hsl_function(&lower) {
+        return Some(color);
+    }
+    if let Some(color) = parse_oklab_function(&lower) {
+        return Some(color);
+    }
+    if let Some(color) = parse_oklch_function(&lower) {
+        return Some(color);
+    }
+    if let Some(color) = parse_color_function(&lower) {
         return Some(color);
     }
 
@@ -30,6 +44,7 @@ pub fn parse_color(input: &str) -> Option<Color> {
 fn named_css_color(name: &str) -> Option<Color> {
     let color = match name {
         "transparent" => Color::TRANSPARENT,
+        "currentcolor" => Color::BLACK,
         // Existing aliases preserved for compatibility
         "slate" => Color::rgb(100, 116, 139),
         "emerald" => Color::rgb(16, 185, 129),
@@ -350,6 +365,217 @@ fn parse_alpha(input: &str) -> Option<u8> {
         a
     };
     Some((v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn parse_color_mix(lower: &str) -> Option<Color> {
+    let prefix = "color-mix(";
+    if !lower.starts_with(prefix)
+        || find_matching_paren(lower, prefix.len()) != Some(lower.len() - 1)
+    {
+        return None;
+    }
+    let inner = lower[prefix.len()..lower.len() - 1].replace('_', " ");
+    let args = split_top_level(&inner, ',');
+    if args.len() != 3 {
+        return None;
+    }
+
+    let space = args[0].trim();
+    let space_name = space.strip_prefix("in ")?;
+    if space_name.trim().is_empty() {
+        return None;
+    }
+
+    let (c1, p1) = parse_color_mix_arg(args[1])?;
+    let (c2, p2) = parse_color_mix_arg(args[2])?;
+
+    let (w1, w2) = match (p1, p2) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (a, (100.0 - a).max(0.0)),
+        (None, Some(b)) => ((100.0 - b).max(0.0), b),
+        (None, None) => (50.0, 50.0),
+    };
+    let sum = w1 + w2;
+    if sum <= 0.0 {
+        return None;
+    }
+    let alpha_mult = if sum < 100.0 { sum / 100.0 } else { 1.0 };
+    let f1 = w1 / sum;
+    let f2 = w2 / sum;
+
+    // Premultiplied alpha blending matches CSS Color 5 interpolation.
+    let a1 = c1.a as f32 / 255.0;
+    let a2 = c2.a as f32 / 255.0;
+    let a_interp = a1 * f1 + a2 * f2;
+    if a_interp <= 0.0 {
+        return Some(Color::TRANSPARENT);
+    }
+
+    let r = (c1.r as f32 * a1 * f1 + c2.r as f32 * a2 * f2) / a_interp;
+    let g = (c1.g as f32 * a1 * f1 + c2.g as f32 * a2 * f2) / a_interp;
+    let b = (c1.b as f32 * a1 * f1 + c2.b as f32 * a2 * f2) / a_interp;
+    let a = (a_interp * alpha_mult).clamp(0.0, 1.0) * 255.0;
+
+    Some(Color::rgba(
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+        a.round().clamp(0.0, 255.0) as u8,
+    ))
+}
+
+fn parse_color_mix_arg(arg: &str) -> Option<(Color, Option<f32>)> {
+    let parts = split_ws_top_level(arg);
+    match parts.as_slice() {
+        [single] => Some((parse_color(single)?, None)),
+        [first, second] => {
+            if let Some(pct) = parse_mix_pct(first) {
+                Some((parse_color(second)?, Some(pct)))
+            } else if let Some(pct) = parse_mix_pct(second) {
+                Some((parse_color(first)?, Some(pct)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_mix_pct(input: &str) -> Option<f32> {
+    let pct = input.trim().strip_suffix('%')?;
+    let v: f32 = pct.trim().parse().ok()?;
+    (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v)
+}
+
+fn parse_oklab_function(lower: &str) -> Option<Color> {
+    let inner = lower
+        .strip_prefix("oklab(")?
+        .strip_suffix(')')?
+        .replace('_', " ");
+    let (coords_part, alpha_part) = match inner.split_once('/') {
+        Some((c, a)) => (c, Some(a.trim())),
+        None => (inner.as_str(), None),
+    };
+    let parts: Vec<&str> = coords_part.split_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let l = parse_unit_or_percent(parts[0], 1.0)?.clamp(0.0, 1.0);
+    let a = parse_unit_or_percent(parts[1], 0.4)?;
+    let b = parse_unit_or_percent(parts[2], 0.4)?;
+    let alpha = match alpha_part {
+        Some(al) => parse_alpha(al)?,
+        None => 255,
+    };
+    Some(oklab_to_rgb(l, a, b, alpha))
+}
+
+fn parse_oklch_function(lower: &str) -> Option<Color> {
+    let inner = lower
+        .strip_prefix("oklch(")?
+        .strip_suffix(')')?
+        .replace('_', " ");
+    let (coords_part, alpha_part) = match inner.split_once('/') {
+        Some((c, a)) => (c, Some(a.trim())),
+        None => (inner.as_str(), None),
+    };
+    let parts: Vec<&str> = coords_part.split_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let l = parse_unit_or_percent(parts[0], 1.0)?.clamp(0.0, 1.0);
+    let c = parse_unit_or_percent(parts[1], 0.4)?.max(0.0);
+    let h = if parts[2].trim() == "none" {
+        0.0
+    } else {
+        parse_hue(parts[2])?
+    };
+    let alpha = match alpha_part {
+        Some(al) => parse_alpha(al)?,
+        None => 255,
+    };
+    let rad = h.to_radians();
+    Some(oklab_to_rgb(l, c * rad.cos(), c * rad.sin(), alpha))
+}
+
+fn parse_color_function(lower: &str) -> Option<Color> {
+    let inner = lower
+        .strip_prefix("color(")?
+        .strip_suffix(')')?
+        .replace('_', " ");
+    let (coords_part, alpha_part) = match inner.split_once('/') {
+        Some((c, a)) => (c, Some(a.trim())),
+        None => (inner.as_str(), None),
+    };
+    let parts: Vec<&str> = coords_part.split_whitespace().collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let space = parts[0];
+    if !matches!(space, "srgb" | "srgb-linear") {
+        return None;
+    }
+    let mut r = parse_unit_or_percent(parts[1], 1.0)?;
+    let mut g = parse_unit_or_percent(parts[2], 1.0)?;
+    let mut b = parse_unit_or_percent(parts[3], 1.0)?;
+    if space == "srgb-linear" {
+        r = linear_to_srgb(r);
+        g = linear_to_srgb(g);
+        b = linear_to_srgb(b);
+    }
+    let alpha = match alpha_part {
+        Some(al) => parse_alpha(al)?,
+        None => 255,
+    };
+    Some(Color::rgba(
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        alpha,
+    ))
+}
+
+fn parse_unit_or_percent(input: &str, pct_scale: f32) -> Option<f32> {
+    let s = input.trim();
+    if s == "none" {
+        return Some(0.0);
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let v: f32 = pct.trim().parse().ok()?;
+        return v.is_finite().then_some((v / 100.0) * pct_scale);
+    }
+    let v: f32 = s.parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn oklab_to_rgb(l: f32, a: f32, b: f32, alpha: u8) -> Color {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+
+    let r_lin = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
+    let g_lin = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
+    let b_lin = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
+
+    Color::rgba(
+        (linear_to_srgb(r_lin).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (linear_to_srgb(g_lin).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (linear_to_srgb(b_lin).clamp(0.0, 1.0) * 255.0).round() as u8,
+        alpha,
+    )
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// Look up a Tailwind v3/v4 color token (e.g. `slate-900`, `blue-500`, `white`, `transparent`).

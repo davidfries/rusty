@@ -156,12 +156,17 @@ pub fn lower_signatures(signatures: &[TSSignature<'_>]) -> Vec<FieldDef> {
                     .items
                     .iter()
                     .map(|param| {
-                        param
+                        let base = param
                             .pattern
                             .type_annotation
                             .as_ref()
                             .map(|ann| lower_ts_type(&ann.type_annotation))
-                            .unwrap_or(TypeIR::Any)
+                            .unwrap_or(TypeIR::Any);
+                        if param.pattern.optional && !matches!(base, TypeIR::Option(_)) {
+                            TypeIR::Option(Box::new(base))
+                        } else {
+                            base
+                        }
                     })
                     .collect();
                 let ret = method
@@ -199,7 +204,38 @@ pub fn lower_ts_type(ty: &TSType<'_>) -> TypeIR {
         TSType::TSObjectKeyword(_) => TypeIR::JsonValue,
         TSType::TSParenthesizedType(inner) => lower_ts_type(&inner.type_annotation),
         TSType::TSArrayType(arr) => TypeIR::Array(Box::new(lower_ts_type(&arr.element_type))),
-        TSType::TSTupleType(_) => TypeIR::Array(Box::new(TypeIR::Any)),
+        TSType::TSTupleType(tuple) => {
+            let elem_types: Vec<TypeIR> = tuple
+                .element_types
+                .iter()
+                .map(|el| match el {
+                    oxc_ast::ast::TSTupleElement::TSOptionalType(opt) => {
+                        TypeIR::Option(Box::new(lower_ts_type(&opt.type_annotation)))
+                    }
+                    oxc_ast::ast::TSTupleElement::TSRestType(rest) => {
+                        lower_ts_type(&rest.type_annotation)
+                    }
+                    oxc_ast::ast::TSTupleElement::TSNamedTupleMember(named) => {
+                        match &named.element_type {
+                            oxc_ast::ast::TSTupleElement::TSOptionalType(opt) => {
+                                TypeIR::Option(Box::new(lower_ts_type(&opt.type_annotation)))
+                            }
+                            other => other.as_ts_type().map(lower_ts_type).unwrap_or(TypeIR::Any),
+                        }
+                    }
+                    other => other.as_ts_type().map(lower_ts_type).unwrap_or(TypeIR::Any),
+                })
+                .collect();
+            if !elem_types.is_empty() && elem_types.iter().all(|t| t == &elem_types[0]) {
+                TypeIR::Array(Box::new(elem_types[0].clone()))
+            } else if !elem_types.is_empty() {
+                TypeIR::Tuple(elem_types)
+            } else {
+                TypeIR::Array(Box::new(TypeIR::Any))
+            }
+        }
+        TSType::TSTypeLiteral(lit) => TypeIR::InlineStruct(lower_signatures(&lit.members)),
+        TSType::TSTypePredicate(_) => TypeIR::Bool,
         TSType::TSTypeReference(type_ref) => {
             let name = ts_type_name(&type_ref.type_name);
             let args: Vec<&TSType<'_>> = type_ref
@@ -234,11 +270,17 @@ pub fn lower_ts_type(ty: &TSType<'_>) -> TypeIR {
                 .items
                 .iter()
                 .map(|p| {
-                    p.pattern
+                    let base = p
+                        .pattern
                         .type_annotation
                         .as_ref()
                         .map(|ann| lower_ts_type(&ann.type_annotation))
-                        .unwrap_or(TypeIR::Any)
+                        .unwrap_or(TypeIR::Any);
+                    if p.pattern.optional && !matches!(base, TypeIR::Option(_)) {
+                        TypeIR::Option(Box::new(base))
+                    } else {
+                        base
+                    }
                 })
                 .collect();
             let ret = lower_ts_type(&func.return_type.type_annotation);
@@ -411,11 +453,35 @@ pub fn infer_type_from_expr(expr: &ExprIR, type_env: &HashMap<String, TypeIR>) -
             receiver, method, ..
         } => match method.as_str() {
             "filter" | "slice" => infer_type_from_expr(receiver, type_env),
-            "trim" | "toUpperCase" | "toLowerCase" | "join" => TypeIR::String,
-            "includes" | "some" | "every" => TypeIR::Bool,
+            "find" => match infer_type_from_expr(receiver, type_env) {
+                TypeIR::Array(inner) => TypeIR::Option(inner),
+                _ => TypeIR::Any,
+            },
+            "trim" | "toUpperCase" | "toLowerCase" | "join" | "toISOString" => TypeIR::String,
+            "includes" | "some" | "every" | "has" => TypeIR::Bool,
             _ => TypeIR::Any,
         },
-        ExprIR::Binary { op, left, .. } => match op {
+        ExprIR::Index { object, .. } => match infer_type_from_expr(object, type_env) {
+            TypeIR::Array(inner) => *inner,
+            TypeIR::Map(_, val) => *val,
+            _ => TypeIR::Any,
+        },
+        ExprIR::New { callee, .. } => match callee.as_ref() {
+            ExprIR::Ident(name) => match name.as_str() {
+                "Float32Array" => TypeIR::Named("Float32Array".to_string()),
+                "Uint8Array" => TypeIR::Named("Uint8Array".to_string()),
+                "ArrayBuffer" => TypeIR::Named("ArrayBuffer".to_string()),
+                "DataView" => TypeIR::Named("DataView".to_string()),
+                "Blob" => TypeIR::Named("Blob".to_string()),
+                "File" => TypeIR::Named("File".to_string()),
+                "Date" => TypeIR::Named("JsDate".to_string()),
+                "Set" => TypeIR::Named("JsSet<String>".to_string()),
+                "Array" => TypeIR::Array(Box::new(TypeIR::Number)),
+                other => TypeIR::Named(other.to_string()),
+            },
+            _ => TypeIR::Any,
+        },
+        ExprIR::Binary { op, left, right } => match op {
             rusty_ir::BinaryOp::Eq
             | rusty_ir::BinaryOp::Ne
             | rusty_ir::BinaryOp::Lt
@@ -434,6 +500,17 @@ pub fn infer_type_from_expr(expr: &ExprIR, type_env: &HashMap<String, TypeIR>) -
             | rusty_ir::BinaryOp::Shr
             | rusty_ir::BinaryOp::UShr => TypeIR::Number,
             rusty_ir::BinaryOp::Add => infer_type_from_expr(left, type_env),
+            rusty_ir::BinaryOp::NullishCoalesce => {
+                let r = infer_type_from_expr(right, type_env);
+                if r != TypeIR::Any {
+                    r
+                } else {
+                    match infer_type_from_expr(left, type_env) {
+                        TypeIR::Option(inner) => *inner,
+                        other => other,
+                    }
+                }
+            }
             _ => TypeIR::Any,
         },
         ExprIR::Unary { op, .. } => match op {

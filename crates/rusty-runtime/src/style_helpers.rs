@@ -77,8 +77,42 @@ pub fn merge_dynamic_style(mut base: NativeStyle, entries: &[(&str, String)]) ->
     base
 }
 
-/// Approximate JavaScript's `typeof` operator for common static Rust types.
-pub fn js_typeof<T: 'static>(_val: &T) -> String {
+/// Approximate JavaScript's `typeof` operator for common static Rust types and `serde_json::Value`.
+pub fn js_typeof<T: 'static>(val: &T) -> String {
+    if let Some(json) = (val as &dyn std::any::Any).downcast_ref::<serde_json::Value>() {
+        let kind = match json {
+            serde_json::Value::Null => "undefined",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => "object",
+        };
+        return kind.to_string();
+    }
+    if let Some(opt_str) = (val as &dyn std::any::Any).downcast_ref::<Option<String>>() {
+        return if opt_str.is_some() {
+            "string"
+        } else {
+            "undefined"
+        }
+        .to_string();
+    }
+    if let Some(opt_num) = (val as &dyn std::any::Any).downcast_ref::<Option<f64>>() {
+        return if opt_num.is_some() {
+            "number"
+        } else {
+            "undefined"
+        }
+        .to_string();
+    }
+    if let Some(opt_bool) = (val as &dyn std::any::Any).downcast_ref::<Option<bool>>() {
+        return if opt_bool.is_some() {
+            "boolean"
+        } else {
+            "undefined"
+        }
+        .to_string();
+    }
     let tid = TypeId::of::<T>();
     let kind = if tid == TypeId::of::<String>() || tid == TypeId::of::<&'static str>() {
         "string"

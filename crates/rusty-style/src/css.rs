@@ -4,13 +4,14 @@ use crate::colors::parse_color;
 use crate::types::{
     AlignItems, AlignSelf, BorderRadii, BorderStyle, BoxShadow, Breakpoint, Color, CssCombinator,
     CssRule, CssSelectorPart, CssStylesheet, Cursor, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, FontFamily, FontWeight, GradientStop, GridTrack, JustifyContent, LinearGradient,
-    NativeStyle, ObjectFit, Overflow, PointerEvents, Position, PseudoSelector, RadialGradient,
-    TextAlign, TextTransform, Transform2D, Visibility, WhiteSpace,
+    FlexWrap, FontFamily, FontVariantNumeric, FontWeight, GradientStop, GridTrack, JustifyContent,
+    LinearGradient, NativeStyle, ObjectFit, Overflow, PointerEvents, Position, PseudoSelector,
+    RadialGradient, TextAlign, TextTransform, TouchAction, Transform2D, Visibility, WhiteSpace,
 };
 
 /// Parse a CSS dimension (`auto`, `0`, `<n>px`, `<n>rem`, `<n>em`, `<n>pt`, `<n>ch`,
-/// `<n>%`, `<n>vw`, `<n>vh`, `<n>dvh`, `<n>svh`, `<n>lvh`, or basic `calc(...)`).
+/// `<n>%`, `<n>vw`, `<n>vh`, `<n>dvh`, `<n>svh`, `<n>lvh`, `calc(...)`, `min(...)`,
+/// `max(...)`, or `clamp(...)`).
 pub fn parse_dimension(input: &str) -> Option<Dimension> {
     let s = input.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -23,10 +24,17 @@ pub fn parse_dimension(input: &str) -> Option<Dimension> {
         return Some(Dimension::Px(0.0));
     }
 
-    if let Some(rest) = s.strip_prefix("calc(")
-        && let Some(inner) = rest.strip_suffix(')')
-    {
+    if let Some(inner) = strip_matching_func(&s, "calc(") {
         return parse_calc(inner);
+    }
+    if let Some(inner) = strip_matching_func(&s, "min(") {
+        return parse_min_max(inner, true);
+    }
+    if let Some(inner) = strip_matching_func(&s, "max(") {
+        return parse_min_max(inner, false);
+    }
+    if let Some(inner) = strip_matching_func(&s, "clamp(") {
+        return parse_clamp(inner);
     }
 
     if let Some(num) = s.strip_suffix("px") {
@@ -143,34 +151,149 @@ fn parse_calc(inner: &str) -> Option<Dimension> {
         }
     }
 
-    // Prefer exact single-unit result; for mixed relative +/- px fall back to the relative unit.
+    // Prefer exact single-unit result; for mixed relative/px expressions keep the dominant relative unit.
     match (has_pct, has_vw, has_vh, has_px) {
-        (true, false, false, _) => Some(Dimension::Percent(pct_sum)),
-        (false, true, false, _) => Some(Dimension::Vw(vw_sum)),
-        (false, false, true, _) => Some(Dimension::Vh(vh_sum)),
+        (true, false, false, false) => Some(Dimension::Percent(pct_sum)),
+        (false, true, false, false) => Some(Dimension::Vw(vw_sum)),
+        (false, false, true, false) => Some(Dimension::Vh(vh_sum)),
         (false, false, false, true) => Some(Dimension::Px(px_sum)),
+        (true, _, _, _) => Some(Dimension::Percent(pct_sum)),
+        (false, _, true, _) => Some(Dimension::Vh(vh_sum)),
+        (false, true, false, _) => Some(Dimension::Vw(vw_sum)),
         _ => None,
+    }
+}
+
+fn strip_matching_func<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if !s.starts_with(prefix) || find_matching_paren(s, prefix.len()) != Some(s.len() - 1) {
+        return None;
+    }
+    Some(&s[prefix.len()..s.len() - 1])
+}
+
+fn parse_min_max(inner: &str, is_min: bool) -> Option<Dimension> {
+    let args = split_top_level(inner, ',');
+    if args.is_empty() {
+        return None;
+    }
+    let mut dims = Vec::with_capacity(args.len());
+    for arg in args {
+        let d = parse_calc(arg)?;
+        if matches!(d, Dimension::Auto) {
+            return None;
+        }
+        dims.push(d);
+    }
+
+    let all_px = dims.iter().all(|d| matches!(d, Dimension::Px(_)));
+    if all_px {
+        return dims.into_iter().reduce(|acc, cur| {
+            let (Dimension::Px(a), Dimension::Px(b)) = (acc, cur) else {
+                unreachable!()
+            };
+            Dimension::Px(if is_min { a.min(b) } else { a.max(b) })
+        });
+    }
+    let all_pct = dims.iter().all(|d| matches!(d, Dimension::Percent(_)));
+    if all_pct {
+        return dims.into_iter().reduce(|acc, cur| {
+            let (Dimension::Percent(a), Dimension::Percent(b)) = (acc, cur) else {
+                unreachable!()
+            };
+            Dimension::Percent(if is_min { a.min(b) } else { a.max(b) })
+        });
+    }
+    let all_vw = dims.iter().all(|d| matches!(d, Dimension::Vw(_)));
+    if all_vw {
+        return dims.into_iter().reduce(|acc, cur| {
+            let (Dimension::Vw(a), Dimension::Vw(b)) = (acc, cur) else {
+                unreachable!()
+            };
+            Dimension::Vw(if is_min { a.min(b) } else { a.max(b) })
+        });
+    }
+    let all_vh = dims.iter().all(|d| matches!(d, Dimension::Vh(_)));
+    if all_vh {
+        return dims.into_iter().reduce(|acc, cur| {
+            let (Dimension::Vh(a), Dimension::Vh(b)) = (acc, cur) else {
+                unreachable!()
+            };
+            Dimension::Vh(if is_min { a.min(b) } else { a.max(b) })
+        });
+    }
+
+    // Mixed units: pick the winning branch against a 1280x720 reference viewport.
+    dims.into_iter().reduce(|acc, cur| {
+        let a = approx_px(acc);
+        let b = approx_px(cur);
+        let pick_cur = if is_min { b < a } else { b > a };
+        if pick_cur { cur } else { acc }
+    })
+}
+
+fn parse_clamp(inner: &str) -> Option<Dimension> {
+    let args = split_top_level(inner, ',');
+    if args.len() != 3 {
+        return None;
+    }
+    let lo = parse_calc(args[0])?;
+    let pref = parse_calc(args[1])?;
+    let hi = parse_calc(args[2])?;
+    if matches!(lo, Dimension::Auto)
+        || matches!(pref, Dimension::Auto)
+        || matches!(hi, Dimension::Auto)
+    {
+        return None;
+    }
+
+    match (lo, pref, hi) {
+        (Dimension::Px(l), Dimension::Px(p), Dimension::Px(h)) => {
+            Some(Dimension::Px(p.min(h).max(l)))
+        }
+        (Dimension::Percent(l), Dimension::Percent(p), Dimension::Percent(h)) => {
+            Some(Dimension::Percent(p.min(h).max(l)))
+        }
+        (Dimension::Vw(l), Dimension::Vw(p), Dimension::Vw(h)) => {
+            Some(Dimension::Vw(p.min(h).max(l)))
+        }
+        (Dimension::Vh(l), Dimension::Vh(p), Dimension::Vh(h)) => {
+            Some(Dimension::Vh(p.min(h).max(l)))
+        }
+        _ => {
+            let l = approx_px(lo);
+            let p = approx_px(pref);
+            let h = approx_px(hi);
+            Some(Dimension::Px(p.min(h).max(l)))
+        }
+    }
+}
+
+fn approx_px(dim: Dimension) -> f32 {
+    match dim {
+        Dimension::Px(v) => v,
+        Dimension::Percent(v) => v * 12.8,
+        Dimension::Vw(v) => v * 12.8,
+        Dimension::Vh(v) => v * 7.2,
+        Dimension::Auto => 0.0,
     }
 }
 
 fn eval_calc_term(term: &str) -> Option<Dimension> {
     let t = term.trim();
-    let t = if let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+    if let Some(inner) = strip_matching_func(t, "(") {
         return parse_calc(inner);
-    } else {
-        t
-    };
+    }
 
-    if let Some((lhs, rhs)) = split_once_top_level(t, '*') {
-        if let Some(d) = eval_calc_term(lhs) {
-            let k = parse_finite_f32(rhs)?;
+    if let Some((lhs, op, rhs)) = rsplit_once_top_level_mul_div(t) {
+        if op == '*' {
+            if let Some(d) = eval_calc_term(lhs) {
+                let k = parse_finite_f32(rhs)?;
+                return scale_dimension(d, k);
+            }
+            let k = parse_finite_f32(lhs)?;
+            let d = eval_calc_term(rhs)?;
             return scale_dimension(d, k);
         }
-        let k = parse_finite_f32(lhs)?;
-        let d = eval_calc_term(rhs)?;
-        return scale_dimension(d, k);
-    }
-    if let Some((lhs, rhs)) = split_once_top_level(t, '/') {
         let d = eval_calc_term(lhs)?;
         let k = parse_finite_f32(rhs)?;
         if k == 0.0 {
@@ -180,6 +303,34 @@ fn eval_calc_term(term: &str) -> Option<Dimension> {
     }
 
     parse_dimension(t)
+}
+
+fn rsplit_once_top_level_mul_div(input: &str) -> Option<(&str, char, &str)> {
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut last: Option<(usize, char)> = None;
+    for (idx, ch) in input.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '*' | '/' if depth == 0 => last = Some((idx, ch)),
+            _ => {}
+        }
+    }
+    let (idx, op) = last?;
+    Some((&input[..idx], op, &input[idx + 1..]))
 }
 
 fn scale_dimension(d: Dimension, k: f32) -> Option<Dimension> {
@@ -214,10 +365,37 @@ fn parse_angle_deg(input: &str) -> Option<f32> {
 }
 
 pub(crate) fn parse_px(input: &str) -> Option<f32> {
-    match parse_dimension(input)? {
+    let dim = parse_dimension(input)?;
+    match dim {
         Dimension::Px(v) => Some(v),
-        _ => None,
+        other => {
+            let lower = input.trim().to_ascii_lowercase();
+            if lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(")
+            {
+                Some(approx_px(other))
+            } else {
+                None
+            }
+        }
     }
+}
+
+fn parse_radius(input: &str) -> Option<f32> {
+    if let Some(v) = parse_px(input) {
+        return Some(v);
+    }
+    let s = input.trim();
+    if let Some(pct_str) = s.strip_suffix('%') {
+        let pct = parse_finite_f32(pct_str)?;
+        if pct <= 0.0 {
+            return Some(0.0);
+        }
+        if pct >= 50.0 {
+            return Some(9999.0);
+        }
+        return Some(pct);
+    }
+    None
 }
 
 fn parse_finite_f32(input: &str) -> Option<f32> {
@@ -242,15 +420,33 @@ fn strip_important(value: &str) -> &str {
 /// Returns `true` if the property and value were understood and applied.
 pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> bool {
     let prop = prop.trim().to_ascii_lowercase();
-    let val = strip_important(value);
-    if prop.is_empty() || val.is_empty() {
+    let raw_val = strip_important(value);
+    if prop.is_empty() || raw_val.is_empty() {
         return false;
     }
+    let resolved_owned;
+    let val = if raw_val.len() >= 4 && raw_val.to_ascii_lowercase().contains("var(") {
+        resolved_owned = resolve_css_vars(raw_val, &BTreeMap::new(), 0);
+        resolved_owned.as_str()
+    } else {
+        raw_val
+    };
     let val_lower = val.to_ascii_lowercase();
+    if apply_css_property_inner(style, &prop, val, &val_lower) {
+        return true;
+    }
+    val_lower.contains("var(") && is_known_css_property(&prop)
+}
 
-    match prop.as_str() {
+fn apply_css_property_inner(
+    style: &mut NativeStyle,
+    prop: &str,
+    val: &str,
+    val_lower: &str,
+) -> bool {
+    match prop {
         "display" => {
-            let d = match val_lower.as_str() {
+            let d = match val_lower {
                 "flex" | "inline-flex" => Display::Flex,
                 "grid" | "inline-grid" => Display::Grid,
                 "block" | "flow-root" => Display::Block,
@@ -262,7 +458,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "flex-direction" => {
-            let dir = match val_lower.as_str() {
+            let dir = match val_lower {
                 "row" => FlexDirection::Row,
                 "column" => FlexDirection::Column,
                 "row-reverse" => FlexDirection::RowReverse,
@@ -273,7 +469,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "flex-wrap" => {
-            let wrap = match val_lower.as_str() {
+            let wrap = match val_lower {
                 "nowrap" => FlexWrap::NoWrap,
                 "wrap" => FlexWrap::Wrap,
                 "wrap-reverse" => FlexWrap::WrapReverse,
@@ -283,7 +479,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "justify-content" => {
-            let jc = match val_lower.as_str() {
+            let jc = match val_lower {
                 "flex-start" | "start" | "left" => JustifyContent::FlexStart,
                 "flex-end" | "end" | "right" => JustifyContent::FlexEnd,
                 "center" => JustifyContent::Center,
@@ -295,28 +491,28 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             style.justify_content = Some(jc);
             true
         }
-        "align-items" => match parse_align_items(&val_lower) {
+        "align-items" => match parse_align_items(val_lower) {
             Some(ai) => {
                 style.align_items = Some(ai);
                 true
             }
             None => false,
         },
-        "align-self" => match parse_align_self(&val_lower) {
+        "align-self" => match parse_align_self(val_lower) {
             Some(a) => {
                 style.align_self = Some(a);
                 true
             }
             None => false,
         },
-        "justify-items" => match parse_align_items(&val_lower) {
+        "justify-items" => match parse_align_items(val_lower) {
             Some(ai) => {
                 style.justify_items = Some(ai);
                 true
             }
             None => false,
         },
-        "justify-self" => match parse_align_self(&val_lower) {
+        "justify-self" => match parse_align_self(val_lower) {
             Some(a) => {
                 style.justify_self = Some(a);
                 true
@@ -324,7 +520,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             None => false,
         },
         "place-items" => {
-            let parts = split_ws_top_level(&val_lower);
+            let parts = split_ws_top_level(val_lower);
             match parts.as_slice() {
                 [both] => match parse_align_items(both) {
                     Some(ai) => {
@@ -345,30 +541,30 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                 _ => false,
             }
         }
-        "flex-grow" => match parse_finite_f32(&val_lower) {
+        "flex-grow" => match parse_finite_f32(val_lower) {
             Some(v) => {
                 style.flex_grow = Some(v);
                 true
             }
             None => false,
         },
-        "flex-shrink" => match parse_finite_f32(&val_lower) {
+        "flex-shrink" => match parse_finite_f32(val_lower) {
             Some(v) => {
                 style.flex_shrink = Some(v);
                 true
             }
             None => false,
         },
-        "flex-basis" => match parse_dimension(&val_lower) {
+        "flex-basis" => match parse_dimension(val_lower) {
             Some(d) => {
                 style.flex_basis = Some(d);
                 true
             }
             None => false,
         },
-        "flex" => apply_flex_shorthand(style, &val_lower),
+        "flex" => apply_flex_shorthand(style, val_lower),
         "gap" => {
-            let parts = split_ws_top_level(&val_lower);
+            let parts = split_ws_top_level(val_lower);
             match parts.as_slice() {
                 [all] => match parse_px(all) {
                     Some(v) => {
@@ -388,14 +584,14 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                 _ => false,
             }
         }
-        "row-gap" => match parse_px(&val_lower) {
+        "row-gap" => match parse_px(val_lower) {
             Some(v) => {
                 style.row_gap = Some(v);
                 true
             }
             None => false,
         },
-        "column-gap" => match parse_px(&val_lower) {
+        "column-gap" => match parse_px(val_lower) {
             Some(v) => {
                 style.column_gap = Some(v);
                 true
@@ -406,7 +602,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             if val_lower == "none" {
                 return true;
             }
-            match parse_grid_tracks(&val_lower) {
+            match parse_grid_tracks(val_lower) {
                 Some(tracks) => {
                     style.grid_columns = u16::try_from(tracks.len()).ok();
                     style.grid_template_columns = Some(tracks);
@@ -419,7 +615,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             if val_lower == "none" {
                 return true;
             }
-            match parse_grid_tracks(&val_lower) {
+            match parse_grid_tracks(val_lower) {
                 Some(tracks) => {
                     style.grid_rows = u16::try_from(tracks.len()).ok();
                     style.grid_template_rows = Some(tracks);
@@ -428,14 +624,14 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                 None => false,
             }
         }
-        "grid-column" => match parse_grid_span(&val_lower) {
+        "grid-column" => match parse_grid_span(val_lower) {
             Some(span) => {
                 style.grid_column_span = span;
                 true
             }
             None => false,
         },
-        "grid-row" => match parse_grid_span(&val_lower) {
+        "grid-row" => match parse_grid_span(val_lower) {
             Some(span) => {
                 style.grid_row_span = span;
                 true
@@ -446,7 +642,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             if val_lower == "auto" {
                 return true;
             }
-            match parse_aspect_ratio(&val_lower) {
+            match parse_aspect_ratio(val_lower) {
                 Some(r) => {
                     style.aspect_ratio = Some(r);
                     true
@@ -474,7 +670,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             }
         }
         "position" => {
-            let p = match val_lower.as_str() {
+            let p = match val_lower {
                 "relative" | "static" => Position::Relative,
                 "absolute" => Position::Absolute,
                 "fixed" => Position::Fixed,
@@ -484,28 +680,28 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             style.position = Some(p);
             true
         }
-        "inset" => apply_edges_shorthand(&mut style.inset, &val_lower),
-        "top" => set_edge_dim(&mut style.inset.top, &val_lower),
-        "right" => set_edge_dim(&mut style.inset.right, &val_lower),
-        "bottom" => set_edge_dim(&mut style.inset.bottom, &val_lower),
-        "left" => set_edge_dim(&mut style.inset.left, &val_lower),
-        "width" => set_edge_dim(&mut style.width, &val_lower),
-        "height" => set_edge_dim(&mut style.height, &val_lower),
-        "min-width" => set_edge_dim(&mut style.min_width, &val_lower),
-        "max-width" => set_max_dim(&mut style.max_width, &val_lower),
-        "min-height" => set_edge_dim(&mut style.min_height, &val_lower),
-        "max-height" => set_max_dim(&mut style.max_height, &val_lower),
-        "padding" => apply_edges_shorthand(&mut style.padding, &val_lower),
-        "padding-top" => set_edge_dim(&mut style.padding.top, &val_lower),
-        "padding-right" => set_edge_dim(&mut style.padding.right, &val_lower),
-        "padding-bottom" => set_edge_dim(&mut style.padding.bottom, &val_lower),
-        "padding-left" => set_edge_dim(&mut style.padding.left, &val_lower),
-        "margin" => apply_edges_shorthand(&mut style.margin, &val_lower),
-        "margin-top" => set_edge_dim(&mut style.margin.top, &val_lower),
-        "margin-right" => set_edge_dim(&mut style.margin.right, &val_lower),
-        "margin-bottom" => set_edge_dim(&mut style.margin.bottom, &val_lower),
-        "margin-left" => set_edge_dim(&mut style.margin.left, &val_lower),
-        "overflow" => match parse_overflow(&val_lower) {
+        "inset" => apply_edges_shorthand(&mut style.inset, val_lower),
+        "top" => set_edge_dim(&mut style.inset.top, val_lower),
+        "right" => set_edge_dim(&mut style.inset.right, val_lower),
+        "bottom" => set_edge_dim(&mut style.inset.bottom, val_lower),
+        "left" => set_edge_dim(&mut style.inset.left, val_lower),
+        "width" => set_edge_dim(&mut style.width, val_lower),
+        "height" => set_edge_dim(&mut style.height, val_lower),
+        "min-width" => set_edge_dim(&mut style.min_width, val_lower),
+        "max-width" => set_max_dim(&mut style.max_width, val_lower),
+        "min-height" => set_edge_dim(&mut style.min_height, val_lower),
+        "max-height" => set_max_dim(&mut style.max_height, val_lower),
+        "padding" => apply_edges_shorthand(&mut style.padding, val_lower),
+        "padding-top" => set_edge_dim(&mut style.padding.top, val_lower),
+        "padding-right" => set_edge_dim(&mut style.padding.right, val_lower),
+        "padding-bottom" => set_edge_dim(&mut style.padding.bottom, val_lower),
+        "padding-left" => set_edge_dim(&mut style.padding.left, val_lower),
+        "margin" => apply_edges_shorthand(&mut style.margin, val_lower),
+        "margin-top" => set_edge_dim(&mut style.margin.top, val_lower),
+        "margin-right" => set_edge_dim(&mut style.margin.right, val_lower),
+        "margin-bottom" => set_edge_dim(&mut style.margin.bottom, val_lower),
+        "margin-left" => set_edge_dim(&mut style.margin.left, val_lower),
+        "overflow" => match parse_overflow(val_lower) {
             Some(ov) => {
                 style.overflow_x = Some(ov);
                 style.overflow_y = Some(ov);
@@ -513,14 +709,14 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             }
             None => false,
         },
-        "overflow-x" => match parse_overflow(&val_lower) {
+        "overflow-x" => match parse_overflow(val_lower) {
             Some(ov) => {
                 style.overflow_x = Some(ov);
                 true
             }
             None => false,
         },
-        "overflow-y" => match parse_overflow(&val_lower) {
+        "overflow-y" => match parse_overflow(val_lower) {
             Some(ov) => {
                 style.overflow_y = Some(ov);
                 true
@@ -581,18 +777,18 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
         "border-right" => apply_border_side_shorthand(style, val, BorderSide::Right),
         "border-bottom" => apply_border_side_shorthand(style, val, BorderSide::Bottom),
         "border-left" => apply_border_side_shorthand(style, val, BorderSide::Left),
-        "border-width" => match parse_border_width(&val_lower) {
+        "border-width" => match parse_border_width(val_lower) {
             Some(w) => {
                 style.border_width = Some(w);
                 true
             }
             None => false,
         },
-        "border-top-width" => set_border_side_width(&mut style.border_widths.top, &val_lower),
-        "border-right-width" => set_border_side_width(&mut style.border_widths.right, &val_lower),
-        "border-bottom-width" => set_border_side_width(&mut style.border_widths.bottom, &val_lower),
-        "border-left-width" => set_border_side_width(&mut style.border_widths.left, &val_lower),
-        "border-style" => match parse_border_style(&val_lower) {
+        "border-top-width" => set_border_side_width(&mut style.border_widths.top, val_lower),
+        "border-right-width" => set_border_side_width(&mut style.border_widths.right, val_lower),
+        "border-bottom-width" => set_border_side_width(&mut style.border_widths.bottom, val_lower),
+        "border-left-width" => set_border_side_width(&mut style.border_widths.left, val_lower),
+        "border-style" => match parse_border_style(val_lower) {
             Some(bs) => {
                 style.border_style = Some(bs);
                 true
@@ -610,19 +806,19 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             }
             None => false,
         },
-        "border-radius" => apply_border_radius_shorthand(style, &val_lower),
-        "border-top-left-radius" => set_radius_corner(&mut style.border_radii.top_left, &val_lower),
+        "border-radius" => apply_border_radius_shorthand(style, val_lower),
+        "border-top-left-radius" => set_radius_corner(&mut style.border_radii.top_left, val_lower),
         "border-top-right-radius" => {
-            set_radius_corner(&mut style.border_radii.top_right, &val_lower)
+            set_radius_corner(&mut style.border_radii.top_right, val_lower)
         }
         "border-bottom-right-radius" => {
-            set_radius_corner(&mut style.border_radii.bottom_right, &val_lower)
+            set_radius_corner(&mut style.border_radii.bottom_right, val_lower)
         }
         "border-bottom-left-radius" => {
-            set_radius_corner(&mut style.border_radii.bottom_left, &val_lower)
+            set_radius_corner(&mut style.border_radii.bottom_left, val_lower)
         }
         "outline" => apply_outline_shorthand(style, val),
-        "outline-width" => match parse_border_width(&val_lower) {
+        "outline-width" => match parse_border_width(val_lower) {
             Some(w) => {
                 style.outline_width = Some(w);
                 true
@@ -636,7 +832,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             }
             None => false,
         },
-        "outline-offset" => match parse_px(&val_lower) {
+        "outline-offset" => match parse_px(val_lower) {
             Some(o) => {
                 style.outline_offset = Some(o);
                 true
@@ -645,7 +841,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
         },
         "transform" => apply_transform(style, val),
         "visibility" => {
-            let v = match val_lower.as_str() {
+            let v = match val_lower {
                 "visible" => Visibility::Visible,
                 "hidden" | "collapse" => Visibility::Hidden,
                 _ => return false,
@@ -654,7 +850,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "pointer-events" => {
-            let pe = match val_lower.as_str() {
+            let pe = match val_lower {
                 "auto" => PointerEvents::Auto,
                 "none" => PointerEvents::None,
                 _ => return false,
@@ -662,7 +858,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             style.pointer_events = Some(pe);
             true
         }
-        "opacity" => match parse_finite_f32(&val_lower) {
+        "opacity" => match parse_finite_f32(val_lower) {
             Some(v) => {
                 style.opacity = Some(v.clamp(0.0, 1.0));
                 true
@@ -671,7 +867,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
         },
         "box-shadow" => apply_box_shadow(style, val),
         "cursor" => {
-            let c = match val_lower.as_str() {
+            let c = match val_lower {
                 "default" | "auto" => Cursor::Default,
                 "pointer" => Cursor::Pointer,
                 "text" => Cursor::Text,
@@ -698,7 +894,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "font-style" => {
-            let italic = match val_lower.as_str() {
+            let italic = match val_lower {
                 "italic" | "oblique" => true,
                 "normal" => false,
                 _ => return false,
@@ -706,7 +902,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             style.font_italic = Some(italic);
             true
         }
-        "font-size" => match parse_px(&val_lower) {
+        "font-size" => match parse_px(val_lower) {
             Some(v) => {
                 style.font_size = Some(v);
                 true
@@ -714,7 +910,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             None => false,
         },
         "font-weight" => {
-            let fw = match val_lower.as_str() {
+            let fw = match val_lower {
                 "normal" => FontWeight::Normal,
                 "bold" => FontWeight::Bold,
                 other => {
@@ -741,18 +937,18 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                 style.line_height = None;
                 return true;
             }
-            if let Some(v) = parse_px(&val_lower) {
+            if let Some(v) = parse_px(val_lower) {
                 style.line_height = Some(v);
                 return true;
             }
-            if let Some(v) = parse_finite_f32(&val_lower) {
+            if let Some(v) = parse_finite_f32(val_lower) {
                 style.line_height = Some(v);
                 return true;
             }
             false
         }
         "text-align" => {
-            let ta = match val_lower.as_str() {
+            let ta = match val_lower {
                 "left" | "start" => TextAlign::Left,
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::Right,
@@ -762,7 +958,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "text-transform" => {
-            let tt = match val_lower.as_str() {
+            let tt = match val_lower {
                 "none" => TextTransform::None,
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
@@ -773,7 +969,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "white-space" => {
-            let ws = match val_lower.as_str() {
+            let ws = match val_lower {
                 "normal" => WhiteSpace::Normal,
                 "nowrap" => WhiteSpace::Nowrap,
                 "pre" => WhiteSpace::Pre,
@@ -784,7 +980,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             true
         }
         "text-overflow" => {
-            let ellipsis = match val_lower.as_str() {
+            let ellipsis = match val_lower {
                 "ellipsis" => true,
                 "clip" => false,
                 _ => return false,
@@ -809,7 +1005,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
                 style.letter_spacing = Some(0.0);
                 return true;
             }
-            match parse_px(&val_lower) {
+            match parse_px(val_lower) {
                 Some(v) => {
                     style.letter_spacing = Some(v);
                     true
@@ -818,7 +1014,7 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             }
         }
         "object-fit" => {
-            let fit = match val_lower.as_str() {
+            let fit = match val_lower {
                 "fill" => ObjectFit::Fill,
                 "contain" => ObjectFit::Contain,
                 "cover" => ObjectFit::Cover,
@@ -856,21 +1052,297 @@ pub fn apply_css_property(style: &mut NativeStyle, prop: &str, value: &str) -> b
             }
             matched
         }
-        // Harmless non-layout properties accepted without warnings.
-        "box-sizing"
-        | "transition"
-        | "animation"
-        | "user-select"
-        | "-webkit-user-select"
-        | "appearance"
-        | "-webkit-appearance"
-        | "will-change"
-        | "resize"
-        | "scroll-behavior"
-        | "object-position" => true,
-        other if other.starts_with("transition-") || other.starts_with("animation-") => true,
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            if val_lower == "none" {
+                style.backdrop_blur = Some(0.0);
+                return true;
+            }
+            let mut matched = false;
+            for tok in split_ws_top_level(val_lower) {
+                let Some(open) = tok.find('(') else {
+                    return false;
+                };
+                let Some(inner) = tok[open + 1..].strip_suffix(')') else {
+                    return false;
+                };
+                let name = tok[..open].trim();
+                if name == "blur" {
+                    let Some(px) = parse_px(inner) else {
+                        return false;
+                    };
+                    style.backdrop_blur = Some(px);
+                    matched = true;
+                } else if matches!(
+                    name,
+                    "saturate"
+                        | "brightness"
+                        | "contrast"
+                        | "grayscale"
+                        | "hue-rotate"
+                        | "invert"
+                        | "opacity"
+                        | "sepia"
+                        | "drop-shadow"
+                ) {
+                    matched = true;
+                } else {
+                    return false;
+                }
+            }
+            matched
+        }
+        "font-variant-numeric" => {
+            let mut matched = false;
+            for tok in val_lower.split_whitespace() {
+                match tok {
+                    "normal" => {
+                        style.font_variant_numeric = Some(FontVariantNumeric::Normal);
+                        matched = true;
+                    }
+                    "tabular-nums" => {
+                        style.font_variant_numeric = Some(FontVariantNumeric::TabularNums);
+                        matched = true;
+                    }
+                    "slashed-zero" => {
+                        style.font_variant_numeric = Some(FontVariantNumeric::SlashedZero);
+                        matched = true;
+                    }
+                    "ordinal" => {
+                        style.font_variant_numeric = Some(FontVariantNumeric::Ordinal);
+                        matched = true;
+                    }
+                    "proportional-nums" => {
+                        style.font_variant_numeric = Some(FontVariantNumeric::ProportionalNums);
+                        matched = true;
+                    }
+                    "lining-nums" | "oldstyle-nums" => {
+                        matched = true;
+                    }
+                    _ => return false,
+                }
+            }
+            matched
+        }
+        "touch-action" => {
+            let mut matched = false;
+            for tok in val_lower.split_whitespace() {
+                match tok {
+                    "auto" => {
+                        style.touch_action = Some(TouchAction::Auto);
+                        matched = true;
+                    }
+                    "none" => {
+                        style.touch_action = Some(TouchAction::None);
+                        matched = true;
+                    }
+                    "pan-x" | "pan-left" | "pan-right" => {
+                        style.touch_action = Some(TouchAction::PanX);
+                        matched = true;
+                    }
+                    "pan-y" | "pan-up" | "pan-down" => {
+                        style.touch_action = Some(TouchAction::PanY);
+                        matched = true;
+                    }
+                    "manipulation" => {
+                        style.touch_action = Some(TouchAction::Manipulation);
+                        matched = true;
+                    }
+                    "pinch-zoom" => {
+                        style.touch_action = Some(TouchAction::PinchZoom);
+                        matched = true;
+                    }
+                    _ => return false,
+                }
+            }
+            matched
+        }
+        // Harmless non-layout standard properties accepted without warnings.
+        other if is_accepted_noop_property(other) => true,
         _ => false,
     }
+}
+
+fn is_accepted_noop_property(prop: &str) -> bool {
+    matches!(
+        prop,
+        "box-sizing"
+            | "transition"
+            | "animation"
+            | "user-select"
+            | "-webkit-user-select"
+            | "appearance"
+            | "-webkit-appearance"
+            | "will-change"
+            | "resize"
+            | "scroll-behavior"
+            | "object-position"
+            | "overscroll-behavior"
+            | "overscroll-behavior-x"
+            | "overscroll-behavior-y"
+            | "isolation"
+            | "contain"
+            | "content-visibility"
+            | "filter"
+            | "mix-blend-mode"
+            | "accent-color"
+            | "caret-color"
+            | "scrollbar-width"
+            | "scrollbar-color"
+            | "scrollbar-gutter"
+            | "text-wrap"
+            | "word-break"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "hyphens"
+            | "tab-size"
+            | "-webkit-font-smoothing"
+            | "-moz-osx-font-smoothing"
+            | "text-rendering"
+            | "font-feature-settings"
+            | "vertical-align"
+            | "list-style"
+            | "list-style-type"
+            | "border-collapse"
+            | "border-spacing"
+            | "table-layout"
+            | "flex-flow"
+            | "place-content"
+            | "place-self"
+            | "grid-area"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "grid-auto-flow"
+            | "grid-auto-columns"
+            | "grid-auto-rows"
+            | "inset-inline"
+            | "inset-block"
+            | "padding-inline"
+            | "padding-block"
+            | "margin-inline"
+            | "margin-block"
+            | "inline-size"
+            | "block-size"
+            | "outline-style"
+            | "fill"
+            | "stroke"
+            | "stroke-width"
+            | "background-size"
+            | "background-position"
+            | "background-repeat"
+            | "background-clip"
+            | "-webkit-background-clip"
+    ) || prop.starts_with("transition-")
+        || prop.starts_with("animation-")
+}
+
+fn is_known_css_property(prop: &str) -> bool {
+    is_accepted_noop_property(prop)
+        || matches!(
+            prop,
+            "display"
+                | "flex-direction"
+                | "flex-wrap"
+                | "justify-content"
+                | "align-items"
+                | "align-self"
+                | "justify-items"
+                | "justify-self"
+                | "place-items"
+                | "flex-grow"
+                | "flex-shrink"
+                | "flex-basis"
+                | "flex"
+                | "gap"
+                | "row-gap"
+                | "column-gap"
+                | "grid-template-columns"
+                | "grid-template-rows"
+                | "grid-column"
+                | "grid-row"
+                | "aspect-ratio"
+                | "order"
+                | "z-index"
+                | "position"
+                | "inset"
+                | "top"
+                | "right"
+                | "bottom"
+                | "left"
+                | "width"
+                | "height"
+                | "min-width"
+                | "max-width"
+                | "min-height"
+                | "max-height"
+                | "padding"
+                | "padding-top"
+                | "padding-right"
+                | "padding-bottom"
+                | "padding-left"
+                | "margin"
+                | "margin-top"
+                | "margin-right"
+                | "margin-bottom"
+                | "margin-left"
+                | "overflow"
+                | "overflow-x"
+                | "overflow-y"
+                | "background-color"
+                | "background"
+                | "background-image"
+                | "color"
+                | "border"
+                | "border-top"
+                | "border-right"
+                | "border-bottom"
+                | "border-left"
+                | "border-width"
+                | "border-top-width"
+                | "border-right-width"
+                | "border-bottom-width"
+                | "border-left-width"
+                | "border-style"
+                | "border-color"
+                | "border-top-color"
+                | "border-right-color"
+                | "border-bottom-color"
+                | "border-left-color"
+                | "border-radius"
+                | "border-top-left-radius"
+                | "border-top-right-radius"
+                | "border-bottom-right-radius"
+                | "border-bottom-left-radius"
+                | "outline"
+                | "outline-width"
+                | "outline-color"
+                | "outline-offset"
+                | "transform"
+                | "visibility"
+                | "pointer-events"
+                | "touch-action"
+                | "opacity"
+                | "backdrop-filter"
+                | "-webkit-backdrop-filter"
+                | "box-shadow"
+                | "cursor"
+                | "font-family"
+                | "font-style"
+                | "font-size"
+                | "font-weight"
+                | "font-variant-numeric"
+                | "line-height"
+                | "text-align"
+                | "text-transform"
+                | "white-space"
+                | "text-overflow"
+                | "-webkit-line-clamp"
+                | "letter-spacing"
+                | "object-fit"
+                | "text-decoration"
+                | "text-decoration-line"
+        )
 }
 
 fn set_edge_dim(slot: &mut Option<Dimension>, val: &str) -> bool {
@@ -1148,7 +1620,7 @@ fn set_border_side_width(slot: &mut Option<f32>, val: &str) -> bool {
 }
 
 fn set_radius_corner(slot: &mut Option<f32>, val: &str) -> bool {
-    match parse_px(val) {
+    match parse_radius(val) {
         Some(r) => {
             *slot = Some(r);
             true
@@ -1160,7 +1632,7 @@ fn set_radius_corner(slot: &mut Option<f32>, val: &str) -> bool {
 fn apply_border_radius_shorthand(style: &mut NativeStyle, val: &str) -> bool {
     let base = split_once_top_level(val, '/').map_or(val, |(a, _)| a.trim());
     let parts = split_ws_top_level(base);
-    let radii: Option<Vec<f32>> = parts.iter().map(|p| parse_px(p)).collect();
+    let radii: Option<Vec<f32>> = parts.iter().map(|p| parse_radius(p)).collect();
     let Some(radii) = radii else {
         return false;
     };
@@ -1634,13 +2106,33 @@ enum PseudoState {
     Disabled,
 }
 
+/// Extract all CSS custom property declarations (`--name: value`) from a stylesheet.
+pub fn extract_css_variables(input: &str) -> BTreeMap<String, String> {
+    let cleaned = strip_comments(input);
+    let mut variables = BTreeMap::new();
+    let mut rules = Vec::new();
+    collect_css_rules(&cleaned, None, &mut variables, &mut rules);
+    variables
+}
+
 /// Parse a CSS stylesheet into class/id/tag/variable maps and collect warnings
 /// for unsupported properties.
 pub fn parse_css(input: &str) -> CssStylesheet {
+    parse_css_with_vars(input, &BTreeMap::new())
+}
+
+/// Parse a CSS stylesheet using `global_vars` as cross-file fallback custom properties.
+/// Local custom property declarations in `input` override entries from `global_vars`.
+pub fn parse_css_with_vars(input: &str, global_vars: &BTreeMap<String, String>) -> CssStylesheet {
     let cleaned = strip_comments(input);
     let mut sheet = CssStylesheet::default();
     let mut rules = Vec::new();
     collect_css_rules(&cleaned, None, &mut sheet.variables, &mut rules);
+
+    let mut merged_vars = global_vars.clone();
+    for (k, v) in &sheet.variables {
+        merged_vars.insert(k.clone(), v.clone());
+    }
 
     for rule in rules {
         if rule.declarations.is_empty() {
@@ -1651,7 +2143,7 @@ pub fn parse_css(input: &str) -> CssStylesheet {
             if prop.starts_with("--") {
                 continue;
             }
-            let resolved_val = resolve_css_vars(&raw_val, &sheet.variables, 0);
+            let resolved_val = resolve_css_vars(&raw_val, &merged_vars, 0);
             if !apply_css_property(&mut rule_style, &prop, &resolved_val) {
                 sheet.warnings.push(format!(
                     "unsupported CSS property or value: {}: {}",
@@ -1863,7 +2355,11 @@ fn parse_media_min_width(prelude: &str) -> Option<Breakpoint> {
     Some(bp)
 }
 
-fn resolve_css_vars(value: &str, vars: &BTreeMap<String, String>, depth: usize) -> String {
+pub(crate) fn resolve_css_vars(
+    value: &str,
+    vars: &BTreeMap<String, String>,
+    depth: usize,
+) -> String {
     if depth >= 8 || !value.contains("var(") && !value.contains("VAR(") {
         return value.to_string();
     }
@@ -2303,7 +2799,7 @@ fn find_matching_brace(input: &str, start_after_open: usize) -> Option<usize> {
     None
 }
 
-fn find_matching_paren(input: &str, start_after_open: usize) -> Option<usize> {
+pub(crate) fn find_matching_paren(input: &str, start_after_open: usize) -> Option<usize> {
     let mut depth = 1usize;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
@@ -2361,7 +2857,7 @@ fn split_once_top_level(input: &str, sep: char) -> Option<(&str, &str)> {
     None
 }
 
-fn split_top_level(input: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
@@ -2401,7 +2897,7 @@ fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-fn split_ws_top_level(input: &str) -> Vec<&str> {
+pub(crate) fn split_ws_top_level(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;

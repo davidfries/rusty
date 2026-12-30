@@ -1343,7 +1343,10 @@ export type Node = ReactNode;
         TypeIR::Array(Box::new(TypeIR::String))
     );
     assert_eq!(alias_target("NonNullName"), TypeIR::String);
-    assert_eq!(alias_target("Pair"), TypeIR::Array(Box::new(TypeIR::Any)));
+    assert_eq!(
+        alias_target("Pair"),
+        TypeIR::Tuple(vec![TypeIR::Number, TypeIR::String])
+    );
     assert_eq!(alias_target("Node"), TypeIR::Named("ReactNode".to_string()));
 }
 
@@ -1919,4 +1922,432 @@ export default function App() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lowers_wave2_js_exprs_super_browser_bridges_inline_vars_and_events() {
+    let css = parse_css(":root { --accent: #38bdf8; }");
+    let source = r#"
+class Base {
+  value: number = 0;
+  greet() { return "base"; }
+}
+
+export class Child extends Base {
+  geometryId: number = 0;
+  constructor(x: number) {
+    super(x);
+  }
+  nextId() {
+    const prev = this.geometryId++;
+    const next = ++this.geometryId;
+    const parentVal = super.value;
+    const greeting = super.greet();
+    return prev + next + parentVal;
+  }
+}
+
+export function scan(s: string, obj: Record<string, number>) {
+  const r1 = /\s+/g;
+  const r2 = /^\d{10}$/;
+  const r3 = /^#[0-9a-f]{6}$/i;
+  let m: any = null;
+  let i = 0;
+  const idx = i++;
+  while ((m = r1.exec(s)) !== null) {
+    delete obj["tmp"];
+  }
+  const env = import.meta.env;
+  const el = document.createElement("canvas");
+  const body = document.body;
+  const vis = document.visibilityState;
+  const fsEl = document.fullscreenElement;
+  const fonts = document.fonts;
+  const gpu = navigator.gpu;
+  const rawDoc = document;
+  const rawNav = navigator;
+  const w = new Worker("w.js");
+  const img = new Image();
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const ac = new AbortController();
+  const sp = new URLSearchParams("a=1");
+  const p = new Path2D();
+  return { r1, r2, r3, idx, env, el, body, vis, fsEl, fonts, gpu, rawDoc, rawNav, w, img, enc, dec, ac, sp, p };
+}
+
+export function Interactive() {
+  return (
+    <div
+      style={{ color: "var(--accent)" }}
+      onPointerDown={() => {}}
+      onPointerUp={() => {}}
+      onPointerMove={() => {}}
+      onPointerCancel={() => {}}
+      onPointerEnter={() => {}}
+      onPointerLeave={() => {}}
+      onPointerOver={() => {}}
+      onPointerOut={() => {}}
+      onMouseOver={() => {}}
+      onMouseOut={() => {}}
+      onMouseMove={() => {}}
+      onWheel={() => {}}
+      onContextMenu={() => {}}
+      onDragStart={() => {}}
+      onDragOver={() => {}}
+      onDrop={() => {}}
+      onTouchStart={() => {}}
+      onTouchMove={() => {}}
+      onTouchEnd={() => {}}
+      onKeyPress={() => {}}
+      onCustom={() => {}}
+    />
+  );
+}
+"#;
+    let module = parse_source_file("src/wave2.tsx", source, &css).expect("parse wave2");
+    assert!(
+        !module
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error),
+        "unexpected errors: {:?}",
+        module.diagnostics
+    );
+    assert!(
+        !module
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_CLASS_EXTENDS"),
+        "named extends must not warn RUSTY_CLASS_EXTENDS: {:?}",
+        module.diagnostics
+    );
+    assert!(
+        !module.diagnostics.iter().any(|d| d.code == "RUSTY_STYLE"),
+        "inline var(--accent) must resolve cleanly: {:?}",
+        module.diagnostics
+    );
+    assert!(
+        module
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_UNSUPPORTED_EVENT")
+    );
+    assert!(
+        module
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RUSTY_WGPU_PORTED" && d.severity == Severity::Info)
+    );
+
+    // Class extends + super(...) + super.prop + super.method() + expression UpdateExpression
+    let child = module.classes.iter().find(|c| c.name == "Child").unwrap();
+    assert_eq!(child.super_class.as_deref(), Some("Base"));
+    assert!(matches!(
+        &child.constructor_body[0],
+        StmtIR::Expr(ExprIR::SuperCall(args)) if args.len() == 1
+    ));
+    let next_id = child.methods.iter().find(|m| m.name == "nextId").unwrap();
+    assert!(matches!(
+        &next_id.body[0],
+        StmtIR::Let {
+            init: ExprIR::Update {
+                op: rusty_ir::UpdateOp::Inc,
+                prefix: false,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &next_id.body[1],
+        StmtIR::Let {
+            init: ExprIR::Update {
+                op: rusty_ir::UpdateOp::Inc,
+                prefix: true,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &next_id.body[2],
+        StmtIR::Let {
+            init: ExprIR::SuperMember(prop),
+            ..
+        } if prop == "value"
+    ));
+    assert!(matches!(
+        &next_id.body[3],
+        StmtIR::Let {
+            init: ExprIR::MethodCall { receiver, method, .. },
+            ..
+        } if matches!(receiver.as_ref(), ExprIR::Ident(s) if s == "super") && method == "greet"
+    ));
+
+    // RegExp literals, delete, import.meta.env, assignment in while test, bridged browser APIs
+    let scan = module.helpers.iter().find(|h| h.name == "scan").unwrap();
+    let let_init = |name: &str| {
+        scan.body
+            .iter()
+            .find_map(|s| match s {
+                StmtIR::Let { name: n, init, .. } if n == name => Some(init),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing let {name}"))
+    };
+    assert_eq!(
+        let_init("r1"),
+        &ExprIR::RegExpLit {
+            pattern: r"\s+".to_string(),
+            flags: "g".to_string(),
+        }
+    );
+    assert_eq!(
+        let_init("r2"),
+        &ExprIR::RegExpLit {
+            pattern: r"^\d{10}$".to_string(),
+            flags: String::new(),
+        }
+    );
+    assert_eq!(
+        let_init("r3"),
+        &ExprIR::RegExpLit {
+            pattern: r"^#[0-9a-f]{6}$".to_string(),
+            flags: "i".to_string(),
+        }
+    );
+    assert!(matches!(
+        let_init("idx"),
+        ExprIR::Update {
+            op: rusty_ir::UpdateOp::Inc,
+            prefix: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        scan.body.iter().find(|s| matches!(s, StmtIR::While { .. })),
+        Some(StmtIR::While { test, body })
+            if matches!(test, ExprIR::Binary { left, .. } if matches!(left.as_ref(), ExprIR::Assign { .. }))
+                && matches!(body.first(), Some(StmtIR::Expr(ExprIR::Delete(_))))
+    ));
+    assert_eq!(
+        let_init("env"),
+        &ExprIR::Member {
+            object: Box::new(ExprIR::ImportMeta),
+            property: "env".to_string(),
+        }
+    );
+    assert!(matches!(
+        let_init("el"),
+        ExprIR::MethodCall { receiver, method, .. }
+            if matches!(receiver.as_ref(), ExprIR::Ident(id) if id == "document")
+                && method == "createElement"
+    ));
+    for name in ["body", "vis", "fsEl", "fonts"] {
+        assert!(
+            matches!(let_init(name), ExprIR::Member { .. }),
+            "expected {name} to lower as Member, got {:?}",
+            let_init(name)
+        );
+    }
+    assert!(matches!(
+        let_init("gpu"),
+        ExprIR::Member { object, property }
+            if matches!(object.as_ref(), ExprIR::Ident(id) if id == "navigator") && property == "gpu"
+    ));
+    assert_eq!(let_init("rawDoc"), &ExprIR::Ident("document".to_string()));
+    assert_eq!(let_init("rawNav"), &ExprIR::Ident("navigator".to_string()));
+
+    // Expanded events + inline CSS var color resolution
+    let interactive = module
+        .components
+        .iter()
+        .find(|c| c.name == "Interactive")
+        .unwrap();
+    let ViewNodeIR::Element(div) = &interactive.body else {
+        panic!("expected div");
+    };
+    assert_eq!(div.style.color, Some(Color::rgb(56, 189, 248)));
+    let events: Vec<EventKind> = div.events.iter().map(|e| e.event).collect();
+    assert_eq!(
+        events,
+        vec![
+            EventKind::PointerDown,
+            EventKind::PointerUp,
+            EventKind::PointerMove,
+            EventKind::PointerCancel,
+            EventKind::MouseEnter,
+            EventKind::MouseLeave,
+            EventKind::MouseEnter,
+            EventKind::MouseLeave,
+            EventKind::MouseEnter,
+            EventKind::MouseLeave,
+            EventKind::MouseMove,
+            EventKind::Wheel,
+            EventKind::ContextMenu,
+            EventKind::DragStart,
+            EventKind::DragOver,
+            EventKind::Drop,
+            EventKind::TouchStart,
+            EventKind::TouchMove,
+            EventKind::TouchEnd,
+            EventKind::KeyPress,
+        ]
+    );
+}
+
+#[test]
+fn builds_module_ir_graph_with_colliding_names_and_resolution() {
+    let proj = TempProject::new("rusty_module_graph");
+    proj.write("package.json", r#"{ "name": "module-graph-test" }"#);
+    proj.write(
+        "src/geo/alpha.ts",
+        r#"
+const RAD = 0.01745;
+const KEY = "alpha";
+interface Row { id: number; }
+class Cache { size: number = 1; }
+export function alphaVal(x: number): number { return x * RAD; }
+export default Cache;
+"#,
+    );
+    proj.write(
+        "src/geo/beta.ts",
+        r#"
+const RAD = 57.2957;
+const KEY = "beta";
+interface Row { label: string; }
+class Cache { count: number = 2; }
+export function betaVal(x: number): number { return x * RAD; }
+"#,
+    );
+    proj.write(
+        "src/geo/index.ts",
+        r#"
+export { alphaVal } from "./alpha.js";
+export * from "./beta";
+"#,
+    );
+    proj.write(
+        "src/App.tsx",
+        r#"
+import AlphaCache, { alphaVal } from "./geo/alpha";
+import { betaVal } from "./geo";
+import type { Row } from "@/geo/beta";
+
+export function App() {
+  return <div>{alphaVal(1) + betaVal(1)}</div>;
+}
+export default App;
+"#,
+    );
+
+    let app = parse_project(&proj.0).expect("parse module graph");
+    assert!(!app.has_errors(), "errors: {:?}", app.diagnostics);
+    assert_eq!(app.modules.len(), 4);
+
+    let alpha = app
+        .modules
+        .iter()
+        .find(|m| m.source_path == "src/geo/alpha.ts")
+        .unwrap();
+    let beta = app
+        .modules
+        .iter()
+        .find(|m| m.source_path == "src/geo/beta.ts")
+        .unwrap();
+    let index = app
+        .modules
+        .iter()
+        .find(|m| m.source_path == "src/geo/index.ts")
+        .unwrap();
+    let entry = app
+        .modules
+        .iter()
+        .find(|m| m.source_path == "src/App.tsx")
+        .unwrap();
+
+    assert_eq!(alpha.mod_path, vec!["geo", "alpha"]);
+    assert_eq!(beta.mod_path, vec!["geo", "beta"]);
+    assert_eq!(index.mod_path, vec!["geo", "index"]);
+    assert_eq!(entry.mod_path, vec!["app"]);
+
+    // Both modules preserve their own unmodified private names!
+    for (m, expected_key) in [(alpha, "alpha"), (beta, "beta")] {
+        assert!(m.constants.iter().any(|c| c.name == "RAD"));
+        assert!(
+            m.constants
+                .iter()
+                .any(|c| c.name == "KEY" && c.init == ExprIR::StringLit(expected_key.to_string()))
+        );
+        assert!(
+            m.types
+                .iter()
+                .any(|t| matches!(t, TypeDef::Struct { name, .. } if name == "Row"))
+        );
+        assert!(m.classes.iter().any(|c| c.name == "Cache"));
+    }
+    assert_eq!(alpha.default_export.as_deref(), Some("Cache"));
+    assert_eq!(alpha.named_exports, vec!["alphaVal".to_string()]);
+    assert_eq!(beta.default_export, None);
+    assert_eq!(beta.named_exports, vec!["betaVal".to_string()]);
+
+    // Re-export resolution (.js -> .ts and extensionless)
+    assert_eq!(index.re_exports.len(), 2);
+    assert_eq!(
+        index.re_exports[0].resolved_module.as_deref(),
+        Some("src/geo/alpha.ts")
+    );
+    assert_eq!(
+        index.re_exports[0].specifiers,
+        vec![("alphaVal".to_string(), "alphaVal".to_string())]
+    );
+    assert_eq!(
+        index.re_exports[1].resolved_module.as_deref(),
+        Some("src/geo/beta.ts")
+    );
+    assert!(index.re_exports[1].specifiers.is_empty());
+
+    // Import resolution (relative extensionless, directory index, @/ alias, type-only)
+    assert_eq!(entry.imports.len(), 3);
+    assert_eq!(
+        entry.imports[0].resolved_module.as_deref(),
+        Some("src/geo/alpha.ts")
+    );
+    assert_eq!(
+        entry.imports[1].resolved_module.as_deref(),
+        Some("src/geo/index.ts")
+    );
+    assert_eq!(
+        entry.imports[2].resolved_module.as_deref(),
+        Some("src/geo/beta.ts")
+    );
+    assert!(entry.imports[2].specifiers[0].is_type);
+    assert_eq!(entry.default_export.as_deref(), Some("App"));
+    assert_eq!(entry.named_exports, vec!["App".to_string()]);
+
+    // Collision handling in compute_mod_paths
+    let paths = rusty_frontend::compute_mod_paths(&[
+        "src/Foo.ts".to_string(),
+        "src/foo.tsx".to_string(),
+        "src/type.ts".to_string(),
+        "frontend/src/utils/bar-baz.ts".to_string(),
+    ]);
+    assert_eq!(paths["src/Foo.ts"], vec!["foo"]);
+    assert_eq!(paths["src/foo.tsx"], vec!["foo_2"]);
+    assert_eq!(paths["src/type.ts"], vec!["type_"]);
+    assert_eq!(
+        paths["frontend/src/utils/bar-baz.ts"],
+        vec!["utils", "bar_baz"]
+    );
+
+    // frontend/src @/ alias resolution
+    let known: std::collections::HashSet<String> = ["frontend/src/lib/util.ts".to_string()]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        rusty_frontend::resolve_ts_import("frontend/src/App.tsx", "@/lib/util", &known).as_deref(),
+        Some("frontend/src/lib/util.ts")
+    );
 }

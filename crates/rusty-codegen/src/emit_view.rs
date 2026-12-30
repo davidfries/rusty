@@ -8,8 +8,8 @@ use rusty_ir::{
 use crate::emit_expr::{
     BindingInfo, CodegenCtx, Scope, VarKind, clone_preamble, collect_free_vars_expr,
     collect_free_vars_stmts, collect_free_vars_view, emit_bool_expr, emit_expr, emit_expr_as_str,
-    emit_expr_owned, emit_stmts, find_reassigned_locals, infer_expr_type, is_string_expr,
-    wrap_optional_value,
+    emit_expr_owned, emit_stmts, find_reassigned_locals, infer_expr_type, is_option_expr,
+    is_string_expr, wrap_optional_value,
 };
 use crate::emit_style::{
     dynamic_style_field, dynamic_style_field_expects_number, emit_color, emit_style_expr,
@@ -56,6 +56,12 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
                             emit_expr(e, ctx, scope)
                         )
                     }
+                    Some(TypeIR::Option(_)) => {
+                        format!(
+                            "{pad}text({}.as_ref().map(|__v| format!(\"{{__v}}\")).unwrap_or_default())",
+                            emit_expr(e, ctx, scope)
+                        )
+                    }
                     _ => format!("{pad}text(format!(\"{{}}\", {}))", emit_expr(e, ctx, scope)),
                 }
             }
@@ -84,17 +90,31 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
             item_var,
             index_var,
             key_expr,
+            item_stmts,
             item_view,
         } => emit_list(
             iterable,
             item_var,
             index_var.as_deref(),
             key_expr.as_ref(),
+            item_stmts,
             item_view,
             ctx,
             scope,
             depth,
         ),
+        ViewNodeIR::Block { stmts, view } => {
+            let mut inner_scope = scope.child();
+            let mutables = crate::emit_expr::find_reassigned_locals(stmts);
+            let stmts_code =
+                crate::emit_expr::emit_stmts(stmts, ctx, &mut inner_scope, &mutables, depth + 1);
+            let view_code = emit_view(view, ctx, &inner_scope, depth + 1);
+            if stmts_code.is_empty() {
+                view_code
+            } else {
+                format!("{pad}{{\n{stmts_code}\n{view_code}\n{pad}}}")
+            }
+        }
         ViewNodeIR::Fragment(children) => {
             if children.is_empty() {
                 format!("{pad}empty()")
@@ -192,7 +212,17 @@ pub fn emit_view(node: &ViewNodeIR, ctx: &CodegenCtx, scope: &Scope, depth: usiz
             children,
         } => {
             let ctx_lit = escape_rust_string(context_name);
-            let val_code = emit_expr_owned(value, ctx, scope);
+            let val_scope = if ctx.module_mode {
+                let expected = ctx
+                    .contexts
+                    .get(context_name)
+                    .map(|c| c.value_type.clone())
+                    .filter(|t| !matches!(t, TypeIR::Any));
+                scope.with_expected_type(expected)
+            } else {
+                scope.clone()
+            };
+            let val_code = emit_expr_owned(value, ctx, &val_scope);
             let free = children
                 .iter()
                 .flat_map(|c| collect_free_vars_view(c, ctx, scope, &HashSet::new()))
@@ -928,15 +958,36 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
             EventKind::MouseUp => "on_mouse_up",
             EventKind::MouseEnter => "on_mouse_enter",
             EventKind::MouseLeave => "on_mouse_leave",
+            EventKind::PointerDown => "on_pointer_down",
+            EventKind::PointerUp => "on_pointer_up",
+            EventKind::PointerMove => "on_pointer_move",
+            EventKind::PointerCancel => "on_pointer_cancel",
+            EventKind::MouseMove => "on_mouse_move",
+            EventKind::Wheel => "on_wheel",
+            EventKind::ContextMenu => "on_context_menu",
+            EventKind::DragStart => "on_drag_start",
+            EventKind::DragOver => "on_drag_over",
+            EventKind::Drop => "on_drop",
+            EventKind::TouchStart => "on_touch_start",
+            EventKind::TouchMove => "on_touch_move",
+            EventKind::TouchEnd => "on_touch_end",
+            EventKind::KeyPress => "on_key_press",
             EventKind::Scroll => unreachable!(),
         }
     };
     let takes_string = !uses_checked
         && matches!(
             ev.event,
-            EventKind::Change | EventKind::Input | EventKind::KeyDown | EventKind::KeyUp
+            EventKind::Change
+                | EventKind::Input
+                | EventKind::KeyDown
+                | EventKind::KeyUp
+                | EventKind::KeyPress
         );
-    let is_key_event = matches!(ev.event, EventKind::KeyDown | EventKind::KeyUp);
+    let is_key_event = matches!(
+        ev.event,
+        EventKind::KeyDown | EventKind::KeyUp | EventKind::KeyPress
+    );
     let arg_name = if uses_checked {
         "__checked"
     } else if is_key_event {
@@ -949,6 +1000,7 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
         ExprIR::ArrowFn { params, body, .. } => {
             let mut bound = HashSet::new();
             let mut inner_scope = scope.child();
+            let mut event_preamble = String::new();
             if uses_checked {
                 inner_scope.event_checked_var = Some(arg_name.to_string());
                 if let Some(p) = params.first() {
@@ -962,17 +1014,32 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
                     inner_scope.event_value_var = Some(arg_name.to_string());
                 }
                 if let Some(p) = params.first() {
+                    let rp = var_ident(&p.name);
                     bound.insert(p.name.clone());
-                    bound.insert(var_ident(&p.name));
-                    inner_scope.insert(
-                        p.name.clone(),
-                        BindingInfo {
-                            rust_name: arg_name.to_string(),
-                            kind: VarKind::LambdaParam,
-                            ty: Some(TypeIR::String),
-                            is_fetch_response: false,
-                        },
-                    );
+                    bound.insert(rp.clone());
+                    if !is_key_event && arrow_body_uses_event_target(body, &p.name) {
+                        event_preamble =
+                            format!("let mut {rp} = ChangeEvent::from_value({arg_name}.clone()); ");
+                        inner_scope.insert(
+                            p.name.clone(),
+                            BindingInfo {
+                                rust_name: rp,
+                                kind: VarKind::LambdaParam,
+                                ty: Some(TypeIR::Named("ChangeEvent".to_string())),
+                                is_fetch_response: false,
+                            },
+                        );
+                    } else {
+                        inner_scope.insert(
+                            p.name.clone(),
+                            BindingInfo {
+                                rust_name: arg_name.to_string(),
+                                kind: VarKind::LambdaParam,
+                                ty: Some(TypeIR::String),
+                                is_fetch_response: false,
+                            },
+                        );
+                    }
                 }
             }
             let free = match body {
@@ -995,9 +1062,12 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
                 "move ||".to_string()
             };
             if clones.is_empty() {
-                format!("{sig} {{ {body_code} }}")
+                format!("{sig} {{ {event_preamble}{body_code} }}")
             } else {
-                format!("{{ {} {sig} {{ {body_code} }} }}", clones.join(" "))
+                format!(
+                    "{{ {} {sig} {{ {event_preamble}{body_code} }} }}",
+                    clones.join(" ")
+                )
             }
         }
         ExprIR::Ident(name) => {
@@ -1061,6 +1131,89 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
 
     let _ = depth;
     format!(".{builder_method}({closure})")
+}
+
+fn arrow_body_uses_event_target(body: &ArrowBody, param_name: &str) -> bool {
+    match body {
+        ArrowBody::Expr(e) => expr_uses_event_target(e, param_name),
+        ArrowBody::Block(stmts) => stmts.iter().any(|s| stmt_uses_event_target(s, param_name)),
+    }
+}
+
+fn expr_uses_event_target(expr: &ExprIR, param_name: &str) -> bool {
+    match expr {
+        ExprIR::Member { object, property } => {
+            (matches!(object.as_ref(), ExprIR::Ident(n) if n == param_name) && property == "target")
+                || expr_uses_event_target(object, param_name)
+        }
+        ExprIR::OptionalChain { object, op } => {
+            expr_uses_event_target(object, param_name)
+                || match op {
+                    rusty_ir::OptionalChainOp::Member(p) => {
+                        matches!(object.as_ref(), ExprIR::Ident(n) if n == param_name)
+                            && p == "target"
+                    }
+                    rusty_ir::OptionalChainOp::Index(i) => expr_uses_event_target(i, param_name),
+                    rusty_ir::OptionalChainOp::Call(args)
+                    | rusty_ir::OptionalChainOp::MethodCall { args, .. } => {
+                        args.iter().any(|a| expr_uses_event_target(a, param_name))
+                    }
+                }
+        }
+        ExprIR::Index { object, index } => {
+            expr_uses_event_target(object, param_name) || expr_uses_event_target(index, param_name)
+        }
+        ExprIR::Binary { left, right, .. } => {
+            expr_uses_event_target(left, param_name) || expr_uses_event_target(right, param_name)
+        }
+        ExprIR::Unary { operand, .. } | ExprIR::Await(operand) | ExprIR::Spread(operand) => {
+            expr_uses_event_target(operand, param_name)
+        }
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_uses_event_target(test, param_name)
+                || expr_uses_event_target(consequent, param_name)
+                || expr_uses_event_target(alternate, param_name)
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            expr_uses_event_target(callee, param_name)
+                || args.iter().any(|a| expr_uses_event_target(a, param_name))
+        }
+        ExprIR::MethodCall { receiver, args, .. } => {
+            expr_uses_event_target(receiver, param_name)
+                || args.iter().any(|a| expr_uses_event_target(a, param_name))
+        }
+        _ => false,
+    }
+}
+
+fn stmt_uses_event_target(stmt: &rusty_ir::StmtIR, param_name: &str) -> bool {
+    match stmt {
+        rusty_ir::StmtIR::Let { init, .. }
+        | rusty_ir::StmtIR::Expr(init)
+        | rusty_ir::StmtIR::Return(Some(init))
+        | rusty_ir::StmtIR::Throw(init) => expr_uses_event_target(init, param_name),
+        rusty_ir::StmtIR::Assign { target, value, .. } => {
+            expr_uses_event_target(target, param_name) || expr_uses_event_target(value, param_name)
+        }
+        rusty_ir::StmtIR::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_uses_event_target(test, param_name)
+                || consequent
+                    .iter()
+                    .any(|s| stmt_uses_event_target(s, param_name))
+                || alternate
+                    .as_deref()
+                    .is_some_and(|a| a.iter().any(|s| stmt_uses_event_target(s, param_name)))
+        }
+        _ => false,
+    }
 }
 
 fn expr_uses_event_checked(expr: &ExprIR) -> bool {
@@ -1128,6 +1281,7 @@ fn emit_list(
     item_var: &str,
     index_var: Option<&str>,
     key_expr: Option<&ExprIR>,
+    item_stmts: &[rusty_ir::StmtIR],
     item_view: &ViewNodeIR,
     ctx: &CodegenCtx,
     scope: &Scope,
@@ -1175,6 +1329,23 @@ fn emit_list(
         "_idx"
     };
 
+    let mut setup_lines = vec![format!(
+        "{}let {item_rust} = __{item_rust}.clone();",
+        indent(depth + 2)
+    )];
+    if let Some(idx_rust) = idx_binding.as_ref() {
+        setup_lines.push(format!(
+            "{}let {idx_rust} = __idx as f64;",
+            indent(depth + 2)
+        ));
+    }
+    if !item_stmts.is_empty() {
+        let item_muts = crate::emit_expr::find_reassigned_locals(item_stmts);
+        let item_code =
+            crate::emit_expr::emit_stmts(item_stmts, ctx, &mut inner_scope, &item_muts, depth + 2);
+        setup_lines.push(item_code);
+    }
+
     // Forward list key into ComponentCall when the item view doesn't already carry its own key.
     let body_view =
         if let (Some(k), ViewNodeIR::ComponentCall { key: None, .. }) = (key_expr, item_view) {
@@ -1194,17 +1365,6 @@ fn emit_list(
         } else {
             emit_view(item_view, ctx, &inner_scope, depth + 2)
         };
-
-    let mut setup_lines = vec![format!(
-        "{}let {item_rust} = __{item_rust}.clone();",
-        indent(depth + 2)
-    )];
-    if let Some(idx_rust) = idx_binding {
-        setup_lines.push(format!(
-            "{}let {idx_rust} = __idx as f64;",
-            indent(depth + 2)
-        ));
-    }
 
     format!(
         "{pad}fragment(\n{inner_pad}{iter_expr}.iter().enumerate().map(|({idx_param}, __{item_rust})| {{\n{}\n{body_view}\n{inner_pad}}}).collect::<Vec<VNode>>(),\n{pad})",
@@ -1229,7 +1389,9 @@ fn emit_component_call(
         );
     };
 
-    let call_expr = if let Some(props_struct) = &sig.props_struct_name {
+    let (fn_path, props_struct_path) = ctx.component_call_paths(name, sig);
+
+    let call_expr = if let Some(props_struct) = &props_struct_path {
         let mut emitted_fields = Vec::new();
         let mut provided = HashSet::new();
 
@@ -1278,19 +1440,17 @@ fn emit_component_call(
         let has_jsx_prop = props.iter().any(|(_, e)| matches!(e, ExprIR::Jsx(_)));
         if (sig.has_children && !children.is_empty()) || has_jsx_prop {
             format!(
-                "{{ let __props = {props_struct} {{ {} }}; crate::components::{}(cx, __props) }}",
-                emitted_fields.join(", "),
-                sig.fn_name
+                "{{ let __props = {props_struct} {{ {} }}; {fn_path}(cx, __props) }}",
+                emitted_fields.join(", ")
             )
         } else {
             format!(
-                "crate::components::{}(cx, {props_struct} {{ {} }})",
-                sig.fn_name,
+                "{fn_path}(cx, {props_struct} {{ {} }})",
                 emitted_fields.join(", ")
             )
         }
     } else {
-        format!("crate::components::{}(cx)", sig.fn_name)
+        format!("{fn_path}(cx)")
     };
 
     if let Some(k) = key {
@@ -1314,12 +1474,19 @@ fn emit_prop_value(
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
-    let raw = if matches!(ty, TypeIR::Callback { .. }) {
+    let mut raw = if matches!(ty, TypeIR::Callback { .. }) {
         emit_callback_prop_value(expr, ty, ctx, scope)
     } else {
         let prop_scope = scope.with_expected_type(Some(ty.clone()));
         emit_expr_owned(expr, ctx, &prop_scope)
     };
+    if !optional
+        && !matches!(ty, TypeIR::Option(_) | TypeIR::Any | TypeIR::JsonValue)
+        && is_option_expr(expr, ctx, scope)
+        && !matches!(expr, ExprIR::NullLit)
+    {
+        raw = format!("{raw}.unwrap_or_default()");
+    }
     wrap_optional_value(expr, raw, optional, ty, ctx, scope)
 }
 
@@ -1421,9 +1588,21 @@ fn emit_callback_prop_value(expr: &ExprIR, ty: &TypeIR, ctx: &CodegenCtx, scope:
                 )
             }
         }
-        other => format!(
-            "Callback::new(move |_| {{ {}; }})",
-            emit_expr(other, ctx, scope)
-        ),
+        other => {
+            let free = collect_free_vars_expr(other, ctx, scope, &HashSet::new());
+            let clones = clone_preamble(&free, scope);
+            if clones.is_empty() {
+                format!(
+                    "Callback::new(move |_| {{ {}; }})",
+                    emit_expr(other, ctx, scope)
+                )
+            } else {
+                format!(
+                    "Callback::new({{ {} move |_| {{ {}; }} }})",
+                    clones.join(" "),
+                    emit_expr(other, ctx, scope)
+                )
+            }
+        }
     }
 }

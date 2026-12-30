@@ -6,9 +6,11 @@ pub mod tailwind;
 pub mod types;
 
 pub use colors::{parse_color, tailwind_color};
-pub use css::{apply_css_property, parse_css, parse_dimension};
+pub use css::{
+    apply_css_property, extract_css_variables, parse_css, parse_css_with_vars, parse_dimension,
+};
 pub use defaults::default_tag_style;
-pub use inline::parse_inline_style;
+pub use inline::{parse_inline_style, parse_inline_style_with_vars};
 use tailwind::GradientBuilder;
 pub use tailwind::{parse_tailwind_class, parse_tailwind_classes};
 pub use types::*;
@@ -66,7 +68,12 @@ pub fn resolve_element_style_with_id(
     }
 
     if !inline_entries.is_empty() {
-        let (inline_style, inline_warnings) = parse_inline_style(inline_entries);
+        let (inline_style, inline_warnings) = match stylesheet {
+            Some(sheet) => parse_inline_style_with_vars(inline_entries, &sheet.variables),
+            None => {
+                parse_inline_style_with_vars(inline_entries, &std::collections::BTreeMap::new())
+            }
+        };
         style = style.merge(&inline_style);
         warnings.extend(inline_warnings);
     }

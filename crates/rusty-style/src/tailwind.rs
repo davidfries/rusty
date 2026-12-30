@@ -2,9 +2,9 @@ use crate::colors::{parse_color, tailwind_color};
 use crate::css::{parse_dimension, parse_grid_tracks, parse_px};
 use crate::types::{
     AlignItems, AlignSelf, BorderStyle, BoxShadow, Breakpoint, Color, Cursor, Dimension, Display,
-    Edges, FlexDirection, FlexWrap, FontFamily, FontWeight, GradientStop, GridTrack,
-    JustifyContent, LinearGradient, NativeStyle, ObjectFit, Overflow, PointerEvents, Position,
-    RadialGradient, TextAlign, TextTransform, Visibility, WhiteSpace,
+    Edges, FlexDirection, FlexWrap, FontFamily, FontVariantNumeric, FontWeight, GradientStop,
+    GridTrack, JustifyContent, LinearGradient, NativeStyle, ObjectFit, Overflow, PointerEvents,
+    Position, RadialGradient, TextAlign, TextTransform, TouchAction, Visibility, WhiteSpace,
 };
 
 #[derive(Default)]
@@ -545,15 +545,63 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
             return true;
         }
 
+        // Font variant numeric
+        "tabular-nums" => {
+            s.font_variant_numeric = Some(FontVariantNumeric::TabularNums);
+            return true;
+        }
+        "normal-nums" => {
+            s.font_variant_numeric = Some(FontVariantNumeric::Normal);
+            return true;
+        }
+        "proportional-nums" => {
+            s.font_variant_numeric = Some(FontVariantNumeric::ProportionalNums);
+            return true;
+        }
+        "slashed-zero" => {
+            s.font_variant_numeric = Some(FontVariantNumeric::SlashedZero);
+            return true;
+        }
+
+        // Touch action
+        "touch-auto" => {
+            s.touch_action = Some(TouchAction::Auto);
+            return true;
+        }
+        "touch-none" => {
+            s.touch_action = Some(TouchAction::None);
+            return true;
+        }
+        "touch-pan-x" => {
+            s.touch_action = Some(TouchAction::PanX);
+            return true;
+        }
+        "touch-pan-y" => {
+            s.touch_action = Some(TouchAction::PanY);
+            return true;
+        }
+        "touch-manipulation" => {
+            s.touch_action = Some(TouchAction::Manipulation);
+            return true;
+        }
+        "touch-pinch-zoom" => {
+            s.touch_action = Some(TouchAction::PinchZoom);
+            return true;
+        }
+
+        // Backdrop blur default
+        "backdrop-blur" => {
+            s.backdrop_blur = Some(8.0);
+            return true;
+        }
+
         // Harmless non-layout utility tokens
         "transition"
         | "peer"
         | "antialiased"
         | "subpixel-antialiased"
-        | "tabular-nums"
         | "box-border"
         | "box-content"
-        | "backdrop-blur"
         | "blur"
         | "appearance-none"
         | "resize"
@@ -1334,6 +1382,26 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
         }
     }
 
+    // Backdrop blur
+    if let Some(v) = tok.strip_prefix("backdrop-blur-") {
+        let blur = match v {
+            "none" => 0.0,
+            "xs" => 2.0,
+            "sm" => 4.0,
+            "md" => 12.0,
+            "lg" => 16.0,
+            "xl" => 24.0,
+            "2xl" => 40.0,
+            "3xl" => 64.0,
+            other => match strip_brackets(other).and_then(parse_px) {
+                Some(px) => px,
+                None => return false,
+            },
+        };
+        s.backdrop_blur = Some(blur);
+        return true;
+    }
+
     // Selection, origin, harmless non-layout utility prefixes
     if let Some(v) = tok.strip_prefix("select-") {
         return matches!(v, "none" | "text" | "all" | "auto");
@@ -1344,7 +1412,6 @@ fn apply_utility(s: &mut NativeStyle, tok: &str) -> bool {
         || tok.starts_with("ease-")
         || tok.starts_with("delay-")
         || tok.starts_with("animate-")
-        || tok.starts_with("backdrop-blur-")
         || tok.starts_with("blur-")
         || tok.starts_with("scroll-")
         || tok.starts_with("snap-")

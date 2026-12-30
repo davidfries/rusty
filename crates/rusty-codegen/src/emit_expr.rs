@@ -1,12 +1,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusty_ir::{
-    AppIR, ArrowBody, AssignOp, BinaryOp, ContextDefIR, ElementNode, ExprIR, GeometryIR,
-    MaterialIR, OptionalChainOp, ParamIR, SceneNodeIR, SpreadItem, StmtIR, TemplatePart, TypeDef,
-    TypeIR, UnaryOp, Vec3IR, ViewNodeIR, sanitize_rust_ident,
+    AppIR, ArrowBody, AssignOp, BinaryOp, ClassDefIR, ContextDefIR, ElementNode, ExprIR,
+    GeometryIR, MaterialIR, OptionalChainOp, ParamIR, SceneNodeIR, SpreadItem, StmtIR,
+    TemplatePart, TypeDef, TypeIR, UnaryOp, UpdateOp, Vec3IR, ViewNodeIR, sanitize_rust_ident,
 };
 
-use crate::emit_types::{collect_callback_types, is_dom_event_type_name, type_ir_to_rust};
+use crate::emit_types::{
+    collect_callback_types, collect_inline_structs, inline_struct_name, is_dom_event_type_name,
+    type_ir_to_rust,
+};
 use crate::emit_view::emit_view;
 use crate::util::{
     component_fn_name, const_fn_name, default_props_struct_name, escape_format_literal,
@@ -38,19 +41,39 @@ pub struct ComponentSig {
     pub has_children: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct HelperSig {
+    pub params: Vec<ParamIR>,
+    pub return_type: Option<TypeIR>,
+}
+
 /// Application-wide metadata shared across type, expression, view, and component emission.
 #[derive(Debug, Clone)]
 pub struct CodegenCtx {
     pub struct_fields: HashMap<String, Vec<StructFieldInfo>>,
     pub enum_names: HashSet<String>,
+    pub class_names: HashSet<String>,
+    pub class_super: HashMap<String, String>,
+    pub class_defs: HashMap<String, ClassDefIR>,
+    pub type_aliases: HashMap<String, TypeIR>,
     pub callback_types: HashSet<String>,
     pub constants: HashMap<String, (String, Option<TypeIR>)>,
     pub helpers: HashMap<String, String>,
+    pub helper_sigs: HashMap<String, HelperSig>,
+    pub class_ctor_params: HashMap<String, Vec<ParamIR>>,
+    pub class_method_sigs: HashMap<(String, String), HelperSig>,
     pub custom_hooks: HashSet<String>,
     pub contexts: HashMap<String, ContextDefIR>,
     pub shaders: HashMap<String, String>,
     pub has_css_rules: bool,
     pub component_sigs: HashMap<String, ComponentSig>,
+    pub module_mode: bool,
+    pub const_paths: HashMap<String, String>,
+    pub helper_paths: HashMap<String, String>,
+    pub context_paths: HashMap<String, String>,
+    /// Maps component JS name -> `(fn_call_path, optional props_struct_path)`.
+    pub component_paths: HashMap<String, (String, Option<String>)>,
+    pub type_paths: HashMap<String, String>,
 }
 
 impl CodegenCtx {
@@ -58,6 +81,8 @@ impl CodegenCtx {
         let callback_types = collect_callback_types(app);
         let mut struct_fields = HashMap::new();
         let mut enum_names = HashSet::new();
+        let mut class_names = HashSet::new();
+        let mut type_aliases = HashMap::new();
 
         for td in &app.types {
             match td {
@@ -81,7 +106,66 @@ impl CodegenCtx {
                     enum_names.insert(name.clone());
                     enum_names.insert(type_ident(name));
                 }
-                TypeDef::Alias { .. } => {}
+                TypeDef::Alias { name, target, .. } => {
+                    type_aliases.insert(name.clone(), target.clone());
+                }
+            }
+        }
+
+        // Register hoisted structs for inline TypeScript object types (`{ a: T, b: U }`).
+        for (name, fields) in collect_inline_structs(app) {
+            let infos: Vec<StructFieldInfo> = fields
+                .iter()
+                .map(|f| StructFieldInfo {
+                    js_name: f.name.clone(),
+                    rust_name: if f.rust_name.is_empty() {
+                        var_ident(&f.name)
+                    } else {
+                        sanitize_rust_ident(&f.rust_name)
+                    },
+                    ty: f.ty.clone(),
+                    optional: f.optional,
+                })
+                .collect();
+            struct_fields.entry(name).or_insert(infos);
+        }
+
+        // Register built-in runtime bridge types (DOM, Web Audio, Canvas, Events, Files).
+        register_builtin_struct_fields(&mut struct_fields);
+
+        let mut class_ctor_params = HashMap::new();
+        let mut class_method_sigs = HashMap::new();
+        let mut class_super = HashMap::new();
+        let mut class_defs = HashMap::new();
+        for class in &app.classes {
+            class_names.insert(class.name.clone());
+            class_names.insert(type_ident(&class.name));
+            if let Some(sup) = &class.super_class {
+                class_super.insert(class.name.clone(), sup.clone());
+                class_super.insert(type_ident(&class.name), sup.clone());
+            }
+            class_defs.insert(class.name.clone(), class.clone());
+            class_defs.insert(type_ident(&class.name), class.clone());
+            let infos: Vec<StructFieldInfo> = class
+                .fields
+                .iter()
+                .map(|f| StructFieldInfo {
+                    js_name: f.name.clone(),
+                    rust_name: sanitize_rust_ident(&f.rust_name),
+                    ty: f.ty.clone(),
+                    optional: matches!(f.ty, TypeIR::Option(_)),
+                })
+                .collect();
+            struct_fields.insert(class.name.clone(), infos);
+            class_ctor_params.insert(class.name.clone(), class.constructor_params.clone());
+            class_ctor_params.insert(type_ident(&class.name), class.constructor_params.clone());
+            for m in &class.methods {
+                let sig = HelperSig {
+                    params: m.params.clone(),
+                    return_type: m.return_type.clone(),
+                };
+                class_method_sigs.insert((class.name.clone(), m.name.clone()), sig.clone());
+                class_method_sigs.insert((class.name.clone(), var_ident(&m.name)), sig);
             }
         }
 
@@ -93,11 +177,18 @@ impl CodegenCtx {
         }
 
         let mut helpers = HashMap::new();
+        let mut helper_sigs = HashMap::new();
         let mut custom_hooks = HashSet::new();
         for helper in &app.helpers {
             let fn_name = var_ident(&helper.name);
             helpers.insert(helper.name.clone(), fn_name.clone());
             helpers.insert(fn_name.clone(), fn_name.clone());
+            let sig = HelperSig {
+                params: helper.params.clone(),
+                return_type: helper.return_type.clone(),
+            };
+            helper_sigs.insert(helper.name.clone(), sig.clone());
+            helper_sigs.insert(fn_name.clone(), sig);
             if helper.takes_cx {
                 custom_hooks.insert(helper.name.clone());
                 custom_hooks.insert(fn_name);
@@ -185,15 +276,108 @@ impl CodegenCtx {
         Self {
             struct_fields,
             enum_names,
+            class_names,
+            class_super,
+            class_defs,
+            type_aliases,
             callback_types,
             constants,
             helpers,
+            helper_sigs,
+            class_ctor_params,
+            class_method_sigs,
             custom_hooks,
             contexts,
             shaders,
             has_css_rules: !app.stylesheet.rules.is_empty(),
             component_sigs,
+            module_mode: false,
+            const_paths: HashMap::new(),
+            helper_paths: HashMap::new(),
+            context_paths: HashMap::new(),
+            component_paths: HashMap::new(),
+            type_paths: HashMap::new(),
         }
+    }
+
+    pub fn const_call_path<'a>(&'a self, name: &str) -> Option<&'a str> {
+        if self.module_mode {
+            self.const_paths
+                .get(name)
+                .or_else(|| self.const_paths.get(&var_ident(name)))
+                .map(String::as_str)
+        } else {
+            self.constants
+                .get(name)
+                .map(|(fn_name, _)| fn_name.as_str())
+        }
+    }
+
+    pub fn helper_call_path(&self, name: &str, helper_fn: &str) -> String {
+        if self.module_mode
+            && let Some(path) = self
+                .helper_paths
+                .get(name)
+                .or_else(|| self.helper_paths.get(helper_fn))
+        {
+            return path.clone();
+        }
+        format!("crate::helpers::{helper_fn}")
+    }
+
+    pub fn context_default_path(&self, context_name: &str) -> Option<String> {
+        if self.module_mode {
+            self.context_paths.get(context_name).cloned()
+        } else if self.contexts.contains_key(context_name) {
+            Some(format!(
+                "crate::contexts::default_{}",
+                var_ident(context_name)
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn component_call_paths(
+        &self,
+        comp_name: &str,
+        sig: &ComponentSig,
+    ) -> (String, Option<String>) {
+        if self.module_mode
+            && let Some((fn_path, props_path)) = self.component_paths.get(comp_name)
+        {
+            return (fn_path.clone(), props_path.clone());
+        }
+        (
+            format!("crate::components::{}", sig.fn_name),
+            sig.props_struct_name.clone(),
+        )
+    }
+
+    pub fn rust_type_path(&self, name: &str) -> String {
+        if self.module_mode
+            && let Some(path) = self
+                .type_paths
+                .get(name)
+                .or_else(|| self.type_paths.get(&type_ident(name)))
+        {
+            return path.clone();
+        }
+        type_ident(name)
+    }
+
+    pub fn resolve_alias<'a>(&'a self, ty: &'a TypeIR) -> &'a TypeIR {
+        let mut cur = ty;
+        for _ in 0..8 {
+            if let TypeIR::Named(name) = cur
+                && let Some(target) = self.type_aliases.get(name)
+            {
+                cur = target;
+                continue;
+            }
+            break;
+        }
+        cur
     }
 
     pub fn lookup_struct_field(
@@ -201,14 +385,972 @@ impl CodegenCtx {
         struct_name: &str,
         js_prop: &str,
     ) -> Option<&StructFieldInfo> {
-        let fields = self.struct_fields.get(struct_name)?;
-        fields
-            .iter()
-            .find(|f| f.js_name == js_prop || f.rust_name == js_prop)
+        let canonical = canonical_runtime_struct_name(struct_name);
+        if let Some(fields) = self
+            .struct_fields
+            .get(struct_name)
+            .or_else(|| self.struct_fields.get(canonical))
+            && let Some(f) = fields
+                .iter()
+                .find(|f| f.js_name == js_prop || f.rust_name == js_prop)
+        {
+            return Some(f);
+        }
+        let (field, _) = self.lookup_class_field_with_depth(struct_name, js_prop)?;
+        Some(field)
+    }
+
+    pub fn lookup_class_field_with_depth(
+        &self,
+        class_name: &str,
+        js_prop: &str,
+    ) -> Option<(&StructFieldInfo, usize)> {
+        let mut cur = class_name;
+        for depth in 0..=16 {
+            let canonical = canonical_runtime_struct_name(cur);
+            if let Some(fields) = self
+                .struct_fields
+                .get(cur)
+                .or_else(|| self.struct_fields.get(canonical))
+                && let Some(f) = fields
+                    .iter()
+                    .find(|f| f.js_name == js_prop || f.rust_name == js_prop)
+            {
+                return Some((f, depth));
+            }
+            let Some(next) = self
+                .class_super
+                .get(cur)
+                .or_else(|| self.class_super.get(&type_ident(cur)))
+            else {
+                break;
+            };
+            cur = next.as_str();
+        }
+        None
+    }
+
+    pub fn lookup_class_method_sig(&self, class_name: &str, method: &str) -> Option<&HelperSig> {
+        let mut cur = class_name;
+        let snake = var_ident(method);
+        for _ in 0..=16 {
+            if let Some(sig) = self
+                .class_method_sigs
+                .get(&(cur.to_string(), method.to_string()))
+                .or_else(|| {
+                    self.class_method_sigs
+                        .get(&(cur.to_string(), snake.clone()))
+                })
+            {
+                return Some(sig);
+            }
+            let Some(next) = self
+                .class_super
+                .get(cur)
+                .or_else(|| self.class_super.get(&type_ident(cur)))
+            else {
+                break;
+            };
+            cur = next.as_str();
+        }
+        None
+    }
+
+    pub fn is_subclass_of(&self, class_name: &str, target: &str) -> bool {
+        let target_ident = type_ident(target);
+        let mut cur = class_name;
+        for _ in 0..=16 {
+            if cur == target
+                || type_ident(cur) == target_ident
+                || canonical_runtime_struct_name(cur) == canonical_runtime_struct_name(target)
+                || (matches!(target, "EventTarget" | "JsEventTarget")
+                    && matches!(cur, "EventTarget" | "JsEventTarget"))
+                || (matches!(
+                    target,
+                    "Error"
+                        | "JsError"
+                        | "TypeError"
+                        | "RangeError"
+                        | "ReferenceError"
+                        | "SyntaxError"
+                        | "URIError"
+                        | "EvalError"
+                        | "DOMException"
+                ) && matches!(cur, "Error" | "JsError"))
+            {
+                return true;
+            }
+            let Some(next) = self
+                .class_super
+                .get(cur)
+                .or_else(|| self.class_super.get(&type_ident(cur)))
+            else {
+                break;
+            };
+            cur = next.as_str();
+        }
+        false
     }
 
     pub fn resolve_struct_fields(&self, name: &str) -> Option<&[StructFieldInfo]> {
-        self.struct_fields.get(name).map(Vec::as_slice)
+        let canonical = canonical_runtime_struct_name(name);
+        self.struct_fields
+            .get(name)
+            .or_else(|| self.struct_fields.get(canonical))
+            .map(Vec::as_slice)
+    }
+}
+
+fn canonical_runtime_struct_name(name: &str) -> &str {
+    let is_three = name.starts_with("THREE.");
+    let stripped = name
+        .strip_prefix("THREE.")
+        .or_else(|| name.strip_prefix("React."))
+        .unwrap_or(name);
+    if is_three && stripped == "Color" {
+        return "ThreeColor";
+    }
+    match stripped {
+        "Document" => "JsDocument",
+        "Element" | "Node" => "HTMLElement",
+        "Image" => "HTMLImageElement",
+        "Worker" => "JsWorker",
+        "EventTarget" => "JsEventTarget",
+        "RegExp" => "JsRegExp",
+        "URL" => "JsUrl",
+        "WebGLRenderingContext" => "WebGL2RenderingContext",
+        "Intl.DateTimeFormat" => "IntlDateTimeFormat",
+        "Intl.NumberFormat" => "IntlNumberFormat",
+        "Float32BufferAttribute"
+        | "Uint16BufferAttribute"
+        | "Uint32BufferAttribute"
+        | "InstancedBufferAttribute" => "BufferAttribute",
+        "BoxGeometry"
+        | "SphereGeometry"
+        | "PlaneGeometry"
+        | "CylinderGeometry"
+        | "TorusGeometry"
+        | "CircleGeometry"
+        | "RingGeometry"
+        | "ConeGeometry"
+        | "IcosahedronGeometry"
+        | "InstancedBufferGeometry" => "BufferGeometry",
+        "DataTexture" | "Data3DTexture" | "DataArrayTexture" | "CanvasTexture" | "CubeTexture"
+        | "DepthTexture" => "Texture",
+        "MeshBasicMaterial"
+        | "MeshStandardMaterial"
+        | "MeshPhysicalMaterial"
+        | "MeshLambertMaterial"
+        | "MeshPhongMaterial"
+        | "ShaderMaterial"
+        | "RawShaderMaterial"
+        | "NodeMaterial"
+        | "MeshBasicNodeMaterial"
+        | "MeshStandardNodeMaterial"
+        | "MeshPhysicalNodeMaterial"
+        | "PointsMaterial"
+        | "LineBasicMaterial"
+        | "SpriteMaterial" => "Material",
+        "Group" | "Mesh" | "Points" | "Line" | "LineSegments" | "Sprite" | "AmbientLight"
+        | "DirectionalLight" | "PointLight" | "HemisphereLight" | "SpotLight" => "Object3D",
+        other => other,
+    }
+}
+
+fn builtin_field(js: &str, rust: &str, ty: TypeIR) -> StructFieldInfo {
+    let optional = matches!(ty, TypeIR::Option(_));
+    StructFieldInfo {
+        js_name: js.to_string(),
+        rust_name: rust.to_string(),
+        ty,
+        optional,
+    }
+}
+
+pub(crate) fn register_builtin_struct_fields(map: &mut HashMap<String, Vec<StructFieldInfo>>) {
+    let opt = |t: TypeIR| TypeIR::Option(Box::new(t));
+    let named = |n: &str| TypeIR::Named(n.to_string());
+    let builtins: &[(&str, Vec<StructFieldInfo>)] = &[
+        (
+            "HTMLCanvasElement",
+            vec![
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field("clientWidth", "client_width", TypeIR::Number),
+                builtin_field("clientHeight", "client_height", TypeIR::Number),
+            ],
+        ),
+        (
+            "CanvasRenderingContext2D",
+            vec![
+                builtin_field("fillStyle", "fill_style", TypeIR::String),
+                builtin_field("strokeStyle", "stroke_style", TypeIR::String),
+                builtin_field("font", "font", TypeIR::String),
+                builtin_field("textAlign", "text_align", TypeIR::String),
+                builtin_field("lineWidth", "line_width", TypeIR::Number),
+                builtin_field("lineCap", "line_cap", TypeIR::String),
+                builtin_field("lineJoin", "line_join", TypeIR::String),
+                builtin_field("shadowColor", "shadow_color", TypeIR::String),
+                builtin_field("shadowBlur", "shadow_blur", TypeIR::Number),
+                builtin_field("globalAlpha", "global_alpha", TypeIR::Number),
+            ],
+        ),
+        (
+            "HTMLAudioElement",
+            vec![
+                builtin_field("src", "src", TypeIR::String),
+                builtin_field("duration", "duration", TypeIR::Number),
+                builtin_field("currentTime", "current_time", TypeIR::Number),
+                builtin_field("paused", "paused", TypeIR::Bool),
+                builtin_field("ended", "ended", TypeIR::Bool),
+            ],
+        ),
+        (
+            "HTMLInputElement",
+            vec![
+                builtin_field("value", "value", TypeIR::String),
+                builtin_field(
+                    "files",
+                    "files",
+                    opt(TypeIR::Array(Box::new(named("File")))),
+                ),
+            ],
+        ),
+        (
+            "ChangeEvent",
+            vec![builtin_field("target", "target", named("HTMLInputElement"))],
+        ),
+        (
+            "AudioContext",
+            vec![
+                builtin_field("sampleRate", "sample_rate", TypeIR::Number),
+                builtin_field("state", "state", TypeIR::String),
+                builtin_field("destination", "destination", named("AudioDestinationNode")),
+            ],
+        ),
+        (
+            "AudioBuffer",
+            vec![
+                builtin_field("sampleRate", "sample_rate", TypeIR::Number),
+                builtin_field("numberOfChannels", "number_of_channels", TypeIR::Number),
+            ],
+        ),
+        (
+            "AnalyserNode",
+            vec![
+                builtin_field("fftSize", "fft_size", TypeIR::Number),
+                builtin_field(
+                    "smoothingTimeConstant",
+                    "smoothing_time_constant",
+                    TypeIR::Number,
+                ),
+                builtin_field("frequencyBinCount", "frequency_bin_count", TypeIR::Number),
+            ],
+        ),
+        (
+            "GainNode",
+            vec![builtin_field("gain", "gain", named("AudioParam"))],
+        ),
+        (
+            "AudioParam",
+            vec![builtin_field("value", "value", TypeIR::Number)],
+        ),
+        (
+            "ScriptProcessorNode",
+            vec![builtin_field(
+                "onaudioprocess",
+                "onaudioprocess",
+                opt(TypeIR::Callback {
+                    params: vec![named("AudioProcessingEvent")],
+                    ret: Box::new(TypeIR::Void),
+                }),
+            )],
+        ),
+        (
+            "AudioProcessingEvent",
+            vec![builtin_field(
+                "inputBuffer",
+                "input_buffer",
+                named("AudioBuffer"),
+            )],
+        ),
+        (
+            "JsWindow",
+            vec![
+                builtin_field("devicePixelRatio", "device_pixel_ratio", TypeIR::Number),
+                builtin_field("innerWidth", "inner_width", TypeIR::Number),
+                builtin_field("innerHeight", "inner_height", TypeIR::Number),
+                builtin_field("location", "location", named("JsUrl")),
+                builtin_field("navigator", "navigator", named("JsNavigator")),
+                builtin_field("document", "document", named("JsDocument")),
+            ],
+        ),
+        (
+            "JsNavigator",
+            vec![
+                builtin_field("mediaDevices", "media_devices", opt(named("MediaDevices"))),
+                builtin_field("gpu", "gpu", opt(named("GPU"))),
+                builtin_field("userAgent", "user_agent", TypeIR::String),
+            ],
+        ),
+        (
+            "JsDocument",
+            vec![
+                builtin_field("body", "body", named("HTMLElement")),
+                builtin_field("head", "head", named("HTMLElement")),
+                builtin_field("documentElement", "document_element", named("HTMLElement")),
+                builtin_field("visibilityState", "visibility_state", TypeIR::String),
+                builtin_field("hidden", "hidden", TypeIR::Bool),
+                builtin_field(
+                    "fullscreenElement",
+                    "fullscreen_element",
+                    opt(named("HTMLElement")),
+                ),
+                builtin_field("fonts", "fonts", named("FontFaceSet")),
+                builtin_field("title", "title", TypeIR::String),
+            ],
+        ),
+        (
+            "HTMLElement",
+            vec![
+                builtin_field("tagName", "tag_name", TypeIR::String),
+                builtin_field("id", "id", TypeIR::String),
+                builtin_field("className", "class_name", TypeIR::String),
+                builtin_field("innerHTML", "inner_html", TypeIR::String),
+                builtin_field("textContent", "text_content", TypeIR::String),
+                builtin_field("style", "style", named("CSSStyleDeclaration")),
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field("clientWidth", "client_width", TypeIR::Number),
+                builtin_field("clientHeight", "client_height", TypeIR::Number),
+                builtin_field("offsetWidth", "offset_width", TypeIR::Number),
+                builtin_field("offsetHeight", "offset_height", TypeIR::Number),
+                builtin_field("scrollTop", "scroll_top", TypeIR::Number),
+                builtin_field("scrollLeft", "scroll_left", TypeIR::Number),
+                builtin_field(
+                    "children",
+                    "children",
+                    TypeIR::Array(Box::new(named("HTMLElement"))),
+                ),
+            ],
+        ),
+        (
+            "DOMRect",
+            vec![
+                builtin_field("x", "x", TypeIR::Number),
+                builtin_field("y", "y", TypeIR::Number),
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field("top", "top", TypeIR::Number),
+                builtin_field("right", "right", TypeIR::Number),
+                builtin_field("bottom", "bottom", TypeIR::Number),
+                builtin_field("left", "left", TypeIR::Number),
+            ],
+        ),
+        (
+            "FontFace",
+            vec![
+                builtin_field("family", "family", TypeIR::String),
+                builtin_field("source", "source", TypeIR::String),
+                builtin_field("status", "status", TypeIR::String),
+            ],
+        ),
+        (
+            "FontFaceSet",
+            vec![
+                builtin_field("status", "status", TypeIR::String),
+                builtin_field("ready", "ready", named("JsPromiseStub")),
+            ],
+        ),
+        (
+            "HTMLImageElement",
+            vec![
+                builtin_field("src", "src", TypeIR::String),
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field("naturalWidth", "natural_width", TypeIR::Number),
+                builtin_field("naturalHeight", "natural_height", TypeIR::Number),
+                builtin_field("complete", "complete", TypeIR::Bool),
+                builtin_field("crossOrigin", "cross_origin", TypeIR::String),
+                builtin_field(
+                    "onload",
+                    "onload",
+                    opt(TypeIR::Callback {
+                        params: vec![],
+                        ret: Box::new(TypeIR::Void),
+                    }),
+                ),
+                builtin_field(
+                    "onerror",
+                    "onerror",
+                    opt(TypeIR::Callback {
+                        params: vec![],
+                        ret: Box::new(TypeIR::Void),
+                    }),
+                ),
+            ],
+        ),
+        (
+            "JsWorker",
+            vec![
+                builtin_field("scriptUrl", "script_url", TypeIR::String),
+                builtin_field(
+                    "onmessage",
+                    "onmessage",
+                    opt(TypeIR::Callback {
+                        params: vec![TypeIR::JsonValue],
+                        ret: Box::new(TypeIR::Void),
+                    }),
+                ),
+                builtin_field(
+                    "onerror",
+                    "onerror",
+                    opt(TypeIR::Callback {
+                        params: vec![TypeIR::JsonValue],
+                        ret: Box::new(TypeIR::Void),
+                    }),
+                ),
+            ],
+        ),
+        (
+            "AbortController",
+            vec![builtin_field("signal", "signal", named("AbortSignal"))],
+        ),
+        (
+            "JsUrl",
+            vec![
+                builtin_field("href", "href", TypeIR::String),
+                builtin_field("protocol", "protocol", TypeIR::String),
+                builtin_field("host", "host", TypeIR::String),
+                builtin_field("hostname", "hostname", TypeIR::String),
+                builtin_field("port", "port", TypeIR::String),
+                builtin_field("pathname", "pathname", TypeIR::String),
+                builtin_field("search", "search", TypeIR::String),
+                builtin_field("hash", "hash", TypeIR::String),
+                builtin_field("origin", "origin", TypeIR::String),
+                builtin_field("searchParams", "search_params", named("URLSearchParams")),
+            ],
+        ),
+        (
+            "JsImportMeta",
+            vec![
+                builtin_field("url", "url", TypeIR::String),
+                builtin_field(
+                    "env",
+                    "env",
+                    TypeIR::Map(Box::new(TypeIR::String), Box::new(TypeIR::String)),
+                ),
+                builtin_field("hot", "hot", opt(TypeIR::JsonValue)),
+            ],
+        ),
+        (
+            "JsRegExp",
+            vec![
+                builtin_field("source", "source", TypeIR::String),
+                builtin_field("flags", "flags", TypeIR::String),
+                builtin_field("global", "global", TypeIR::Bool),
+                builtin_field("ignoreCase", "ignore_case", TypeIR::Bool),
+                builtin_field("multiline", "multiline", TypeIR::Bool),
+                builtin_field("dotAll", "dot_all", TypeIR::Bool),
+            ],
+        ),
+        (
+            "TextDecoder",
+            vec![builtin_field("encoding", "encoding", TypeIR::String)],
+        ),
+        (
+            "TextEncoder",
+            vec![builtin_field("encoding", "encoding", TypeIR::String)],
+        ),
+        (
+            "IntlDateTimeFormat",
+            vec![
+                builtin_field("locale", "locale", TypeIR::String),
+                builtin_field("options", "options", TypeIR::JsonValue),
+            ],
+        ),
+        (
+            "IntlNumberFormat",
+            vec![
+                builtin_field("locale", "locale", TypeIR::String),
+                builtin_field("options", "options", TypeIR::JsonValue),
+            ],
+        ),
+        (
+            "WebGL2RenderingContext",
+            vec![
+                builtin_field("drawingBufferWidth", "drawing_buffer_width", TypeIR::Number),
+                builtin_field(
+                    "drawingBufferHeight",
+                    "drawing_buffer_height",
+                    TypeIR::Number,
+                ),
+            ],
+        ),
+        (
+            "GPUAdapter",
+            vec![
+                builtin_field("name", "name", TypeIR::String),
+                builtin_field(
+                    "features",
+                    "features",
+                    TypeIR::Array(Box::new(TypeIR::String)),
+                ),
+                builtin_field("limits", "limits", TypeIR::JsonValue),
+                builtin_field("isFallbackAdapter", "is_fallback_adapter", TypeIR::Bool),
+            ],
+        ),
+        (
+            "GPUDevice",
+            vec![
+                builtin_field("queue", "queue", named("GPUQueue")),
+                builtin_field("label", "label", TypeIR::String),
+                builtin_field(
+                    "features",
+                    "features",
+                    TypeIR::Array(Box::new(TypeIR::String)),
+                ),
+                builtin_field("limits", "limits", TypeIR::JsonValue),
+            ],
+        ),
+        (
+            "GPUBuffer",
+            vec![
+                builtin_field("size", "size", TypeIR::Number),
+                builtin_field("usage", "usage", TypeIR::Number),
+                builtin_field("label", "label", TypeIR::String),
+            ],
+        ),
+        (
+            "GPUTexture",
+            vec![
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field(
+                    "depthOrArrayLayers",
+                    "depth_or_array_layers",
+                    TypeIR::Number,
+                ),
+                builtin_field("format", "format", TypeIR::String),
+                builtin_field("usage", "usage", TypeIR::Number),
+                builtin_field("mipLevelCount", "mip_level_count", TypeIR::Number),
+                builtin_field("sampleCount", "sample_count", TypeIR::Number),
+                builtin_field("dimension", "dimension", TypeIR::String),
+                builtin_field("label", "label", TypeIR::String),
+            ],
+        ),
+        (
+            "GPUTextureView",
+            vec![
+                builtin_field("label", "label", TypeIR::String),
+                builtin_field("format", "format", TypeIR::String),
+                builtin_field("dimension", "dimension", TypeIR::String),
+                builtin_field("baseMipLevel", "base_mip_level", TypeIR::Number),
+                builtin_field("mipLevelCount", "mip_level_count", TypeIR::Number),
+                builtin_field("baseArrayLayer", "base_array_layer", TypeIR::Number),
+                builtin_field("arrayLayerCount", "array_layer_count", TypeIR::Number),
+                builtin_field("aspect", "aspect", TypeIR::String),
+            ],
+        ),
+        (
+            "Vector2",
+            vec![
+                builtin_field("x", "x", TypeIR::Number),
+                builtin_field("y", "y", TypeIR::Number),
+            ],
+        ),
+        (
+            "Vector3",
+            vec![
+                builtin_field("x", "x", TypeIR::Number),
+                builtin_field("y", "y", TypeIR::Number),
+                builtin_field("z", "z", TypeIR::Number),
+            ],
+        ),
+        (
+            "Vector4",
+            vec![
+                builtin_field("x", "x", TypeIR::Number),
+                builtin_field("y", "y", TypeIR::Number),
+                builtin_field("z", "z", TypeIR::Number),
+                builtin_field("w", "w", TypeIR::Number),
+            ],
+        ),
+        (
+            "Euler",
+            vec![
+                builtin_field("x", "x", TypeIR::Number),
+                builtin_field("y", "y", TypeIR::Number),
+                builtin_field("z", "z", TypeIR::Number),
+                builtin_field("order", "order", TypeIR::String),
+            ],
+        ),
+        (
+            "Quaternion",
+            vec![
+                builtin_field("x", "x", TypeIR::Number),
+                builtin_field("y", "y", TypeIR::Number),
+                builtin_field("z", "z", TypeIR::Number),
+                builtin_field("w", "w", TypeIR::Number),
+            ],
+        ),
+        (
+            "Matrix3",
+            vec![builtin_field(
+                "elements",
+                "elements",
+                TypeIR::Array(Box::new(TypeIR::Number)),
+            )],
+        ),
+        (
+            "Matrix4",
+            vec![builtin_field(
+                "elements",
+                "elements",
+                TypeIR::Array(Box::new(TypeIR::Number)),
+            )],
+        ),
+        (
+            "Box3",
+            vec![
+                builtin_field("min", "min", named("Vector3")),
+                builtin_field("max", "max", named("Vector3")),
+            ],
+        ),
+        (
+            "Sphere",
+            vec![
+                builtin_field("center", "center", named("Vector3")),
+                builtin_field("radius", "radius", TypeIR::Number),
+            ],
+        ),
+        (
+            "Ray",
+            vec![
+                builtin_field("origin", "origin", named("Vector3")),
+                builtin_field("direction", "direction", named("Vector3")),
+            ],
+        ),
+        (
+            "Raycaster",
+            vec![
+                builtin_field("ray", "ray", named("Ray")),
+                builtin_field("near", "near", TypeIR::Number),
+                builtin_field("far", "far", TypeIR::Number),
+            ],
+        ),
+        (
+            "Plane",
+            vec![
+                builtin_field("normal", "normal", named("Vector3")),
+                builtin_field("constant", "constant", TypeIR::Number),
+            ],
+        ),
+        (
+            "Frustum",
+            vec![builtin_field(
+                "planes",
+                "planes",
+                TypeIR::Array(Box::new(named("Plane"))),
+            )],
+        ),
+        (
+            "Clock",
+            vec![
+                builtin_field("autoStart", "auto_start", TypeIR::Bool),
+                builtin_field("startTime", "start_time", TypeIR::Number),
+                builtin_field("oldTime", "old_time", TypeIR::Number),
+                builtin_field("elapsedTime", "elapsed_time", TypeIR::Number),
+                builtin_field("running", "running", TypeIR::Bool),
+            ],
+        ),
+        (
+            "ThreeColor",
+            vec![
+                builtin_field("r", "r", TypeIR::Number),
+                builtin_field("g", "g", TypeIR::Number),
+                builtin_field("b", "b", TypeIR::Number),
+            ],
+        ),
+        (
+            "BufferAttribute",
+            vec![
+                builtin_field("array", "array", TypeIR::Array(Box::new(TypeIR::Number))),
+                builtin_field("itemSize", "item_size", TypeIR::Number),
+                builtin_field("count", "count", TypeIR::Number),
+                builtin_field("normalized", "normalized", TypeIR::Bool),
+                builtin_field("needsUpdate", "needs_update", TypeIR::Bool),
+            ],
+        ),
+        (
+            "BufferGeometry",
+            vec![
+                builtin_field("id", "id", TypeIR::Number),
+                builtin_field(
+                    "attributes",
+                    "attributes",
+                    TypeIR::Map(Box::new(TypeIR::String), Box::new(named("BufferAttribute"))),
+                ),
+                builtin_field("index", "index", opt(named("BufferAttribute"))),
+                builtin_field("boundingBox", "bounding_box", opt(named("Box3"))),
+                builtin_field("boundingSphere", "bounding_sphere", opt(named("Sphere"))),
+                builtin_field("disposed", "disposed", TypeIR::Bool),
+            ],
+        ),
+        (
+            "Texture",
+            vec![
+                builtin_field("id", "id", TypeIR::Number),
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field("depth", "depth", TypeIR::Number),
+                builtin_field("format", "format", TypeIR::Number),
+                builtin_field("type", "r#type", TypeIR::Number),
+                builtin_field("minFilter", "min_filter", TypeIR::Number),
+                builtin_field("magFilter", "mag_filter", TypeIR::Number),
+                builtin_field("wrapS", "wrap_s", TypeIR::Number),
+                builtin_field("wrapT", "wrap_t", TypeIR::Number),
+                builtin_field("wrapR", "wrap_r", TypeIR::Number),
+                builtin_field("colorSpace", "color_space", TypeIR::String),
+                builtin_field("flipY", "flip_y", TypeIR::Bool),
+                builtin_field("generateMipmaps", "generate_mipmaps", TypeIR::Bool),
+                builtin_field("needsUpdate", "needs_update", TypeIR::Bool),
+                builtin_field("disposed", "disposed", TypeIR::Bool),
+            ],
+        ),
+        (
+            "WebGLRenderTarget",
+            vec![
+                builtin_field("id", "id", TypeIR::Number),
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field("depth", "depth", TypeIR::Number),
+                builtin_field("texture", "texture", named("Texture")),
+                builtin_field("disposed", "disposed", TypeIR::Bool),
+            ],
+        ),
+        (
+            "Material",
+            vec![
+                builtin_field("id", "id", TypeIR::Number),
+                builtin_field("materialType", "material_type", TypeIR::String),
+                builtin_field("name", "name", TypeIR::String),
+                builtin_field("color", "color", named("ThreeColor")),
+                builtin_field("opacity", "opacity", TypeIR::Number),
+                builtin_field("transparent", "transparent", TypeIR::Bool),
+                builtin_field("depthTest", "depth_test", TypeIR::Bool),
+                builtin_field("depthWrite", "depth_write", TypeIR::Bool),
+                builtin_field("side", "side", TypeIR::Number),
+                builtin_field("blending", "blending", TypeIR::Number),
+                builtin_field("wireframe", "wireframe", TypeIR::Bool),
+                builtin_field("metalness", "metalness", TypeIR::Number),
+                builtin_field("roughness", "roughness", TypeIR::Number),
+                builtin_field("emissive", "emissive", named("ThreeColor")),
+                builtin_field("vertexShader", "vertex_shader", TypeIR::String),
+                builtin_field("fragmentShader", "fragment_shader", TypeIR::String),
+                builtin_field(
+                    "uniforms",
+                    "uniforms",
+                    TypeIR::Map(Box::new(TypeIR::String), Box::new(TypeIR::JsonValue)),
+                ),
+                builtin_field("visible", "visible", TypeIR::Bool),
+                builtin_field("needsUpdate", "needs_update", TypeIR::Bool),
+                builtin_field("disposed", "disposed", TypeIR::Bool),
+            ],
+        ),
+        (
+            "Object3D",
+            vec![
+                builtin_field("id", "id", TypeIR::Number),
+                builtin_field("name", "name", TypeIR::String),
+                builtin_field("objectType", "object_type", TypeIR::String),
+                builtin_field("position", "position", named("Vector3")),
+                builtin_field("rotation", "rotation", named("Euler")),
+                builtin_field("quaternion", "quaternion", named("Quaternion")),
+                builtin_field("scale", "scale", named("Vector3")),
+                builtin_field("matrix", "matrix", named("Matrix4")),
+                builtin_field("matrixWorld", "matrix_world", named("Matrix4")),
+                builtin_field("visible", "visible", TypeIR::Bool),
+                builtin_field("renderOrder", "render_order", TypeIR::Number),
+                builtin_field("frustumCulled", "frustum_culled", TypeIR::Bool),
+                builtin_field("userData", "user_data", TypeIR::JsonValue),
+                builtin_field(
+                    "children",
+                    "children",
+                    TypeIR::Array(Box::new(named("Object3D"))),
+                ),
+                builtin_field("geometry", "geometry", opt(named("BufferGeometry"))),
+                builtin_field("material", "material", opt(named("Material"))),
+            ],
+        ),
+        (
+            "InstancedMesh",
+            vec![
+                builtin_field("object", "object", named("Object3D")),
+                builtin_field("count", "count", TypeIR::Number),
+                builtin_field(
+                    "instanceMatrix",
+                    "instance_matrix",
+                    TypeIR::Array(Box::new(named("Matrix4"))),
+                ),
+                builtin_field("id", "id", TypeIR::Number),
+                builtin_field("name", "name", TypeIR::String),
+                builtin_field("position", "position", named("Vector3")),
+                builtin_field("rotation", "rotation", named("Euler")),
+                builtin_field("quaternion", "quaternion", named("Quaternion")),
+                builtin_field("scale", "scale", named("Vector3")),
+                builtin_field("matrix", "matrix", named("Matrix4")),
+                builtin_field("matrixWorld", "matrix_world", named("Matrix4")),
+                builtin_field("visible", "visible", TypeIR::Bool),
+            ],
+        ),
+        (
+            "Scene",
+            vec![
+                builtin_field("root", "root", named("Object3D")),
+                builtin_field("background", "background", opt(named("ThreeColor"))),
+                builtin_field("environment", "environment", opt(named("Texture"))),
+                builtin_field(
+                    "children",
+                    "children",
+                    TypeIR::Array(Box::new(named("Object3D"))),
+                ),
+                builtin_field("position", "position", named("Vector3")),
+                builtin_field("rotation", "rotation", named("Euler")),
+                builtin_field("scale", "scale", named("Vector3")),
+            ],
+        ),
+        (
+            "Camera",
+            vec![
+                builtin_field("position", "position", named("Vector3")),
+                builtin_field("rotation", "rotation", named("Euler")),
+                builtin_field("quaternion", "quaternion", named("Quaternion")),
+                builtin_field("scale", "scale", named("Vector3")),
+                builtin_field("matrix", "matrix", named("Matrix4")),
+                builtin_field("matrixWorld", "matrix_world", named("Matrix4")),
+                builtin_field(
+                    "matrixWorldInverse",
+                    "matrix_world_inverse",
+                    named("Matrix4"),
+                ),
+                builtin_field("projectionMatrix", "projection_matrix", named("Matrix4")),
+                builtin_field(
+                    "projectionMatrixInverse",
+                    "projection_matrix_inverse",
+                    named("Matrix4"),
+                ),
+            ],
+        ),
+        (
+            "PerspectiveCamera",
+            vec![
+                builtin_field("camera", "camera", named("Camera")),
+                builtin_field("fov", "fov", TypeIR::Number),
+                builtin_field("aspect", "aspect", TypeIR::Number),
+                builtin_field("near", "near", TypeIR::Number),
+                builtin_field("far", "far", TypeIR::Number),
+                builtin_field("zoom", "zoom", TypeIR::Number),
+                builtin_field("position", "position", named("Vector3")),
+                builtin_field("rotation", "rotation", named("Euler")),
+                builtin_field("quaternion", "quaternion", named("Quaternion")),
+                builtin_field("scale", "scale", named("Vector3")),
+                builtin_field("matrix", "matrix", named("Matrix4")),
+                builtin_field("matrixWorld", "matrix_world", named("Matrix4")),
+                builtin_field(
+                    "matrixWorldInverse",
+                    "matrix_world_inverse",
+                    named("Matrix4"),
+                ),
+                builtin_field("projectionMatrix", "projection_matrix", named("Matrix4")),
+                builtin_field(
+                    "projectionMatrixInverse",
+                    "projection_matrix_inverse",
+                    named("Matrix4"),
+                ),
+            ],
+        ),
+        (
+            "OrthographicCamera",
+            vec![
+                builtin_field("camera", "camera", named("Camera")),
+                builtin_field("left", "left", TypeIR::Number),
+                builtin_field("right", "right", TypeIR::Number),
+                builtin_field("top", "top", TypeIR::Number),
+                builtin_field("bottom", "bottom", TypeIR::Number),
+                builtin_field("near", "near", TypeIR::Number),
+                builtin_field("far", "far", TypeIR::Number),
+                builtin_field("zoom", "zoom", TypeIR::Number),
+                builtin_field("position", "position", named("Vector3")),
+                builtin_field("rotation", "rotation", named("Euler")),
+                builtin_field("quaternion", "quaternion", named("Quaternion")),
+                builtin_field("scale", "scale", named("Vector3")),
+                builtin_field("matrix", "matrix", named("Matrix4")),
+                builtin_field("matrixWorld", "matrix_world", named("Matrix4")),
+                builtin_field(
+                    "matrixWorldInverse",
+                    "matrix_world_inverse",
+                    named("Matrix4"),
+                ),
+                builtin_field("projectionMatrix", "projection_matrix", named("Matrix4")),
+                builtin_field(
+                    "projectionMatrixInverse",
+                    "projection_matrix_inverse",
+                    named("Matrix4"),
+                ),
+            ],
+        ),
+        (
+            "WebGLRenderer",
+            vec![
+                builtin_field("domElement", "dom_element", named("HTMLCanvasElement")),
+                builtin_field("context", "context", named("WebGL2RenderingContext")),
+                builtin_field("pixelRatio", "pixel_ratio", TypeIR::Number),
+                builtin_field("width", "width", TypeIR::Number),
+                builtin_field("height", "height", TypeIR::Number),
+                builtin_field("clearColor", "clear_color", named("ThreeColor")),
+                builtin_field("clearAlpha", "clear_alpha", TypeIR::Number),
+                builtin_field("toneMapping", "tone_mapping", TypeIR::Number),
+                builtin_field(
+                    "toneMappingExposure",
+                    "tone_mapping_exposure",
+                    TypeIR::Number,
+                ),
+                builtin_field("autoClear", "auto_clear", TypeIR::Bool),
+                builtin_field("outputColorSpace", "output_color_space", TypeIR::String),
+                builtin_field("disposed", "disposed", TypeIR::Bool),
+            ],
+        ),
+        (
+            "File",
+            vec![
+                builtin_field("name", "name", TypeIR::String),
+                builtin_field("size", "size", TypeIR::Number),
+                builtin_field("type", "r#type", TypeIR::String),
+            ],
+        ),
+        (
+            "Blob",
+            vec![
+                builtin_field("size", "size", TypeIR::Number),
+                builtin_field("type", "r#type", TypeIR::String),
+            ],
+        ),
+        (
+            "KeyboardEvent",
+            vec![
+                builtin_field("key", "key", TypeIR::String),
+                builtin_field("code", "code", TypeIR::String),
+                builtin_field("ctrlKey", "ctrl_key", TypeIR::Bool),
+                builtin_field("shiftKey", "shift_key", TypeIR::Bool),
+                builtin_field("altKey", "alt_key", TypeIR::Bool),
+                builtin_field("metaKey", "meta_key", TypeIR::Bool),
+            ],
+        ),
+    ];
+    for (name, fields) in builtins {
+        map.entry((*name).to_string())
+            .or_insert_with(|| fields.clone());
     }
 }
 
@@ -236,6 +1378,7 @@ pub enum VarKind {
     Prop,
     Children,
     Local,
+    ClosureMutLocal,
     LambdaParam,
 }
 
@@ -247,6 +1390,15 @@ pub struct BindingInfo {
     pub is_fetch_response: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TryReturnMode {
+    #[default]
+    None,
+    Void,
+    Value,
+    OptionValue,
+}
+
 /// Lexical scope tracking variables, types, and lowering context inside a component.
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
@@ -256,8 +1408,14 @@ pub struct Scope {
     pub event_key_var: Option<String>,
     pub in_async: bool,
     pub in_try_block: bool,
+    pub try_return_mode: TryReturnMode,
+    pub in_effect: bool,
+    pub in_class: Option<String>,
+    pub class_self_ident: Option<String>,
+    pub return_type: Option<TypeIR>,
     pub in_switch_arm: bool,
     pub expected_type: Option<TypeIR>,
+    pub defining_local: Option<String>,
 }
 
 impl Scope {
@@ -273,6 +1431,14 @@ impl Scope {
     }
 
     pub fn get(&self, name: &str) -> Option<&BindingInfo> {
+        // Never allow case-folded local bindings (e.g. `let url = ...`) to shadow
+        // built-in PascalCase/ALL-CAPS JavaScript globals (`URL`, `Math`, `Date`, `Infinity`).
+        if matches!(
+            name,
+            "URL" | "Math" | "JSON" | "Object" | "Array" | "Number" | "Date" | "Infinity" | "NaN"
+        ) {
+            return self.bindings.get(name);
+        }
         self.bindings
             .get(name)
             .or_else(|| self.bindings.get(&var_ident(name)))
@@ -288,6 +1454,10 @@ impl Scope {
         s
     }
 
+    pub fn self_ident(&self) -> &str {
+        self.class_self_ident.as_deref().unwrap_or("self")
+    }
+
     pub fn is_copy_binding(info: &BindingInfo) -> bool {
         if info.is_fetch_response
             || matches!(
@@ -296,6 +1466,7 @@ impl Scope {
                     | VarKind::Dispatch
                     | VarKind::Transition
                     | VarKind::Ref
+                    | VarKind::ClosureMutLocal
                     | VarKind::CallbackVar { .. }
                     | VarKind::Handler { .. }
                     | VarKind::Navigate
@@ -320,14 +1491,32 @@ pub fn emit_expr_owned(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String
     match expr {
         ExprIR::Ident(name) => {
             if let Some(binding) = scope.get(name) {
-                if Scope::is_copy_binding(binding) {
+                if binding.kind == VarKind::ClosureMutLocal {
+                    format!("{}.get()", binding.rust_name)
+                } else if Scope::is_copy_binding(binding) {
                     binding.rust_name.clone()
                 } else {
                     format!("{}.clone()", binding.rust_name)
                 }
+            } else if name == "Infinity" {
+                "f64::INFINITY".to_string()
+            } else if name == "NaN" {
+                "f64::NAN".to_string()
+            } else if name == "window" {
+                "js_window()".to_string()
+            } else if name == "navigator" {
+                "js_navigator()".to_string()
+            } else if name == "document" {
+                "js_document()".to_string()
+            } else if name == "Intl" {
+                "js_intl()".to_string()
+            } else if name == "URL" {
+                "js_url()".to_string()
+            } else if name == "crypto" {
+                "js_crypto()".to_string()
             } else if let Some(shader_const) = ctx.shaders.get(name) {
                 format!("{shader_const}.to_string()")
-            } else if let Some((const_fn, _)) = ctx.constants.get(name) {
+            } else if let Some(const_fn) = ctx.const_call_path(name) {
                 format!("{const_fn}()")
             } else {
                 var_ident(name)
@@ -386,9 +1575,24 @@ pub fn emit_expr_as_str(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Strin
         }
         ExprIR::Ident(name) => {
             if let Some(binding) = scope.get(name) {
-                match binding.ty {
-                    Some(TypeIR::String) => format!("{}.as_str()", binding.rust_name),
-                    _ => format!("format!(\"{{}}\", {}).as_str()", binding.rust_name),
+                let expr_ref = if binding.kind == VarKind::ClosureMutLocal {
+                    format!("{}.get()", binding.rust_name)
+                } else {
+                    binding.rust_name.clone()
+                };
+                match &binding.ty {
+                    Some(TypeIR::String) => format!("{expr_ref}.as_str()"),
+                    Some(TypeIR::Option(inner))
+                        if matches!(ctx.resolve_alias(inner), TypeIR::String) =>
+                    {
+                        format!("{expr_ref}.as_deref().unwrap_or(\"\")")
+                    }
+                    Some(TypeIR::Option(_)) => {
+                        format!(
+                            "{expr_ref}.as_ref().map(|__v| format!(\"{{__v}}\")).unwrap_or_default().as_str()"
+                        )
+                    }
+                    _ => format!("format!(\"{{}}\", {expr_ref}).as_str()"),
                 }
             } else if let Some(shader_const) = ctx.shaders.get(name) {
                 shader_const.clone()
@@ -402,16 +1606,20 @@ pub fn emit_expr_as_str(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Strin
                 emit_expr(expr, ctx, scope)
             )
         }
-        _ => {
-            if matches!(infer_expr_type(expr, ctx, scope), Some(TypeIR::String)) {
-                format!("{}.as_str()", emit_expr(expr, ctx, scope))
-            } else {
-                format!(
-                    "format!(\"{{}}\", {}).as_str()",
-                    emit_expr(expr, ctx, scope)
-                )
+        _ => match infer_expr_type(expr, ctx, scope) {
+            Some(TypeIR::String) => format!("{}.as_str()", emit_expr(expr, ctx, scope)),
+            Some(TypeIR::Option(inner)) if matches!(ctx.resolve_alias(&inner), TypeIR::String) => {
+                format!("{}.as_deref().unwrap_or(\"\")", emit_expr(expr, ctx, scope))
             }
-        }
+            Some(TypeIR::Option(_)) => format!(
+                "{}.as_ref().map(|__v| format!(\"{{__v}}\")).unwrap_or_default().as_str()",
+                emit_expr(expr, ctx, scope)
+            ),
+            _ => format!(
+                "format!(\"{{}}\", {}).as_str()",
+                emit_expr(expr, ctx, scope)
+            ),
+        },
     }
 }
 
@@ -422,11 +1630,17 @@ pub fn emit_bool_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String 
             op: UnaryOp::Not,
             operand,
         } => {
+            if is_builtin_method_feature_check(operand, ctx, scope) {
+                return "false".to_string();
+            }
+            let op_ty = infer_expr_type(operand, ctx, scope);
             if is_option_expr(operand, ctx, scope) {
                 format!("{}.is_none()", emit_expr(operand, ctx, scope))
-            } else if matches!(infer_expr_type(operand, ctx, scope), Some(TypeIR::String)) {
+            } else if matches!(op_ty, Some(TypeIR::JsonValue | TypeIR::Any)) {
+                format!("!js_value_truthy(&{})", emit_expr(operand, ctx, scope))
+            } else if matches!(op_ty, Some(TypeIR::String)) {
                 format!("{}.is_empty()", emit_expr(operand, ctx, scope))
-            } else if matches!(infer_expr_type(operand, ctx, scope), Some(TypeIR::Number)) {
+            } else if matches!(op_ty, Some(TypeIR::Number)) {
                 format!("({} == 0.0_f64)", emit_expr(operand, ctx, scope))
             } else {
                 format!("!{}", wrap_if_needed(operand, ctx, scope))
@@ -451,16 +1665,38 @@ pub fn emit_bool_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String 
             emit_bool_expr(right, ctx, scope)
         ),
         _ => {
+            if is_builtin_method_feature_check(expr, ctx, scope) {
+                return "true".to_string();
+            }
+            let e_ty = infer_expr_type(expr, ctx, scope);
             if is_option_expr(expr, ctx, scope) {
                 format!("{}.is_some()", emit_expr(expr, ctx, scope))
-            } else if matches!(infer_expr_type(expr, ctx, scope), Some(TypeIR::String)) {
+            } else if matches!(e_ty, Some(TypeIR::JsonValue | TypeIR::Any)) {
+                format!("js_value_truthy(&{})", emit_expr(expr, ctx, scope))
+            } else if matches!(e_ty, Some(TypeIR::String)) {
                 format!("!{}.is_empty()", emit_expr(expr, ctx, scope))
-            } else if matches!(infer_expr_type(expr, ctx, scope), Some(TypeIR::Number)) {
+            } else if matches!(e_ty, Some(TypeIR::Number)) {
                 format!("({} != 0.0_f64)", emit_expr(expr, ctx, scope))
             } else {
                 emit_expr(expr, ctx, scope)
             }
         }
+    }
+}
+
+fn is_builtin_method_feature_check(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> bool {
+    let ExprIR::Member { object, property } = expr else {
+        return false;
+    };
+    let obj_ty = match infer_expr_type(object, ctx, scope) {
+        Some(TypeIR::Option(inner)) => Some(*inner),
+        other => other,
+    };
+    match (obj_ty, property.as_str()) {
+        (Some(TypeIR::Named(n)), "getUserMedia") if n == "MediaDevices" => true,
+        (Some(TypeIR::Named(n)), "randomUUID") if n == "JsCrypto" => true,
+        (Some(TypeIR::Named(n)), "createObjectURL" | "revokeObjectURL") if n == "JsUrl" => true,
+        _ => false,
     }
 }
 
@@ -494,10 +1730,32 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
         }
         ExprIR::Ident(name) => {
             if let Some(binding) = scope.get(name) {
-                binding.rust_name.clone()
+                if binding.kind == VarKind::ClosureMutLocal {
+                    format!("{}.get()", binding.rust_name)
+                } else {
+                    binding.rust_name.clone()
+                }
+            } else if name == "this" && scope.in_class.is_some() {
+                scope.self_ident().to_string()
+            } else if name == "Infinity" {
+                "f64::INFINITY".to_string()
+            } else if name == "NaN" {
+                "f64::NAN".to_string()
+            } else if name == "window" {
+                "js_window()".to_string()
+            } else if name == "navigator" {
+                "js_navigator()".to_string()
+            } else if name == "document" {
+                "js_document()".to_string()
+            } else if name == "Intl" {
+                "js_intl()".to_string()
+            } else if name == "URL" {
+                "js_url()".to_string()
+            } else if name == "crypto" {
+                "js_crypto()".to_string()
             } else if let Some(shader_const) = ctx.shaders.get(name) {
                 format!("{shader_const}.to_string()")
-            } else if let Some((const_fn, _)) = ctx.constants.get(name) {
+            } else if let Some(const_fn) = ctx.const_call_path(name) {
                 format!("{const_fn}()")
             } else {
                 var_ident(name)
@@ -506,14 +1764,34 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
         ExprIR::Member { object, property } => emit_member(object, property, ctx, scope),
         ExprIR::Index { object, index } => {
             let raw_obj = emit_expr(object, ctx, scope);
-            let obj = if matches!(object.as_ref(), ExprIR::Conditional { .. }) {
-                format!("({raw_obj})")
-            } else {
-                raw_obj
+            let obj_ty = infer_expr_type(object, ctx, scope);
+            let (obj, unwrapped_ty) = match obj_ty {
+                Some(TypeIR::Option(inner)) => {
+                    (format!("{raw_obj}.as_ref().unwrap()"), Some(*inner))
+                }
+                other => {
+                    let o = if matches!(object.as_ref(), ExprIR::Conditional { .. }) {
+                        format!("({raw_obj})")
+                    } else {
+                        raw_obj
+                    };
+                    (o, other)
+                }
             };
+            if let Some(TypeIR::Tuple(_)) = unwrapped_ty
+                && let ExprIR::NumberLit(n) = index.as_ref()
+            {
+                return format!("{obj}.{}.clone()", *n as usize);
+            }
             let idx = emit_expr(index, ctx, scope);
-            if matches!(infer_expr_type(object, ctx, scope), Some(TypeIR::Map(_, _))) {
-                format!("{obj}.get(&{idx}).cloned()")
+            if matches!(unwrapped_ty, Some(TypeIR::Map(_, _))) {
+                if is_option_expr(index, ctx, scope) {
+                    format!(
+                        "{obj}.get({idx}.as_deref().unwrap_or(\"\")).cloned().unwrap_or_default()"
+                    )
+                } else {
+                    format!("{obj}.get(&{idx}).cloned().unwrap_or_default()")
+                }
             } else {
                 format!("{obj}[{idx} as usize].clone()")
             }
@@ -524,7 +1802,25 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
             UnaryOp::Neg => format!("(-{})", emit_expr(operand, ctx, scope)),
             UnaryOp::Plus => emit_expr(operand, ctx, scope),
             UnaryOp::BitNot => format!("(!({} as i64) as f64)", emit_expr(operand, ctx, scope)),
-            UnaryOp::TypeOf => format!("js_typeof(&{})", emit_expr(operand, ctx, scope)),
+            UnaryOp::TypeOf => match operand.as_ref() {
+                ExprIR::Ident(name)
+                    if matches!(name.as_str(), "crypto" | "window" | "navigator" | "URL") =>
+                {
+                    "\"object\".to_string()".to_string()
+                }
+                ExprIR::Ident(name)
+                    if matches!(name.as_str(), "ResizeObserver" | "AudioContext") =>
+                {
+                    "\"function\".to_string()".to_string()
+                }
+                ExprIR::Member { object, property }
+                    if matches!(object.as_ref(), ExprIR::Ident(n) if n == "crypto")
+                        && property == "randomUUID" =>
+                {
+                    "\"function\".to_string()".to_string()
+                }
+                _ => format!("js_typeof(&{})", emit_expr(operand, ctx, scope)),
+            },
         },
         ExprIR::Conditional {
             test,
@@ -532,8 +1828,18 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
             alternate,
         } => {
             let cond = emit_bool_expr(test, ctx, scope);
-            let cons = emit_expr_owned(consequent, ctx, scope);
-            let alt = emit_expr_owned(alternate, ctx, scope);
+            let cons_scope = if scope.expected_type.is_some() {
+                scope.clone()
+            } else {
+                scope.with_expected_type(infer_expr_type(alternate, ctx, scope))
+            };
+            let alt_scope = if scope.expected_type.is_some() {
+                scope.clone()
+            } else {
+                scope.with_expected_type(infer_expr_type(consequent, ctx, scope))
+            };
+            let cons = emit_expr_owned(consequent, ctx, &cons_scope);
+            let alt = emit_expr_owned(alternate, ctx, &alt_scope);
             format!("if {cond} {{ {cons} }} else {{ {alt} }}")
         }
         ExprIR::Template(parts) => emit_template(parts, ctx, scope),
@@ -554,6 +1860,9 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
             scope,
         ),
         ExprIR::Call { callee, args } => emit_call(callee, args, ctx, scope),
+        ExprIR::New { callee, args } => emit_new(callee, args, ctx, scope),
+        ExprIR::Spread(inner) => emit_expr(inner, ctx, scope),
+        ExprIR::InstanceOf { expr, class_name } => emit_instance_of(expr, class_name, ctx, scope),
         ExprIR::MethodCall {
             receiver,
             method,
@@ -578,6 +1887,8 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
                 } else {
                     format!("{}.await", emit_expr(inner, ctx, scope))
                 }
+            } else if let ExprIR::OptionalChain { object, op } = inner.as_ref() {
+                emit_optional_chain_inner(object, op, true, ctx, scope)
             } else {
                 format!("{}.await", emit_expr(inner, ctx, scope))
             }
@@ -630,6 +1941,49 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
         ExprIR::StopPropagation => "/* stopPropagation */ ()".to_string(),
         ExprIR::Jsx(view) => emit_view(view, ctx, scope, 0),
         ExprIR::NativeRust(code) => code.clone(),
+        ExprIR::RegExpLit { pattern, flags } => format!(
+            "JsRegExp::new(\"{}\", \"{}\")",
+            escape_rust_string(pattern),
+            escape_rust_string(flags)
+        ),
+        ExprIR::Update { target, op, prefix } => emit_update_expr(target, *op, *prefix, ctx, scope),
+        ExprIR::Delete(inner) => emit_delete_expr(inner, ctx, scope),
+        ExprIR::ImportMeta => "js_import_meta()".to_string(),
+        ExprIR::Assign { target, op, value } => emit_assign_expr(target, *op, value, ctx, scope),
+        ExprIR::SuperCall(_) => "()".to_string(),
+        ExprIR::SuperMember(prop) => {
+            if let Some(cls_name) = &scope.in_class
+                && let Some(parent_name) = ctx
+                    .class_super
+                    .get(cls_name)
+                    .or_else(|| ctx.class_super.get(&type_ident(cls_name)))
+            {
+                let self_id = scope.self_ident();
+                if ctx.class_names.contains(parent_name)
+                    || ctx.class_names.contains(&type_ident(parent_name))
+                {
+                    if let Some((f, rel_depth)) =
+                        ctx.lookup_class_field_with_depth(parent_name, prop)
+                    {
+                        return emit_class_field_chain_read(
+                            self_id,
+                            parent_name,
+                            rel_depth + 1,
+                            &f.rust_name,
+                            ctx,
+                        );
+                    }
+                    let rust_field = var_ident(prop);
+                    return emit_class_field_chain_read(self_id, parent_name, 1, &rust_field, ctx);
+                }
+                let rust_field = ctx
+                    .lookup_struct_field(parent_name, prop)
+                    .map(|f| f.rust_name.clone())
+                    .unwrap_or_else(|| var_ident(prop));
+                return format!("{self_id}.inner.lock().unwrap().base.{rust_field}.clone()");
+            }
+            "()".to_string()
+        }
         ExprIR::Unsupported { source, .. } => {
             format!(
                 "unsupported_browser_api(\"{}\")",
@@ -639,24 +1993,410 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
     }
 }
 
+fn emit_class_field_chain_read(
+    root_expr: &str,
+    root_class: &str,
+    depth: usize,
+    rust_field: &str,
+    ctx: &CodegenCtx,
+) -> String {
+    if depth == 0 {
+        return format!(
+            "{{ let __v = {root_expr}.inner.lock().unwrap().{rust_field}.clone(); __v }}"
+        );
+    }
+    let mut parts = Vec::new();
+    let mut prev = root_expr.to_string();
+    let mut cur_class = root_class;
+    for i in 0..depth {
+        let next_class = ctx
+            .class_super
+            .get(cur_class)
+            .or_else(|| ctx.class_super.get(&type_ident(cur_class)))
+            .map(String::as_str);
+        let is_user_next = next_class.is_some_and(|nc| {
+            ctx.class_names.contains(nc) || ctx.class_names.contains(&type_ident(nc))
+        });
+        if i + 1 == depth && !is_user_next {
+            parts.push(format!(
+                "let __v = {prev}.inner.lock().unwrap().base.{rust_field}.clone(); __v"
+            ));
+            return format!("{{ {} }}", parts.join(" "));
+        }
+        let bname = format!("__b{i}");
+        parts.push(format!(
+            "let {bname} = {prev}.inner.lock().unwrap().base.clone();"
+        ));
+        prev = bname;
+        if let Some(nc) = next_class {
+            cur_class = nc;
+        } else {
+            break;
+        }
+    }
+    parts.push(format!(
+        "let __v = {prev}.inner.lock().unwrap().{rust_field}.clone(); __v"
+    ));
+    format!("{{ {} }}", parts.join(" "))
+}
+
+fn emit_class_field_chain_guard(
+    self_id: &str,
+    cls_name: &str,
+    depth: usize,
+    ctx: &CodegenCtx,
+) -> (Vec<String>, String, bool) {
+    if depth == 0 {
+        return (Vec::new(), format!("{self_id}.inner.lock().unwrap()"), true);
+    }
+    let mut setup = Vec::new();
+    let mut prev = self_id.to_string();
+    let mut cur_class = cls_name;
+    for i in 0..depth {
+        let next_class = ctx
+            .class_super
+            .get(cur_class)
+            .or_else(|| ctx.class_super.get(&type_ident(cur_class)))
+            .map(String::as_str);
+        let is_user_next = next_class.is_some_and(|nc| {
+            ctx.class_names.contains(nc) || ctx.class_names.contains(&type_ident(nc))
+        });
+        if i + 1 == depth && !is_user_next {
+            return (setup, format!("{prev}.inner.lock().unwrap().base"), false);
+        }
+        let bname = format!("__b{i}");
+        setup.push(format!(
+            "let {bname} = {prev}.inner.lock().unwrap().base.clone();"
+        ));
+        prev = bname;
+        if let Some(nc) = next_class {
+            cur_class = nc;
+        } else {
+            break;
+        }
+    }
+    (setup, format!("{prev}.inner.lock().unwrap()"), true)
+}
+
+fn emit_update_expr(
+    target: &ExprIR,
+    op: UpdateOp,
+    prefix: bool,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    let assign_op = match op {
+        UpdateOp::Inc => "+=",
+        UpdateOp::Dec => "-=",
+    };
+    match target {
+        ExprIR::Ident(name) => {
+            if let Some(binding) = scope.get(name)
+                && binding.kind == VarKind::ClosureMutLocal
+            {
+                let r = &binding.rust_name;
+                return if prefix {
+                    format!("{{ {r}.update(|__v| *__v {assign_op} 1.0_f64); {r}.get() }}")
+                } else {
+                    format!(
+                        "{{ let __prev = {r}.get(); {r}.update(|__v| *__v {assign_op} 1.0_f64); __prev }}"
+                    )
+                };
+            }
+            let var = scope
+                .get(name)
+                .map(|b| b.rust_name.clone())
+                .unwrap_or_else(|| var_ident(name));
+            if prefix {
+                format!("{{ {var} {assign_op} 1.0_f64; {var} }}")
+            } else {
+                format!("{{ let __prev = {var}; {var} {assign_op} 1.0_f64; __prev }}")
+            }
+        }
+        ExprIR::Member { object, property }
+            if matches!(object.as_ref(), ExprIR::Ident(n) if n == "this")
+                && scope.in_class.is_some() =>
+        {
+            let cls_name = scope.in_class.as_deref().unwrap_or("");
+            let self_id = scope.self_ident();
+            let (rust_field, depth) = ctx
+                .lookup_class_field_with_depth(cls_name, property)
+                .map(|(f, d)| (f.rust_name.clone(), d))
+                .unwrap_or_else(|| (var_ident(property), 0));
+            let (setup, guard_expr, _) =
+                emit_class_field_chain_guard(self_id, cls_name, depth, ctx);
+            let setup_str = if setup.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", setup.join(" "))
+            };
+            if prefix {
+                format!(
+                    "{{ {setup_str}let mut __g = {guard_expr}; __g.{rust_field} {assign_op} 1.0_f64; __g.{rust_field} }}"
+                )
+            } else {
+                format!(
+                    "{{ {setup_str}let mut __g = {guard_expr}; let __prev = __g.{rust_field}; __g.{rust_field} {assign_op} 1.0_f64; __prev }}"
+                )
+            }
+        }
+        ExprIR::Index { object, index } => {
+            let obj = emit_place_expr(object, ctx, scope);
+            let obj_ty = infer_expr_type(object, ctx, scope);
+            if matches!(obj_ty, Some(TypeIR::Map(_, _))) {
+                let key = emit_expr_owned(index, ctx, scope);
+                if prefix {
+                    format!(
+                        "{{ let __k = {key}; let __e = {obj}.entry(__k).or_default(); *__e {assign_op} 1.0_f64; *__e }}"
+                    )
+                } else {
+                    format!(
+                        "{{ let __k = {key}; let __e = {obj}.entry(__k).or_default(); let __prev = *__e; *__e {assign_op} 1.0_f64; __prev }}"
+                    )
+                }
+            } else {
+                let idx = emit_expr(index, ctx, scope);
+                if prefix {
+                    format!(
+                        "{{ let __idx = ({idx}) as usize; {obj}[__idx] {assign_op} 1.0_f64; {obj}[__idx] }}"
+                    )
+                } else {
+                    format!(
+                        "{{ let __idx = ({idx}) as usize; let __prev = {obj}[__idx]; {obj}[__idx] {assign_op} 1.0_f64; __prev }}"
+                    )
+                }
+            }
+        }
+        _ => {
+            let place = emit_place_expr(target, ctx, scope);
+            if prefix {
+                format!("{{ {place} {assign_op} 1.0_f64; {place} }}")
+            } else {
+                format!("{{ let __prev = {place}; {place} {assign_op} 1.0_f64; __prev }}")
+            }
+        }
+    }
+}
+
+fn emit_delete_expr(inner: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    match inner {
+        ExprIR::Index { object, index } => {
+            let obj_ty = infer_expr_type(object, ctx, scope);
+            match obj_ty {
+                Some(TypeIR::Map(_, _)) => {
+                    let obj = emit_place_expr(object, ctx, scope);
+                    let idx = emit_expr_owned(index, ctx, scope);
+                    format!("{{ let __k = {idx}; {obj}.remove(&__k).is_some() }}")
+                }
+                Some(TypeIR::JsonValue | TypeIR::Any) | None => {
+                    let obj = emit_place_expr(object, ctx, scope);
+                    let idx = emit_expr(index, ctx, scope);
+                    format!("js_delete_json_key(&mut {obj}, &format!(\"{{}}\", {idx}))")
+                }
+                _ => {
+                    let obj = emit_expr(object, ctx, scope);
+                    let idx = emit_expr(index, ctx, scope);
+                    format!("{{ let _ = ({obj}, {idx}); true }}")
+                }
+            }
+        }
+        ExprIR::Member { object, property } => {
+            let obj_ty = infer_expr_type(object, ctx, scope);
+            match obj_ty {
+                Some(TypeIR::JsonValue | TypeIR::Any) | None => {
+                    let obj = emit_place_expr(object, ctx, scope);
+                    format!(
+                        "js_delete_json_key(&mut {obj}, \"{}\")",
+                        escape_rust_string(property)
+                    )
+                }
+                _ => {
+                    let obj = emit_expr(object, ctx, scope);
+                    format!("{{ let _ = {obj}; true }}")
+                }
+            }
+        }
+        _ => format!("{{ let _ = {}; true }}", emit_expr(inner, ctx, scope)),
+    }
+}
+
+fn emit_assign_expr(
+    target: &ExprIR,
+    op: AssignOp,
+    value: &ExprIR,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    if op == AssignOp::Assign {
+        let target_ty = infer_expr_type(target, ctx, scope);
+        let assign_scope = scope.with_expected_type(target_ty.clone());
+        let rhs = emit_expr_owned(value, ctx, &assign_scope);
+        let stmt = emit_assign_stmt_with_rhs(
+            target,
+            op,
+            value,
+            &ExprIR::NativeRust("__v.clone()".to_string()),
+            ctx,
+            scope,
+            0,
+        );
+        return format!("{{ let __v = {rhs}; {} __v }}", stmt.trim());
+    }
+    let stmt = emit_assign_stmt(target, op, value, ctx, scope, 0);
+    let read_back = emit_expr(target, ctx, scope);
+    format!("{{ {} {read_back} }}", stmt.trim())
+}
+
+fn three_const_name(prop: &str) -> Option<(&'static str, bool)> {
+    // Returns (rust_const_name, is_string_const)
+    Some(match prop {
+        "FrontSide" => ("FRONT_SIDE", false),
+        "BackSide" => ("BACK_SIDE", false),
+        "DoubleSide" => ("DOUBLE_SIDE", false),
+        "NoBlending" => ("NO_BLENDING", false),
+        "NormalBlending" => ("NORMAL_BLENDING", false),
+        "AdditiveBlending" => ("ADDITIVE_BLENDING", false),
+        "SubtractiveBlending" => ("SUBTRACTIVE_BLENDING", false),
+        "MultiplyBlending" => ("MULTIPLY_BLENDING", false),
+        "NearestFilter" => ("NEAREST_FILTER", false),
+        "LinearFilter" => ("LINEAR_FILTER", false),
+        "LinearMipmapLinearFilter" => ("LINEAR_MIPMAP_LINEAR_FILTER", false),
+        "RepeatWrapping" => ("REPEAT_WRAPPING", false),
+        "ClampToEdgeWrapping" => ("CLAMP_TO_EDGE_WRAPPING", false),
+        "MirroredRepeatWrapping" => ("MIRRORED_REPEAT_WRAPPING", false),
+        "RGBAFormat" => ("RGBA_FORMAT", false),
+        "RGBFormat" => ("RGB_FORMAT", false),
+        "RedFormat" => ("RED_FORMAT", false),
+        "RGFormat" => ("RG_FORMAT", false),
+        "DepthFormat" => ("DEPTH_FORMAT", false),
+        "UnsignedByteType" => ("UNSIGNED_BYTE_TYPE", false),
+        "UnsignedShortType" => ("UNSIGNED_SHORT_TYPE", false),
+        "UnsignedIntType" => ("UNSIGNED_INT_TYPE", false),
+        "FloatType" => ("FLOAT_TYPE", false),
+        "HalfFloatType" => ("HALF_FLOAT_TYPE", false),
+        "NoColorSpace" => ("NO_COLOR_SPACE", true),
+        "SRGBColorSpace" => ("SRGB_COLOR_SPACE", true),
+        "LinearSRGBColorSpace" => ("LINEAR_SRGB_COLOR_SPACE", true),
+        "NoToneMapping" => ("NO_TONE_MAPPING", false),
+        "LinearToneMapping" => ("LINEAR_TONE_MAPPING", false),
+        "ReinhardToneMapping" => ("REINHARD_TONE_MAPPING", false),
+        "CineonToneMapping" => ("CINEON_TONE_MAPPING", false),
+        "ACESFilmicToneMapping" => ("ACES_FILMIC_TONE_MAPPING", false),
+        _ => return None,
+    })
+}
+
+fn is_upper_snake_const(prop: &str) -> bool {
+    prop.len() > 1
+        && prop
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && prop.chars().any(|c| c.is_ascii_uppercase())
+}
+
 fn emit_member(object: &ExprIR, property: &str, ctx: &CodegenCtx, scope: &Scope) -> String {
+    // `import.meta.url` / `.env` / `.hot`
+    if matches!(object, ExprIR::ImportMeta) {
+        return match property {
+            "url" => "js_import_meta().url".to_string(),
+            "env" => "js_import_meta().env".to_string(),
+            "hot" => "js_import_meta().hot".to_string(),
+            _ => format!(
+                "js_import_meta().env.get(\"{}\").cloned().unwrap_or_default()",
+                escape_rust_string(property)
+            ),
+        };
+    }
+    // `import.meta.env.DEV` / `.PROD` / `.<KEY>`
+    if let ExprIR::Member {
+        object: inner,
+        property: mid,
+    } = object
+        && matches!(inner.as_ref(), ExprIR::ImportMeta)
+        && mid == "env"
+    {
+        return match property {
+            "DEV" => "js_import_meta().env.get(\"DEV\").is_some_and(|v| v == \"true\")".to_string(),
+            "PROD" => {
+                "js_import_meta().env.get(\"PROD\").is_some_and(|v| v == \"true\")".to_string()
+            }
+            _ => format!(
+                "js_import_meta().env.get(\"{}\").cloned().unwrap_or_default()",
+                escape_rust_string(property)
+            ),
+        };
+    }
+    if let ExprIR::Ident(name) = object {
+        if matches!(
+            name.as_str(),
+            "GPUBufferUsage"
+                | "GPUTextureUsage"
+                | "GPUShaderStage"
+                | "GPUMapMode"
+                | "GPUColorWrite"
+        ) {
+            return format!("{name}::{property}");
+        }
+        if matches!(
+            name.as_str(),
+            "WebGL2RenderingContext" | "WebGLRenderingContext"
+        ) && is_upper_snake_const(property)
+        {
+            return format!("WebGL2RenderingContext::{property}");
+        }
+        if name == "THREE" {
+            if let Some((c_name, is_str)) = three_const_name(property) {
+                return if is_str {
+                    format!("three_const::{c_name}.to_string()")
+                } else {
+                    format!("three_const::{c_name}")
+                };
+            }
+            if is_upper_snake_const(property) {
+                return format!("three_const::{property}");
+            }
+        }
+    }
     if let ExprIR::Ident(name) = object
         && ctx.enum_names.contains(name)
         && scope.get(name).is_none()
     {
         return format!(
             "{}::{}",
-            type_ident(name),
+            ctx.rust_type_path(name),
             sanitize_rust_ident(&rusty_ir::to_pascal_case(property))
         );
     }
     if matches!(object, ExprIR::Ident(name) if name == "Math") {
-        if property == "PI" {
-            return "std::f64::consts::PI".to_string();
+        match property {
+            "PI" => return "std::f64::consts::PI".to_string(),
+            "E" => return "std::f64::consts::E".to_string(),
+            "LN2" => return "std::f64::consts::LN_2".to_string(),
+            "LN10" => return "std::f64::consts::LN_10".to_string(),
+            "SQRT2" => return "std::f64::consts::SQRT_2".to_string(),
+            "LOG2E" => return "std::f64::consts::LOG2_E".to_string(),
+            "LOG10E" => return "std::f64::consts::LOG10_E".to_string(),
+            _ => {}
         }
-        if property == "E" {
-            return "std::f64::consts::E".to_string();
+    }
+    if matches!(object, ExprIR::Ident(name) if name == "this")
+        && let Some(cls_name) = &scope.in_class
+    {
+        let self_id = scope.self_ident();
+        let field_hit = ctx.lookup_class_field_with_depth(cls_name, property);
+        if field_hit.is_none() && ctx.lookup_class_method_sig(cls_name, property).is_some() {
+            let m = var_ident(property);
+            return format!("{{ let __this = {self_id}.clone(); move || __this.{m}() }}");
         }
+        let (rust_field, depth) = field_hit
+            .map(|(f, d)| (f.rust_name.clone(), d))
+            .unwrap_or_else(|| (var_ident(property), 0));
+        return emit_class_field_chain_read(self_id, cls_name, depth, &rust_field, ctx);
+    }
+    if matches!(object, ExprIR::Ident(name) if name == "window")
+        && matches!(property, "AudioContext" | "webkitAudioContext")
+    {
+        return "AudioContext::new".to_string();
     }
     if let ExprIR::Ident(name) = object
         && let Some(binding) = scope.get(name)
@@ -687,6 +2427,20 @@ fn emit_member(object: &ExprIR, property: &str, ctx: &CodegenCtx, scope: &Scope)
         }
     }
 
+    let obj_ty = infer_expr_type(object, ctx, scope);
+    let unwrapped_pre = match &obj_ty {
+        Some(TypeIR::Option(inner)) => Some(inner.as_ref()),
+        other => other.as_ref(),
+    };
+    // `gl.<UPPER_SNAKE_CONST>` -> `WebGL2RenderingContext::<CONST>`
+    if matches!(
+        unwrapped_pre,
+        Some(TypeIR::Named(n)) if matches!(n.as_str(), "WebGL2RenderingContext" | "WebGLRenderingContext")
+    ) && is_upper_snake_const(property)
+    {
+        return format!("WebGL2RenderingContext::{property}");
+    }
+
     let raw_obj = emit_expr(object, ctx, scope);
     let obj = if matches!(object, ExprIR::Conditional { .. }) {
         format!("({raw_obj})")
@@ -694,22 +2448,70 @@ fn emit_member(object: &ExprIR, property: &str, ctx: &CodegenCtx, scope: &Scope)
         raw_obj
     };
     if property == "length" {
-        return format!("({obj}.len() as f64)");
+        return if matches!(obj_ty, Some(TypeIR::Option(_))) {
+            format!("({obj}.as_ref().unwrap().len() as f64)")
+        } else {
+            format!("({obj}.len() as f64)")
+        };
     }
 
-    let obj_ty = infer_expr_type(object, ctx, scope);
     if matches!(obj_ty, Some(TypeIR::JsonValue | TypeIR::Any)) {
         return format!("{obj}[\"{}\"].clone()", escape_rust_string(property));
     }
+    if matches!(obj_ty, Some(TypeIR::Map(_, _))) {
+        return format!(
+            "{obj}.get(\"{}\").cloned().unwrap_or_default()",
+            escape_rust_string(property)
+        );
+    }
 
-    let field_name = match obj_ty {
+    let (base_expr, unwrapped_ty) = match obj_ty {
+        Some(TypeIR::Option(inner)) => (format!("{obj}.as_ref().unwrap()"), Some(*inner)),
+        other => (obj, other),
+    };
+
+    // Runtime method-backed properties
+    if let Some(TypeIR::Named(ref n)) = unwrapped_ty {
+        match (n.as_str(), property) {
+            ("AbortSignal", "aborted") => return format!("{base_expr}.aborted()"),
+            ("AbortSignal", "reason") => return format!("{base_expr}.reason()"),
+            ("URLSearchParams", "size") | ("Blob", "size") => return format!("{base_expr}.size()"),
+            (s, "size") if s.starts_with("JsSet<") => return format!("{base_expr}.size()"),
+            ("ArrayBuffer", "byteLength") => return format!("{base_expr}.byte_length()"),
+            _ => {}
+        }
+    }
+
+    if let Some(TypeIR::Named(ref cls_name)) = unwrapped_ty
+        && (ctx.class_names.contains(cls_name) || ctx.class_names.contains(&type_ident(cls_name)))
+        && let Some((f, depth)) = ctx.lookup_class_field_with_depth(cls_name, property)
+    {
+        return emit_class_field_chain_read(&base_expr, cls_name, depth, &f.rust_name, ctx);
+    }
+
+    let field_name = match unwrapped_ty {
         Some(TypeIR::Named(struct_name)) => ctx
             .lookup_struct_field(&struct_name, property)
             .map(|f| f.rust_name.clone())
             .unwrap_or_else(|| var_ident(property)),
+        Some(TypeIR::InlineStruct(fields)) => {
+            let sname = inline_struct_name(&fields);
+            ctx.lookup_struct_field(&sname, property)
+                .map(|f| f.rust_name.clone())
+                .unwrap_or_else(|| var_ident(property))
+        }
         _ => var_ident(property),
     };
-    format!("{obj}.{field_name}")
+    format!("{base_expr}.{field_name}")
+}
+
+fn emit_num_operand(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let code = emit_expr(expr, ctx, scope);
+    if is_option_expr(expr, ctx, scope) {
+        format!("{code}.unwrap_or(0.0_f64)")
+    } else {
+        code
+    }
 }
 
 fn emit_binary(
@@ -730,86 +2532,86 @@ fn emit_binary(
             } else {
                 format!(
                     "({} + {})",
-                    emit_expr(left, ctx, scope),
-                    emit_expr(right, ctx, scope)
+                    emit_num_operand(left, ctx, scope),
+                    emit_num_operand(right, ctx, scope)
                 )
             }
         }
         BinaryOp::Sub => format!(
             "({} - {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Mul => format!(
             "({} * {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Div => format!(
             "({} / {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Mod => format!(
             "({} % {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Pow => format!(
             "({}).powf({})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::BitAnd => format!(
             "(({} as i64 & {} as i64) as f64)",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::BitOr => format!(
             "(({} as i64 | {} as i64) as f64)",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::BitXor => format!(
             "(({} as i64 ^ {} as i64) as f64)",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Shl => format!(
             "((({} as i64) << (({} as u32) & 31)) as f64)",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Shr => format!(
             "((({} as i64) >> (({} as u32) & 31)) as f64)",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::UShr => format!(
             "((({} as u32) >> (({} as u32) & 31)) as f64)",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Eq | BinaryOp::Ne => emit_equality(op, left, right, ctx, scope),
         BinaryOp::Lt => format!(
             "({} < {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Le => format!(
             "({} <= {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Gt => format!(
             "({} > {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::Ge => format!(
             "({} >= {})",
-            emit_expr(left, ctx, scope),
-            emit_expr(right, ctx, scope)
+            emit_num_operand(left, ctx, scope),
+            emit_num_operand(right, ctx, scope)
         ),
         BinaryOp::And => {
             if is_string_expr(right, ctx, scope) && !is_string_expr(left, ctx, scope) {
@@ -827,14 +2629,43 @@ fn emit_binary(
             }
         }
         BinaryOp::Or => {
+            if matches!(
+                left,
+                ExprIR::Member { object, property }
+                    if matches!(object.as_ref(), ExprIR::Ident(w) if w == "window")
+                        && matches!(property.as_str(), "AudioContext" | "webkitAudioContext")
+            ) {
+                return "AudioContext::new".to_string();
+            }
+            let l_ty = infer_expr_type(left, ctx, scope);
+            let r_ty = infer_expr_type(right, ctx, scope);
             if is_string_expr(left, ctx, scope) && is_string_expr(right, ctx, scope) {
                 let l = emit_expr_owned(left, ctx, scope);
                 let r = emit_expr_owned(right, ctx, scope);
                 format!("{{ let __lhs = {l}; if !__lhs.is_empty() {{ __lhs }} else {{ {r} }} }}")
+            } else if matches!(l_ty, Some(TypeIR::Number)) && matches!(r_ty, Some(TypeIR::Number)) {
+                let l = emit_expr(left, ctx, scope);
+                let r = emit_expr(right, ctx, scope);
+                format!(
+                    "{{ let __n = {l}; if __n != 0.0_f64 && !__n.is_nan() {{ __n }} else {{ {r} }} }}"
+                )
+            } else if is_option_expr(left, ctx, scope) && matches!(right, ExprIR::NullLit) {
+                // `optStr || undefined` -> keep Option<String>, filtering empty strings to None
+                let l = emit_expr_owned(left, ctx, scope);
+                if matches!(l_ty, Some(TypeIR::Option(ref inner)) if matches!(ctx.resolve_alias(inner), TypeIR::String))
+                {
+                    format!("{l}.filter(|__s| !__s.is_empty())")
+                } else {
+                    l
+                }
             } else if is_option_expr(left, ctx, scope) && !is_option_expr(right, ctx, scope) {
                 let l = emit_expr(left, ctx, scope);
                 let r = emit_expr_owned(right, ctx, scope);
                 format!("{l}.clone().unwrap_or_else(|| {r})")
+            } else if is_option_expr(left, ctx, scope) && is_option_expr(right, ctx, scope) {
+                let l = emit_expr_owned(left, ctx, scope);
+                let r = emit_expr_owned(right, ctx, scope);
+                format!("{l}.or_else(|| {r})")
             } else {
                 format!(
                     "({} || {})",
@@ -844,15 +2675,28 @@ fn emit_binary(
             }
         }
         BinaryOp::NullishCoalesce => {
+            if let ExprIR::Index { object, index } = left
+                && matches!(infer_expr_type(object, ctx, scope), Some(TypeIR::Map(_, _)))
+            {
+                let obj = emit_expr(object, ctx, scope);
+                let idx = emit_expr(index, ctx, scope);
+                let r = emit_expr_owned(right, ctx, scope);
+                return format!("{obj}.get(&{idx}).cloned().unwrap_or_else(|| {r})");
+            }
             if is_option_expr(left, ctx, scope) {
                 let l = emit_expr(left, ctx, scope);
                 let free = collect_free_vars_expr(right, ctx, scope, &HashSet::new());
                 let clones = clone_preamble(&free, scope);
                 let r = emit_expr_owned(right, ctx, scope);
-                if clones.is_empty() {
-                    format!("{l}.unwrap_or_else(|| {r})")
+                let combinator = if is_option_expr(right, ctx, scope) {
+                    "or_else"
                 } else {
-                    format!("{l}.unwrap_or_else({{ {} move || {r} }})", clones.join(" "))
+                    "unwrap_or_else"
+                };
+                if clones.is_empty() {
+                    format!("{l}.{combinator}(|| {r})")
+                } else {
+                    format!("{l}.{combinator}({{ {} move || {r} }})", clones.join(" "))
                 }
             } else if matches!(
                 infer_expr_type(left, ctx, scope),
@@ -923,6 +2767,23 @@ fn emit_equality(
         );
     }
 
+    let left_opt = is_option_expr(left, ctx, scope);
+    let right_opt = is_option_expr(right, ctx, scope);
+    if left_opt && !right_opt {
+        return format!(
+            "({} {sym} Some({}))",
+            emit_expr(left, ctx, scope),
+            emit_expr_owned(right, ctx, scope)
+        );
+    }
+    if !left_opt && right_opt {
+        return format!(
+            "(Some({}) {sym} {})",
+            emit_expr_owned(left, ctx, scope),
+            emit_expr(right, ctx, scope)
+        );
+    }
+
     format!(
         "({} {sym} {})",
         emit_expr(left, ctx, scope),
@@ -960,6 +2821,25 @@ fn emit_template(parts: &[TemplatePart], ctx: &CodegenCtx, scope: &Scope) -> Str
 fn emit_array_lit(items: &[SpreadItem], ctx: &CodegenCtx, scope: &Scope) -> String {
     if items.is_empty() {
         return "Vec::new()".to_string();
+    }
+
+    // Emit a Rust tuple literal `(a, b)` when the expected type is `TypeIR::Tuple`.
+    if let Some(TypeIR::Tuple(elem_types)) = &scope.expected_type
+        && items.iter().all(|i| matches!(i, SpreadItem::Item(_)))
+        && items.len() == elem_types.len()
+    {
+        let emitted = items
+            .iter()
+            .zip(elem_types.iter())
+            .filter_map(|(item, ty)| match item {
+                SpreadItem::Item(e) => {
+                    let s = scope.with_expected_type(Some(ty.clone()));
+                    Some(emit_expr_owned(e, ctx, &s))
+                }
+                SpreadItem::Spread(_) => None,
+            })
+            .collect::<Vec<_>>();
+        return format!("({})", emitted.join(", "));
     }
 
     let elem_ty = match &scope.expected_type {
@@ -1008,26 +2888,66 @@ fn emit_object_lit(
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
+    // Unwrap Option<T> expected type so returning/assigning an object literal into Option<Struct>
+    // emits `Some(Struct { ... })`.
+    let (wrap_some, unwrapped_expected) = match &scope.expected_type {
+        Some(TypeIR::Option(inner)) => (true, Some(inner.as_ref().clone())),
+        other => (false, other.clone()),
+    };
+
+    // Emit HashMap construction when expected type is `TypeIR::Map(k, v)`.
+    if let Some(TypeIR::Map(k_ty, v_ty)) = &unwrapped_expected
+        && spread.is_none()
+        && extra_spreads.is_empty()
+        && computed_fields.is_empty()
+    {
+        let map_code = if fields.is_empty() {
+            "HashMap::new()".to_string()
+        } else {
+            let val_scope = scope.with_expected_type(Some(v_ty.as_ref().clone()));
+            let _ = k_ty;
+            let pairs = fields
+                .iter()
+                .map(|f| {
+                    format!(
+                        "(\"{}\".to_string(), {})",
+                        escape_rust_string(&f.key),
+                        emit_expr_owned(&f.value, ctx, &val_scope)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("HashMap::from([{pairs}])")
+        };
+        return if wrap_some {
+            format!("Some({map_code})")
+        } else {
+            map_code
+        };
+    }
+
     let has_dynamic_shape = !extra_spreads.is_empty() || !computed_fields.is_empty();
     let resolved_name = if has_dynamic_shape {
         None
     } else {
         type_hint
             .map(str::to_string)
-            .or_else(|| match &scope.expected_type {
-                Some(TypeIR::Named(n)) => Some(n.clone()),
+            .or_else(|| match &unwrapped_expected {
+                Some(TypeIR::Named(n)) if ctx.struct_fields.contains_key(n) => Some(n.clone()),
+                Some(TypeIR::InlineStruct(fs)) => Some(inline_struct_name(fs)),
                 _ => None,
             })
             .or_else(|| {
                 spread.and_then(|s| match infer_expr_type(s, ctx, scope) {
-                    Some(TypeIR::Named(n)) => Some(n),
+                    Some(TypeIR::Named(n)) if ctx.struct_fields.contains_key(&n) => Some(n),
+                    Some(TypeIR::InlineStruct(fs)) => Some(inline_struct_name(&fs)),
                     _ => None,
                 })
             })
     };
 
     if let Some(struct_name) = resolved_name {
-        let rust_struct = type_ident(&struct_name);
+        let rust_struct = ctx.rust_type_path(&struct_name);
         let struct_fields = ctx.resolve_struct_fields(&struct_name);
         let mut emitted_fields = Vec::new();
         let mut provided_keys = HashSet::new();
@@ -1040,12 +2960,41 @@ fn emit_object_lit(
             provided_keys.insert(rust_field.clone());
 
             let field_scope = scope.with_expected_type(field_info.map(|f| f.ty.clone()));
-            let raw_val = emit_expr_owned(&field.value, ctx, &field_scope);
+            let is_cb_field = field_info.is_some_and(|info| {
+                matches!(&info.ty, TypeIR::Callback { .. })
+                    || matches!(&info.ty, TypeIR::Option(inner) if matches!(inner.as_ref(), TypeIR::Callback { .. }))
+            });
+            let raw_val = if let Some(info) = field_info
+                && is_cb_field
+                && matches!(field.value, ExprIR::ArrowFn { .. })
+            {
+                let cb_params = match &info.ty {
+                    TypeIR::Callback { params, .. } => params.as_slice(),
+                    TypeIR::Option(inner) => match inner.as_ref() {
+                        TypeIR::Callback { params, .. } => params.as_slice(),
+                        _ => &[],
+                    },
+                    _ => &[],
+                };
+                emit_callback_wrapper_for_arrow(&field.value, cb_params, ctx, &field_scope)
+            } else {
+                emit_expr_owned(&field.value, ctx, &field_scope)
+            };
             let val = if let Some(info) = field_info {
+                let field_opt = info.optional || matches!(info.ty, TypeIR::Option(_));
+                let adjusted = if !field_opt
+                    && !matches!(info.ty, TypeIR::Any | TypeIR::JsonValue)
+                    && is_option_expr(&field.value, ctx, scope)
+                    && !matches!(field.value, ExprIR::NullLit)
+                {
+                    format!("{raw_val}.unwrap_or_default()")
+                } else {
+                    raw_val
+                };
                 wrap_optional_value(
                     &field.value,
-                    raw_val,
-                    info.optional,
+                    adjusted,
+                    field_opt,
                     &info.ty,
                     ctx,
                     &field_scope,
@@ -1062,27 +3011,54 @@ fn emit_object_lit(
             let missing_any = all_fields
                 .iter()
                 .any(|f| !provided_keys.contains(&f.rust_name));
-            if missing_any && !ctx.callback_types.contains(&struct_name) {
-                emitted_fields.push(format!("..{rust_struct}::default()"));
+            if missing_any {
+                if !ctx.callback_types.contains(&struct_name) {
+                    emitted_fields.push(format!("..{rust_struct}::default()"));
+                } else {
+                    for f in all_fields {
+                        if !provided_keys.contains(&f.rust_name) {
+                            let default_val = if f.optional || matches!(f.ty, TypeIR::Option(_)) {
+                                "None".to_string()
+                            } else {
+                                "Default::default()".to_string()
+                            };
+                            emitted_fields.push(format!("{}: {default_val}", f.rust_name));
+                        }
+                    }
+                }
             }
         }
 
-        if emitted_fields.is_empty() {
-            return format!("{rust_struct}::default()");
-        }
-        return format!("{rust_struct} {{ {} }}", emitted_fields.join(", "));
+        let lit = if emitted_fields.is_empty() {
+            format!("{rust_struct}::default()")
+        } else {
+            format!("{rust_struct} {{ {} }}", emitted_fields.join(", "))
+        };
+        return if wrap_some {
+            format!("Some({lit})")
+        } else {
+            lit
+        };
     }
 
     let json_scope = scope.with_expected_type(Some(TypeIR::JsonValue));
-    if spread.is_none() && extra_spreads.is_empty() && computed_fields.is_empty() {
+    if spread.is_none()
+        && extra_spreads.is_empty()
+        && computed_fields.is_empty()
+        && fields.len() <= 16
+    {
         let entries = fields
             .iter()
             .map(|f| {
-                format!(
-                    "\"{}\": {}",
-                    escape_rust_string(&f.key),
-                    emit_expr(&f.value, ctx, &json_scope)
-                )
+                let emitted = emit_expr(&f.value, ctx, &json_scope);
+                // Parenthesize Rust block expressions so `serde_json::json!` does not try to
+                // parse `{ let ... }` as a nested JSON object.
+                let safe = if emitted.starts_with('{') {
+                    format!("({emitted})")
+                } else {
+                    emitted
+                };
+                format!("\"{}\": {safe}", escape_rust_string(&f.key))
             })
             .collect::<Vec<_>>();
         return format!("serde_json::json!({{ {} }})", entries.join(", "));
@@ -1121,17 +3097,1065 @@ pub fn wrap_optional_value(
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
-    if !optional || matches!(ty, TypeIR::Option(_)) {
+    if !optional {
+        return emitted;
+    }
+    if emitted == "None" || emitted.starts_with("Some(") {
         return emitted;
     }
     if matches!(expr, ExprIR::NullLit) || is_option_expr(expr, ctx, scope) {
         emitted
-    } else {
+    } else if matches!(ty, TypeIR::Option(_)) || optional {
         format!("Some({emitted})")
+    } else {
+        emitted
     }
 }
 
+fn emit_callback_wrapper_for_arrow(
+    expr: &ExprIR,
+    expected_params: &[TypeIR],
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    let ExprIR::ArrowFn {
+        params,
+        body,
+        is_async,
+    } = expr
+    else {
+        return emit_expr_owned(expr, ctx, scope);
+    };
+    let mut bound = HashSet::new();
+    let mut inner_scope = scope.child();
+    inner_scope.in_try_block = false;
+    inner_scope.try_return_mode = TryReturnMode::None;
+    inner_scope.in_effect = false;
+    inner_scope.return_type = None;
+    inner_scope.in_async = *is_async;
+    let mut clones = Vec::new();
+    if scope.in_class.is_some() {
+        let cur_self = scope.self_ident();
+        clones.push(format!("let __this = {cur_self}.clone();"));
+        inner_scope.class_self_ident = Some("__this".to_string());
+    }
+    let param_pat = if params.is_empty() {
+        "_: ()".to_string()
+    } else if params.len() == 1 {
+        let p = &params[0];
+        let rp = var_ident(&p.name);
+        let pty = p.ty.clone().or_else(|| expected_params.first().cloned());
+        bound.insert(p.name.clone());
+        bound.insert(rp.clone());
+        inner_scope.insert(
+            p.name.clone(),
+            BindingInfo {
+                rust_name: rp.clone(),
+                kind: VarKind::LambdaParam,
+                ty: pty.clone(),
+                is_fetch_response: false,
+            },
+        );
+        if let Some(t) = pty {
+            format!("{rp}: {}", type_ir_to_rust(&t))
+        } else {
+            rp
+        }
+    } else {
+        let mut names = Vec::new();
+        let mut tys = Vec::new();
+        let mut all_typed = true;
+        for (i, p) in params.iter().enumerate() {
+            let rp = var_ident(&p.name);
+            let pty = p.ty.clone().or_else(|| expected_params.get(i).cloned());
+            bound.insert(p.name.clone());
+            bound.insert(rp.clone());
+            inner_scope.insert(
+                p.name.clone(),
+                BindingInfo {
+                    rust_name: rp.clone(),
+                    kind: VarKind::LambdaParam,
+                    ty: pty.clone(),
+                    is_fetch_response: false,
+                },
+            );
+            names.push(rp);
+            if let Some(t) = pty {
+                tys.push(type_ir_to_rust(&t));
+            } else {
+                all_typed = false;
+            }
+        }
+        if all_typed {
+            format!("({}): ({})", names.join(", "), tys.join(", "))
+        } else {
+            format!("({})", names.join(", "))
+        }
+    };
+    let free = match body {
+        ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &bound),
+        ArrowBody::Block(stmts) => collect_free_vars_stmts(stmts, ctx, scope, &bound),
+    };
+    clones.extend(clone_preamble(&free, scope));
+    let body_code = match body {
+        ArrowBody::Expr(e) => format!("{};", emit_expr(e, ctx, &inner_scope)),
+        ArrowBody::Block(stmts) => {
+            let mutables = find_reassigned_locals(stmts);
+            emit_stmts(stmts, ctx, &mut inner_scope, &mutables, 0)
+        }
+    };
+    if clones.is_empty() {
+        format!("Callback::new(move |{param_pat}| {{ {body_code} }})")
+    } else {
+        format!(
+            "Callback::new({{ {} move |{param_pat}| {{ {body_code} }} }})",
+            clones.join(" ")
+        )
+    }
+}
+
+fn emit_spread_f64_build(args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) -> Vec<String> {
+    let mut lines = vec!["let mut __spread: Vec<f64> = Vec::new();".to_string()];
+    for arg in args {
+        match arg {
+            ExprIR::Spread(inner) => lines.push(format!(
+                "__spread.extend(({}).iter().copied());",
+                emit_expr(inner, ctx, scope)
+            )),
+            other => lines.push(format!(
+                "__spread.push(({}) as f64);",
+                emit_expr(other, ctx, scope)
+            )),
+        }
+    }
+    lines
+}
+
+fn emit_spread_json_build(args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) -> Vec<String> {
+    let mut lines = vec!["let mut __args: Vec<serde_json::Value> = Vec::new();".to_string()];
+    for arg in args {
+        match arg {
+            ExprIR::Spread(inner) => lines.push(format!(
+                "__args.extend(({}).iter().cloned().map(|__x| serde_json::to_value(__x).unwrap_or(serde_json::Value::Null)));",
+                emit_expr(inner, ctx, scope)
+            )),
+            other => lines.push(format!(
+                "__args.push(serde_json::to_value({}).unwrap_or(serde_json::Value::Null));",
+                emit_expr(other, ctx, scope)
+            )),
+        }
+    }
+    lines
+}
+
+fn emit_unpacked_params_from_json(params: &[ParamIR], ctx: &CodegenCtx, scope: &Scope) -> String {
+    params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let ty = p.ty.as_ref().unwrap_or(&TypeIR::JsonValue);
+            let rust_ty = type_ir_to_rust(ty);
+            if matches!(ty, TypeIR::JsonValue | TypeIR::Any) {
+                format!("__args.get({idx}).cloned().unwrap_or(serde_json::Value::Null)")
+            } else if let Some(def) = &p.default_value {
+                let dscope = scope.with_expected_type(Some(ty.clone()));
+                let def_code = emit_expr_owned(def, ctx, &dscope);
+                format!(
+                    "__args.get({idx}).cloned().and_then(|__v| serde_json::from_value::<{rust_ty}>(__v).ok()).unwrap_or_else(|| {def_code})"
+                )
+            } else {
+                format!(
+                    "__args.get({idx}).cloned().and_then(|__v| serde_json::from_value::<{rust_ty}>(__v).ok()).unwrap_or_default()"
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn emit_vec_f64_from_arg(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let ty = infer_expr_type(arg, ctx, scope);
+    let code = emit_expr(arg, ctx, scope);
+    match ty {
+        Some(TypeIR::Named(ref n)) if matches!(n.as_str(), "Float32Array" | "Uint8Array") => {
+            format!("{code}.0.clone()")
+        }
+        _ => emit_expr_owned(arg, ctx, scope),
+    }
+}
+
+fn emit_vec_u8_from_arg(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let ty = infer_expr_type(arg, ctx, scope);
+    let code = emit_expr(arg, ctx, scope);
+    match ty {
+        Some(TypeIR::Named(ref n)) if matches!(n.as_str(), "Float32Array" | "Uint8Array") => {
+            format!("{code}.0.iter().map(|__v| *__v as u8).collect::<Vec<u8>>()")
+        }
+        Some(TypeIR::Array(ref inner)) if matches!(inner.as_ref(), TypeIR::Number) => {
+            format!("{code}.iter().map(|__v| *__v as u8).collect::<Vec<u8>>()")
+        }
+        _ => emit_expr_owned(arg, ctx, scope),
+    }
+}
+
+pub(crate) fn emit_new(
+    callee: &ExprIR,
+    args: &[ExprIR],
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    let is_three_member = matches!(
+        callee,
+        ExprIR::Member { object, .. } if matches!(object.as_ref(), ExprIR::Ident(n) if n == "THREE")
+    );
+    let name = match callee {
+        ExprIR::Ident(name) => name.strip_prefix("THREE.").unwrap_or(name.as_str()),
+        ExprIR::Member { property, .. } => property.as_str(),
+        _ => {
+            let callee_code = emit_expr(callee, ctx, scope);
+            let args_code = args
+                .iter()
+                .map(|a| emit_expr_owned(a, ctx, scope))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("{callee_code}::{args_code}");
+        }
+    };
+    let is_three_color = name == "ThreeColor"
+        || (name == "Color"
+            && (is_three_member || matches!(callee, ExprIR::Ident(n) if n.starts_with("THREE."))));
+
+    // Handle spread arguments in `new` constructors cleanly without `unimplemented!`.
+    if has_spread_arg(args) {
+        if ctx.class_names.contains(name) || ctx.class_names.contains(&type_ident(name)) {
+            let ctor_params = ctx
+                .class_ctor_params
+                .get(name)
+                .or_else(|| ctx.class_ctor_params.get(&type_ident(name)));
+            let mut lines = emit_spread_json_build(args, ctx, scope);
+            let call_args = ctor_params
+                .map(|ps| emit_unpacked_params_from_json(ps, ctx, scope))
+                .unwrap_or_default();
+            lines.push(format!("{}::new({call_args})", ctx.rust_type_path(name)));
+            return format!("{{ {} }}", lines.join(" "));
+        }
+        let get_f64 = |i: usize, def: &str| format!("__spread.get({i}).copied().unwrap_or({def})");
+        let numeric_ctor = match name {
+            "Vector2" => Some(format!(
+                "Vector2::new({}, {})",
+                get_f64(0, "0.0_f64"),
+                get_f64(1, "0.0_f64")
+            )),
+            "Vector3" => Some(format!(
+                "Vector3::new({}, {}, {})",
+                get_f64(0, "0.0_f64"),
+                get_f64(1, "0.0_f64"),
+                get_f64(2, "0.0_f64")
+            )),
+            "Vector4" => Some(format!(
+                "Vector4::new({}, {}, {}, {})",
+                get_f64(0, "0.0_f64"),
+                get_f64(1, "0.0_f64"),
+                get_f64(2, "0.0_f64"),
+                get_f64(3, "0.0_f64")
+            )),
+            "Euler" => Some(format!(
+                "Euler::new({}, {}, {})",
+                get_f64(0, "0.0_f64"),
+                get_f64(1, "0.0_f64"),
+                get_f64(2, "0.0_f64")
+            )),
+            "Quaternion" => Some(format!(
+                "Quaternion::new({}, {}, {}, {})",
+                get_f64(0, "0.0_f64"),
+                get_f64(1, "0.0_f64"),
+                get_f64(2, "0.0_f64"),
+                get_f64(3, "1.0_f64")
+            )),
+            "BoxGeometry" => Some(format!(
+                "BoxGeometry::new({}, {}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "1.0_f64"),
+                get_f64(2, "1.0_f64")
+            )),
+            "SphereGeometry" => Some(format!(
+                "SphereGeometry::new({}, {}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "32.0_f64"),
+                get_f64(2, "16.0_f64")
+            )),
+            "PlaneGeometry" => Some(format!(
+                "PlaneGeometry::new({}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "1.0_f64")
+            )),
+            "CylinderGeometry" => Some(format!(
+                "CylinderGeometry::new({}, {}, {}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "1.0_f64"),
+                get_f64(2, "1.0_f64"),
+                get_f64(3, "32.0_f64")
+            )),
+            "TorusGeometry" => Some(format!(
+                "TorusGeometry::new({}, {}, {}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "0.4_f64"),
+                get_f64(2, "12.0_f64"),
+                get_f64(3, "48.0_f64")
+            )),
+            "ConeGeometry" => Some(format!(
+                "ConeGeometry::new({}, {}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "1.0_f64"),
+                get_f64(2, "32.0_f64")
+            )),
+            "CircleGeometry" => Some(format!(
+                "CircleGeometry::new({}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "32.0_f64")
+            )),
+            "RingGeometry" => Some(format!(
+                "RingGeometry::new({}, {}, {})",
+                get_f64(0, "0.5_f64"),
+                get_f64(1, "1.0_f64"),
+                get_f64(2, "32.0_f64")
+            )),
+            "IcosahedronGeometry" => Some(format!(
+                "IcosahedronGeometry::new({}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "0.0_f64")
+            )),
+            "PerspectiveCamera" => Some(format!(
+                "PerspectiveCamera::new({}, {}, {}, {})",
+                get_f64(0, "50.0_f64"),
+                get_f64(1, "1.0_f64"),
+                get_f64(2, "0.1_f64"),
+                get_f64(3, "2000.0_f64")
+            )),
+            "OrthographicCamera" => Some(format!(
+                "OrthographicCamera::new({}, {}, {}, {}, {}, {})",
+                get_f64(0, "-1.0_f64"),
+                get_f64(1, "1.0_f64"),
+                get_f64(2, "1.0_f64"),
+                get_f64(3, "-1.0_f64"),
+                get_f64(4, "0.1_f64"),
+                get_f64(5, "2000.0_f64")
+            )),
+            _ if is_three_color => Some(format!(
+                "ThreeColor::new({}, {}, {})",
+                get_f64(0, "1.0_f64"),
+                get_f64(1, "1.0_f64"),
+                get_f64(2, "1.0_f64")
+            )),
+            "Array" => {
+                let mut lines = emit_spread_f64_build(args, ctx, scope);
+                lines.push("__spread".to_string());
+                return format!("{{ {} }}", lines.join(" "));
+            }
+            _ => None,
+        };
+        if let Some(call) = numeric_ctor {
+            let mut lines = emit_spread_f64_build(args, ctx, scope);
+            lines.push(call);
+            return format!("{{ {} }}", lines.join(" "));
+        }
+        let mut lines = emit_spread_json_build(args, ctx, scope);
+        lines.push(format!("{}::new(__args)", type_ident(name)));
+        return format!("{{ {} }}", lines.join(" "));
+    }
+
+    let arg_scope = scope.with_expected_type(None);
+    let a = |idx: usize| -> Option<String> {
+        args.get(idx).map(|e| emit_expr_owned(e, ctx, &arg_scope))
+    };
+    let raw_arg =
+        |idx: usize| -> Option<String> { args.get(idx).map(|e| emit_expr(e, ctx, &arg_scope)) };
+    let str_arg = |idx: usize| -> Option<String> {
+        args.get(idx).map(|e| emit_expr_as_str(e, ctx, &arg_scope))
+    };
+    let num_arg =
+        |idx: usize, def: &str| -> String { raw_arg(idx).unwrap_or_else(|| def.to_string()) };
+    let json_arg = |idx: usize| -> String {
+        args.get(idx)
+            .map(|e| {
+                let code =
+                    emit_expr_owned(e, ctx, &scope.with_expected_type(Some(TypeIR::JsonValue)));
+                if matches!(
+                    infer_expr_type(e, ctx, scope),
+                    Some(TypeIR::JsonValue | TypeIR::Any)
+                ) || code.starts_with("serde_json::")
+                {
+                    code
+                } else {
+                    format!("serde_json::to_value({code}).unwrap_or(serde_json::Value::Null)")
+                }
+            })
+            .unwrap_or_else(|| "serde_json::json!({})".to_string())
+    };
+
+    if ctx.class_names.contains(name) || ctx.class_names.contains(&type_ident(name)) {
+        let ctor_params = ctx
+            .class_ctor_params
+            .get(name)
+            .or_else(|| ctx.class_ctor_params.get(&type_ident(name)));
+        let emitted = emit_args_with_sig(args, ctor_params.map(Vec::as_slice), ctx, scope);
+        return format!("{}::new({emitted})", ctx.rust_type_path(name));
+    }
+
+    if is_three_color {
+        return match args.len() {
+            0 => "ThreeColor::default()".to_string(),
+            1 => {
+                let arg = &args[0];
+                if is_string_expr(arg, ctx, scope) {
+                    format!(
+                        "ThreeColor::from(parse_color({}).unwrap_or(Color::WHITE))",
+                        emit_expr_as_str(arg, ctx, &arg_scope)
+                    )
+                } else {
+                    format!(
+                        "ThreeColor::from_hex(({}) as u32)",
+                        emit_expr(arg, ctx, &arg_scope)
+                    )
+                }
+            }
+            _ => format!(
+                "ThreeColor::new({}, {}, {})",
+                num_arg(0, "1.0_f64"),
+                num_arg(1, "1.0_f64"),
+                num_arg(2, "1.0_f64")
+            ),
+        };
+    }
+
+    match name {
+        "RegExp" => {
+            let pat = str_arg(0).unwrap_or_else(|| "\"\"".to_string());
+            let flags = str_arg(1).unwrap_or_else(|| "\"\"".to_string());
+            format!("JsRegExp::new({pat}, {flags})")
+        }
+        "TextDecoder" => match args.first() {
+            Some(arg) => format!(
+                "TextDecoder::new({})",
+                emit_expr_owned(arg, ctx, &arg_scope)
+            ),
+            None => "TextDecoder::default_utf8()".to_string(),
+        },
+        "TextEncoder" => "TextEncoder::new()".to_string(),
+        "URLSearchParams" => match args.first() {
+            Some(arg) => format!(
+                "URLSearchParams::new({})",
+                emit_expr_as_str(arg, ctx, &arg_scope)
+            ),
+            None => "URLSearchParams::empty()".to_string(),
+        },
+        "Path2D" => match args.first() {
+            None => "Path2D::new()".to_string(),
+            Some(arg)
+                if matches!(
+                    infer_expr_type(arg, ctx, scope),
+                    Some(TypeIR::Named(ref n)) if n == "Path2D"
+                ) =>
+            {
+                format!("Path2D::from_path(&{})", emit_expr(arg, ctx, &arg_scope))
+            }
+            Some(arg) => format!(
+                "Path2D::from_svg({})",
+                emit_expr_owned(arg, ctx, &arg_scope)
+            ),
+        },
+        "AbortController" => "AbortController::new()".to_string(),
+        "DateTimeFormat" => {
+            let locale = a(0).unwrap_or_else(|| "\"\"".to_string());
+            let opts = json_arg(1);
+            format!("IntlDateTimeFormat::new({locale}, {opts})")
+        }
+        "NumberFormat" => {
+            let locale = a(0).unwrap_or_else(|| "\"\"".to_string());
+            let opts = json_arg(1);
+            format!("IntlNumberFormat::new({locale}, {opts})")
+        }
+        "Worker" => {
+            let script = a(0).unwrap_or_else(|| "\"\"".to_string());
+            if args.len() >= 2 {
+                format!("JsWorker::new_with_options({script}, {})", json_arg(1))
+            } else {
+                format!("JsWorker::new({script})")
+            }
+        }
+        "Image" | "HTMLImageElement" => {
+            if args.len() >= 2 {
+                format!(
+                    "HTMLImageElement::with_size({}, {})",
+                    num_arg(0, "0.0_f64"),
+                    num_arg(1, "0.0_f64")
+                )
+            } else {
+                "HTMLImageElement::new()".to_string()
+            }
+        }
+        "EventTarget" => "JsEventTarget::new()".to_string(),
+        "FontFace" => format!(
+            "FontFace::new({}, {})",
+            a(0).unwrap_or_else(|| "\"\"".to_string()),
+            a(1).unwrap_or_else(|| "\"\"".to_string())
+        ),
+        "ImageData" => format!(
+            "ImageData::new({}, {})",
+            num_arg(0, "0.0_f64"),
+            num_arg(1, "0.0_f64")
+        ),
+        "Float32Array" | "Float64Array" => {
+            if let Some(arg) = args.first() {
+                if matches!(infer_expr_type(arg, ctx, scope), Some(TypeIR::Array(_))) {
+                    return format!("Float32Array::from_vec({})", emit_expr(arg, ctx, scope));
+                }
+                return format!("Float32Array::new({})", emit_expr(arg, ctx, scope));
+            }
+            "Float32Array::new(0.0_f64)".to_string()
+        }
+        "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Uint16Array" | "Int16Array"
+        | "Uint32Array" | "Int32Array" => {
+            if let Some(arg) = args.first() {
+                if matches!(infer_expr_type(arg, ctx, scope), Some(TypeIR::Array(_))) {
+                    return format!(
+                        "Uint8Array::new(({}).len() as f64)",
+                        emit_expr(arg, ctx, scope)
+                    );
+                }
+                return format!("Uint8Array::new({})", emit_expr(arg, ctx, scope));
+            }
+            "Uint8Array::new(0.0_f64)".to_string()
+        }
+        "ArrayBuffer" => format!("ArrayBuffer::new({})", num_arg(0, "0.0_f64")),
+        "DataView" => format!(
+            "DataView::new({})",
+            a(0).unwrap_or_else(|| "ArrayBuffer::new(0.0_f64)".to_string())
+        ),
+        "Blob" => {
+            let parts = a(0).unwrap_or_else(|| "Vec::new()".to_string());
+            let opts = json_arg(1);
+            format!("Blob::new({parts}, {opts})")
+        }
+        "File" => {
+            let file_name = a(0).unwrap_or_else(|| "\"file\"".to_string());
+            format!("File::new({file_name}, Vec::new(), \"\")")
+        }
+        "Date" => match args.first() {
+            None => "JsDate::new_now()".to_string(),
+            Some(arg) if is_string_expr(arg, ctx, scope) => {
+                format!(
+                    "JsDate::from_str_input({})",
+                    emit_expr_owned(arg, ctx, scope)
+                )
+            }
+            Some(arg) => format!("JsDate::from_ms({})", emit_expr(arg, ctx, scope)),
+        },
+        "Set" | "WeakSet" => match args.first() {
+            Some(arg) => format!("JsSet::new({})", emit_expr(arg, ctx, scope)),
+            None => "JsSet::empty()".to_string(),
+        },
+        "Map" | "WeakMap" => match args.first() {
+            Some(arg) => format!(
+                "({}).into_iter().collect::<HashMap<_, _>>()",
+                emit_expr(arg, ctx, scope)
+            ),
+            None => "HashMap::new()".to_string(),
+        },
+        "Promise" => "JsPromiseStub".to_string(),
+        "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" | "URIError"
+        | "EvalError" | "DOMException" => {
+            let msg = match args.first() {
+                Some(arg) => emit_expr_as_str(arg, ctx, scope).to_string(),
+                None => "\"\"".to_string(),
+            };
+            format!("JsError {{ message: {msg}.to_string() }}")
+        }
+        "URL" => match (str_arg(0), str_arg(1)) {
+            (Some(u), Some(base)) => format!("JsUrl::parse_with_base({u}, {base})"),
+            (Some(u), None) => format!("JsUrl::parse({u})"),
+            _ => "js_url()".to_string(),
+        },
+        "ResizeObserver" => format!(
+            "ResizeObserver::new({})",
+            a(0).unwrap_or_else(|| "move |_: Vec<serde_json::Value>| {}".to_string())
+        ),
+        "AudioContext" | "webkitAudioContext" => "AudioContext::new()".to_string(),
+        "HTMLCanvasElement" => "HTMLCanvasElement::default()".to_string(),
+        "HTMLAudioElement" => "HTMLAudioElement::default()".to_string(),
+        "HTMLInputElement" => "HTMLInputElement::default()".to_string(),
+        "Array" => match args.first() {
+            Some(arg) => format!("js_array_len({})", emit_expr(arg, ctx, scope)),
+            None => "Vec::<f64>::new()".to_string(),
+        },
+        // Three.js imperative constructors
+        "Vector2" => format!(
+            "Vector2::new({}, {})",
+            num_arg(0, "0.0_f64"),
+            num_arg(1, "0.0_f64")
+        ),
+        "Vector3" => format!(
+            "Vector3::new({}, {}, {})",
+            num_arg(0, "0.0_f64"),
+            num_arg(1, "0.0_f64"),
+            num_arg(2, "0.0_f64")
+        ),
+        "Vector4" => format!(
+            "Vector4::new({}, {}, {}, {})",
+            num_arg(0, "0.0_f64"),
+            num_arg(1, "0.0_f64"),
+            num_arg(2, "0.0_f64"),
+            num_arg(3, "0.0_f64")
+        ),
+        "Euler" => {
+            if args.len() >= 4 {
+                format!(
+                    "Euler::with_order({}, {}, {}, {})",
+                    num_arg(0, "0.0_f64"),
+                    num_arg(1, "0.0_f64"),
+                    num_arg(2, "0.0_f64"),
+                    a(3).unwrap_or_else(|| "\"XYZ\"".to_string())
+                )
+            } else {
+                format!(
+                    "Euler::new({}, {}, {})",
+                    num_arg(0, "0.0_f64"),
+                    num_arg(1, "0.0_f64"),
+                    num_arg(2, "0.0_f64")
+                )
+            }
+        }
+        "Quaternion" => {
+            if args.is_empty() {
+                "Quaternion::identity()".to_string()
+            } else {
+                format!(
+                    "Quaternion::new({}, {}, {}, {})",
+                    num_arg(0, "0.0_f64"),
+                    num_arg(1, "0.0_f64"),
+                    num_arg(2, "0.0_f64"),
+                    num_arg(3, "1.0_f64")
+                )
+            }
+        }
+        "Matrix3" => "Matrix3::identity()".to_string(),
+        "Matrix4" => "Matrix4::identity()".to_string(),
+        "Box3" => {
+            if args.len() >= 2 {
+                format!(
+                    "Box3::new({}, {})",
+                    a(0).unwrap_or_else(|| "Vector3::new(0.0_f64, 0.0_f64, 0.0_f64)".to_string()),
+                    a(1).unwrap_or_else(|| "Vector3::new(0.0_f64, 0.0_f64, 0.0_f64)".to_string())
+                )
+            } else {
+                "Box3::default()".to_string()
+            }
+        }
+        "Sphere" => {
+            if args.len() >= 2 {
+                format!(
+                    "Sphere::new({}, {})",
+                    a(0).unwrap_or_else(|| "Vector3::new(0.0_f64, 0.0_f64, 0.0_f64)".to_string()),
+                    num_arg(1, "0.0_f64")
+                )
+            } else {
+                "Sphere::default()".to_string()
+            }
+        }
+        "Ray" => {
+            if args.len() >= 2 {
+                format!(
+                    "Ray::new({}, {})",
+                    a(0).unwrap_or_else(|| "Vector3::new(0.0_f64, 0.0_f64, 0.0_f64)".to_string()),
+                    a(1).unwrap_or_else(|| "Vector3::new(0.0_f64, 0.0_f64, -1.0_f64)".to_string())
+                )
+            } else {
+                "Ray::default()".to_string()
+            }
+        }
+        "Plane" => {
+            if args.len() >= 2 {
+                format!(
+                    "Plane::new({}, {})",
+                    a(0).unwrap_or_else(|| "Vector3::new(0.0_f64, 1.0_f64, 0.0_f64)".to_string()),
+                    num_arg(1, "0.0_f64")
+                )
+            } else {
+                "Plane::default()".to_string()
+            }
+        }
+        "Raycaster" => "Raycaster::new()".to_string(),
+        "Frustum" => {
+            if let Some(p) = a(0) {
+                format!("Frustum::new({p})")
+            } else {
+                "Frustum::default()".to_string()
+            }
+        }
+        "Clock" => format!(
+            "Clock::new({})",
+            raw_arg(0).unwrap_or_else(|| "true".to_string())
+        ),
+        "BufferAttribute"
+        | "Float32BufferAttribute"
+        | "Uint16BufferAttribute"
+        | "Uint32BufferAttribute"
+        | "InstancedBufferAttribute" => {
+            let arr = args
+                .first()
+                .map(|arg| emit_vec_f64_from_arg(arg, ctx, scope))
+                .unwrap_or_else(|| "Vec::new()".to_string());
+            let item_size = num_arg(1, "3.0_f64");
+            format!("{name}::new({arr}, {item_size})")
+        }
+        "BufferGeometry" => "BufferGeometry::new()".to_string(),
+        "InstancedBufferGeometry" => "InstancedBufferGeometry::new()".to_string(),
+        "BoxGeometry" => format!(
+            "BoxGeometry::new({}, {}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "1.0_f64"),
+            num_arg(2, "1.0_f64")
+        ),
+        "SphereGeometry" => format!(
+            "SphereGeometry::new({}, {}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "32.0_f64"),
+            num_arg(2, "16.0_f64")
+        ),
+        "PlaneGeometry" => format!(
+            "PlaneGeometry::new({}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "1.0_f64")
+        ),
+        "CylinderGeometry" => format!(
+            "CylinderGeometry::new({}, {}, {}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "1.0_f64"),
+            num_arg(2, "1.0_f64"),
+            num_arg(3, "32.0_f64")
+        ),
+        "TorusGeometry" => format!(
+            "TorusGeometry::new({}, {}, {}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "0.4_f64"),
+            num_arg(2, "12.0_f64"),
+            num_arg(3, "48.0_f64")
+        ),
+        "ConeGeometry" => format!(
+            "ConeGeometry::new({}, {}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "1.0_f64"),
+            num_arg(2, "32.0_f64")
+        ),
+        "CircleGeometry" => format!(
+            "CircleGeometry::new({}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "32.0_f64")
+        ),
+        "RingGeometry" => format!(
+            "RingGeometry::new({}, {}, {})",
+            num_arg(0, "0.5_f64"),
+            num_arg(1, "1.0_f64"),
+            num_arg(2, "32.0_f64")
+        ),
+        "IcosahedronGeometry" => format!(
+            "IcosahedronGeometry::new({}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "0.0_f64")
+        ),
+        "Texture" => "Texture::new()".to_string(),
+        "DataTexture" => {
+            let data = args
+                .first()
+                .map(|arg| emit_vec_u8_from_arg(arg, ctx, scope))
+                .unwrap_or_else(|| "Vec::new()".to_string());
+            let w = num_arg(1, "1.0_f64");
+            let h = num_arg(2, "1.0_f64");
+            let fmt = num_arg(3, "three_const::RGBA_FORMAT");
+            let ty = num_arg(4, "three_const::UNSIGNED_BYTE_TYPE");
+            format!("DataTexture::new({data}, {w}, {h}, {fmt}, {ty})")
+        }
+        "Data3DTexture" | "DataArrayTexture" => {
+            let data = args
+                .first()
+                .map(|arg| emit_vec_u8_from_arg(arg, ctx, scope))
+                .unwrap_or_else(|| "Vec::new()".to_string());
+            format!(
+                "{name}::new({data}, {}, {}, {})",
+                num_arg(1, "1.0_f64"),
+                num_arg(2, "1.0_f64"),
+                num_arg(3, "1.0_f64")
+            )
+        }
+        "CanvasTexture" => {
+            let canvas = raw_arg(0)
+                .map(|c| format!("&{c}"))
+                .unwrap_or_else(|| "&HTMLCanvasElement::default()".to_string());
+            format!("CanvasTexture::new({canvas})")
+        }
+        "CubeTexture" => "CubeTexture::new()".to_string(),
+        "DepthTexture" => format!(
+            "DepthTexture::new({}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "1.0_f64")
+        ),
+        "WebGLRenderTarget" => format!(
+            "WebGLRenderTarget::new({}, {}, {})",
+            num_arg(0, "1.0_f64"),
+            num_arg(1, "1.0_f64"),
+            json_arg(2)
+        ),
+        "Material"
+        | "MeshBasicMaterial"
+        | "MeshStandardMaterial"
+        | "MeshPhysicalMaterial"
+        | "MeshLambertMaterial"
+        | "MeshPhongMaterial"
+        | "ShaderMaterial"
+        | "RawShaderMaterial"
+        | "NodeMaterial"
+        | "MeshBasicNodeMaterial"
+        | "MeshStandardNodeMaterial"
+        | "MeshPhysicalNodeMaterial"
+        | "PointsMaterial"
+        | "LineBasicMaterial"
+        | "SpriteMaterial" => format!("{name}::new({})", json_arg(0)),
+        "Object3D" => "Object3D::new()".to_string(),
+        "Group" => "Group::new()".to_string(),
+        "Scene" => "Scene::new()".to_string(),
+        "Mesh" | "Points" | "Line" | "LineSegments" => {
+            let geo = a(0).unwrap_or_else(|| "BufferGeometry::new()".to_string());
+            let mat = a(1).unwrap_or_else(|| "Material::default()".to_string());
+            format!("{name}::new({geo}, {mat})")
+        }
+        "InstancedMesh" => {
+            let geo = a(0).unwrap_or_else(|| "BufferGeometry::new()".to_string());
+            let mat = a(1).unwrap_or_else(|| "Material::default()".to_string());
+            let count = num_arg(2, "0.0_f64");
+            format!("InstancedMesh::new({geo}, {mat}, {count})")
+        }
+        "Sprite" => {
+            let mat = a(0).unwrap_or_else(|| "Material::default()".to_string());
+            format!("Sprite::new({mat})")
+        }
+        "Camera" => "Camera::new()".to_string(),
+        "PerspectiveCamera" => format!(
+            "PerspectiveCamera::new({}, {}, {}, {})",
+            num_arg(0, "50.0_f64"),
+            num_arg(1, "1.0_f64"),
+            num_arg(2, "0.1_f64"),
+            num_arg(3, "2000.0_f64")
+        ),
+        "OrthographicCamera" => format!(
+            "OrthographicCamera::new({}, {}, {}, {}, {}, {})",
+            num_arg(0, "-1.0_f64"),
+            num_arg(1, "1.0_f64"),
+            num_arg(2, "1.0_f64"),
+            num_arg(3, "-1.0_f64"),
+            num_arg(4, "0.1_f64"),
+            num_arg(5, "2000.0_f64")
+        ),
+        "AmbientLight" | "DirectionalLight" => {
+            let color = a(0).unwrap_or_else(|| "0xFFFFFF_u32".to_string());
+            let intensity = num_arg(1, "1.0_f64");
+            format!("{name}::new({color}, {intensity})")
+        }
+        "PointLight" => {
+            let color = a(0).unwrap_or_else(|| "0xFFFFFF_u32".to_string());
+            format!(
+                "PointLight::new({color}, {}, {}, {})",
+                num_arg(1, "1.0_f64"),
+                num_arg(2, "0.0_f64"),
+                num_arg(3, "2.0_f64")
+            )
+        }
+        "HemisphereLight" => {
+            let sky = a(0).unwrap_or_else(|| "0xFFFFFF_u32".to_string());
+            let ground = a(1).unwrap_or_else(|| "0xFFFFFF_u32".to_string());
+            format!(
+                "HemisphereLight::new({sky}, {ground}, {})",
+                num_arg(2, "1.0_f64")
+            )
+        }
+        "SpotLight" => {
+            let color = a(0).unwrap_or_else(|| "0xFFFFFF_u32".to_string());
+            format!(
+                "SpotLight::new({color}, {}, {}, {}, {}, {})",
+                num_arg(1, "1.0_f64"),
+                num_arg(2, "0.0_f64"),
+                num_arg(3, "std::f64::consts::FRAC_PI_3"),
+                num_arg(4, "0.0_f64"),
+                num_arg(5, "2.0_f64")
+            )
+        }
+        "WebGLRenderer" => format!("WebGLRenderer::new({})", json_arg(0)),
+        _ => {
+            if let Some(binding) = scope.get(name) {
+                let emitted_args = args
+                    .iter()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}({emitted_args})", binding.rust_name)
+            } else {
+                format!(
+                    "unimplemented!(\"unsupported constructor {}\")",
+                    escape_rust_string(name)
+                )
+            }
+        }
+    }
+}
+
+fn emit_instance_of(expr: &ExprIR, class_name: &str, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let ty = infer_expr_type(expr, ctx, scope);
+    let matches_name = |want: &str| -> bool {
+        match &ty {
+            Some(TypeIR::Named(n)) => ctx.is_subclass_of(n, want),
+            _ => false,
+        }
+    };
+    if ctx.class_names.contains(class_name) || ctx.class_names.contains(&type_ident(class_name)) {
+        return matches_name(class_name).to_string();
+    }
+    match class_name {
+        "Array" => matches!(ty, Some(TypeIR::Array(_))).to_string(),
+        "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" | "URIError"
+        | "EvalError" | "DOMException" => {
+            (matches_name("JsError") || matches_name(class_name) || matches_name("Error"))
+                .to_string()
+        }
+        "Element" | "HTMLElement" | "HTMLCanvasElement" | "HTMLAudioElement"
+        | "HTMLInputElement" | "Node" => {
+            let is_el = match &ty {
+                Some(TypeIR::Named(n)) => {
+                    n.contains("Element") || n.contains("HTML") || n == "Node"
+                }
+                _ => false,
+            };
+            is_el.to_string()
+        }
+        "Float32Array" | "Float64Array" => matches_name("Float32Array").to_string(),
+        "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Uint16Array" | "Int16Array"
+        | "Uint32Array" | "Int32Array" => matches_name(class_name).to_string(),
+        "String" => matches!(ty, Some(TypeIR::String)).to_string(),
+        "Number" => matches!(ty, Some(TypeIR::Number)).to_string(),
+        "Boolean" => matches!(ty, Some(TypeIR::Bool)).to_string(),
+        _ => matches_name(class_name).to_string(),
+    }
+}
+
+pub(crate) fn emit_args_with_sig(
+    args: &[ExprIR],
+    params: Option<&[ParamIR]>,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    let Some(params) = params else {
+        return args
+            .iter()
+            .map(|a| emit_expr_owned(a, ctx, scope))
+            .collect::<Vec<_>>()
+            .join(", ");
+    };
+    let mut emitted = Vec::with_capacity(params.len().max(args.len()));
+    for (idx, arg) in args.iter().enumerate() {
+        let param_ty = params.get(idx).and_then(|p| p.ty.clone());
+        let arg_scope = scope.with_expected_type(param_ty.clone());
+        let mut code = emit_expr_owned(arg, ctx, &arg_scope);
+        // Auto-unwrap Option<T> passed to non-Option param `T` (common after `if (x)` narrowing).
+        if let Some(ref pty) = param_ty
+            && !matches!(pty, TypeIR::Option(_) | TypeIR::Any | TypeIR::JsonValue)
+            && is_option_expr(arg, ctx, scope)
+            && !matches!(arg, ExprIR::NullLit)
+        {
+            code = format!("{code}.unwrap_or_default()");
+        } else if let Some(TypeIR::Option(_)) = param_ty
+            && !is_option_expr(arg, ctx, scope)
+            && !matches!(arg, ExprIR::NullLit)
+            && !code.starts_with("Some(")
+            && code != "None"
+        {
+            code = format!("Some({code})");
+        }
+        emitted.push(code);
+    }
+    // Fill missing trailing arguments from parameter default values (or `Default::default()`).
+    for p in params.iter().skip(args.len()) {
+        if let Some(def) = &p.default_value {
+            let arg_scope = scope.with_expected_type(p.ty.clone());
+            emitted.push(emit_expr_owned(def, ctx, &arg_scope));
+        } else if matches!(p.ty, Some(TypeIR::Option(_))) {
+            emitted.push("None".to_string());
+        } else {
+            emitted.push("Default::default()".to_string());
+        }
+    }
+    emitted.join(", ")
+}
+
+fn has_spread_arg(args: &[ExprIR]) -> bool {
+    args.iter().any(|a| matches!(a, ExprIR::Spread(_)))
+}
+
 fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) -> String {
+    if has_spread_arg(args) {
+        if let ExprIR::Ident(name) = callee {
+            if let Some(helper_fn) = ctx.helpers.get(name) {
+                let is_hook =
+                    ctx.custom_hooks.contains(name) || ctx.custom_hooks.contains(helper_fn);
+                let helper_params = ctx
+                    .helper_sigs
+                    .get(name)
+                    .or_else(|| ctx.helper_sigs.get(helper_fn))
+                    .map(|s| s.params.as_slice());
+                let mut lines = emit_spread_json_build(args, ctx, scope);
+                let unpacked = helper_params
+                    .map(|ps| emit_unpacked_params_from_json(ps, ctx, scope))
+                    .unwrap_or_default();
+                let helper_path = ctx.helper_call_path(name, helper_fn);
+                let call = match (is_hook, unpacked.is_empty()) {
+                    (true, true) => format!("{helper_path}(cx)"),
+                    (true, false) => format!("{helper_path}(cx, {unpacked})"),
+                    (false, true) => format!("{helper_path}()"),
+                    (false, false) => format!("{helper_path}({unpacked})"),
+                };
+                lines.push(call);
+                return format!("{{ {} }}", lines.join(" "));
+            }
+            if let Some(binding) = scope.get(name) {
+                let mut lines = emit_spread_json_build(args, ctx, scope);
+                let unpacked = match &binding.ty {
+                    Some(TypeIR::Callback { params, .. }) => {
+                        params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                let rt = type_ir_to_rust(t);
+                                if matches!(t, TypeIR::JsonValue | TypeIR::Any) {
+                                    format!(
+                                        "__args.get({i}).cloned().unwrap_or(serde_json::Value::Null)"
+                                    )
+                                } else {
+                                    format!(
+                                        "__args.get({i}).cloned().and_then(|__v| serde_json::from_value::<{rt}>(__v).ok()).unwrap_or_default()"
+                                    )
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                    _ => "__args".to_string(),
+                };
+                lines.push(format!("{}({unpacked})", binding.rust_name));
+                return format!("{{ {} }}", lines.join(" "));
+            }
+        }
+        let callee_str = emit_expr(callee, ctx, scope);
+        let mut lines = emit_spread_json_build(args, ctx, scope);
+        lines.push(format!("{callee_str}(__args)"));
+        return format!("{{ {} }}", lines.join(" "));
+    }
     if let ExprIR::Ident(name) = callee {
         if let Some(binding) = scope.get(name) {
             match &binding.kind {
@@ -1197,9 +4221,22 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
                             clones.join(" ")
                         );
                     }
+                    let setter_scope = scope.with_expected_type(binding.ty.clone());
                     let arg = args
                         .first()
-                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .map(|a| {
+                            let code = emit_expr_owned(a, ctx, &setter_scope);
+                            if matches!(binding.ty, Some(TypeIR::Option(_)))
+                                && !is_option_expr(a, ctx, scope)
+                                && !matches!(a, ExprIR::NullLit)
+                                && !code.starts_with("Some(")
+                                && code != "None"
+                            {
+                                format!("Some({code})")
+                            } else {
+                                code
+                            }
+                        })
                         .unwrap_or_else(|| "()".to_string());
                     return format!("{}.set({arg})", binding.rust_name);
                 }
@@ -1251,7 +4288,14 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
                     return format!("{}.push({target})", binding.rust_name);
                 }
                 VarKind::CallbackVar { param_count } => {
-                    return emit_callback_call(&binding.rust_name, *param_count, args, ctx, scope);
+                    return emit_callback_call(
+                        &binding.rust_name,
+                        *param_count,
+                        binding.ty.as_ref(),
+                        args,
+                        ctx,
+                        scope,
+                    );
                 }
                 VarKind::Handler {
                     param_count,
@@ -1260,7 +4304,14 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
                     if *is_event_handler || *param_count == 0 {
                         return format!("{}.call(())", binding.rust_name);
                     }
-                    return emit_callback_call(&binding.rust_name, *param_count, args, ctx, scope);
+                    return emit_callback_call(
+                        &binding.rust_name,
+                        *param_count,
+                        binding.ty.as_ref(),
+                        args,
+                        ctx,
+                        scope,
+                    );
                 }
                 _ => {}
             }
@@ -1344,24 +4395,59 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
             "clearTimeout" | "clearInterval" => {
                 let id = args
                     .first()
-                    .map(|a| emit_expr(a, ctx, scope))
-                    .unwrap_or_else(|| "0".to_string());
+                    .map(|a| {
+                        let c = emit_expr(a, ctx, scope);
+                        if is_option_expr(a, ctx, scope) {
+                            format!("{c}.unwrap_or(0.0_f64) as u64")
+                        } else {
+                            format!("({c}) as u64")
+                        }
+                    })
+                    .unwrap_or_else(|| "0_u64".to_string());
                 return format!("rusty_runtime::timers::clear_timer({id})");
+            }
+            "requestAnimationFrame" => {
+                if let Some(ExprIR::Ident(arg_name)) = args.first()
+                    && scope.defining_local.as_deref() == Some(arg_name.as_str())
+                {
+                    return "request_animation_frame(|| {})".to_string();
+                }
+                let cb = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "|| {}".to_string());
+                return format!("request_animation_frame({cb})");
+            }
+            "cancelAnimationFrame" => {
+                let id = args
+                    .first()
+                    .map(|a| {
+                        let c = emit_expr(a, ctx, scope);
+                        if is_option_expr(a, ctx, scope) {
+                            format!("{c}.unwrap_or(0.0_f64)")
+                        } else {
+                            c
+                        }
+                    })
+                    .unwrap_or_else(|| "0.0_f64".to_string());
+                return format!("cancel_animation_frame({id})");
             }
             _ => {
                 if let Some(helper_fn) = ctx.helpers.get(name) {
-                    let emitted_args = args
-                        .iter()
-                        .map(|a| emit_expr_owned(a, ctx, scope))
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let helper_params = ctx
+                        .helper_sigs
+                        .get(name)
+                        .or_else(|| ctx.helper_sigs.get(helper_fn))
+                        .map(|s| s.params.as_slice());
+                    let emitted_args = emit_args_with_sig(args, helper_params, ctx, scope);
+                    let helper_path = ctx.helper_call_path(name, helper_fn);
                     if ctx.custom_hooks.contains(name) || ctx.custom_hooks.contains(helper_fn) {
                         if emitted_args.is_empty() {
-                            return format!("crate::helpers::{helper_fn}(cx)");
+                            return format!("{helper_path}(cx)");
                         }
-                        return format!("crate::helpers::{helper_fn}(cx, {emitted_args})");
+                        return format!("{helper_path}(cx, {emitted_args})");
                     }
-                    return format!("crate::helpers::{helper_fn}({emitted_args})");
+                    return format!("{helper_path}({emitted_args})");
                 }
             }
         }
@@ -1379,24 +4465,52 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
 fn emit_callback_call(
     rust_name: &str,
     param_count: usize,
+    cb_ty: Option<&TypeIR>,
     args: &[ExprIR],
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
-    if param_count == 0 || args.is_empty() {
-        format!("{rust_name}.call(())")
-    } else if args.len() == 1 {
-        format!(
-            "{rust_name}.call({})",
-            emit_expr_owned(&args[0], ctx, scope)
-        )
+    let expected_params: &[TypeIR] = match cb_ty {
+        Some(TypeIR::Callback { params, .. }) => params.as_slice(),
+        _ => &[],
+    };
+    let effective_count = param_count.max(expected_params.len());
+    if effective_count == 0 {
+        return format!("{rust_name}.call(())");
+    }
+    let mut emitted = Vec::with_capacity(effective_count.max(args.len()));
+    for (idx, arg) in args.iter().enumerate() {
+        let pty = expected_params.get(idx);
+        let arg_scope = scope.with_expected_type(pty.cloned());
+        let mut code = emit_expr_owned(arg, ctx, &arg_scope);
+        if let Some(t) = pty {
+            if !matches!(t, TypeIR::Option(_) | TypeIR::Any | TypeIR::JsonValue)
+                && is_option_expr(arg, ctx, scope)
+                && !matches!(arg, ExprIR::NullLit)
+            {
+                code = format!("{code}.unwrap_or_default()");
+            } else if matches!(t, TypeIR::Option(_))
+                && !is_option_expr(arg, ctx, scope)
+                && !matches!(arg, ExprIR::NullLit)
+                && !code.starts_with("Some(")
+                && code != "None"
+            {
+                code = format!("Some({code})");
+            }
+        }
+        emitted.push(code);
+    }
+    for idx in args.len()..effective_count {
+        if let Some(TypeIR::Option(_)) = expected_params.get(idx) {
+            emitted.push("None".to_string());
+        } else {
+            emitted.push("Default::default()".to_string());
+        }
+    }
+    if emitted.len() == 1 {
+        format!("{rust_name}.call({})", emitted[0])
     } else {
-        let tuple = args
-            .iter()
-            .map(|a| emit_expr_owned(a, ctx, scope))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{rust_name}.call(({tuple}))")
+        format!("{rust_name}.call(({}))", emitted.join(", "))
     }
 }
 
@@ -1555,6 +4669,14 @@ fn emit_storage_method(
     }
 }
 
+fn is_regexp_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> bool {
+    matches!(expr, ExprIR::RegExpLit { .. })
+        || matches!(
+            infer_expr_type(expr, ctx, scope),
+            Some(TypeIR::Named(n)) if matches!(n.as_str(), "JsRegExp" | "RegExp")
+        )
+}
+
 fn emit_method_call(
     receiver: &ExprIR,
     method: &str,
@@ -1562,8 +4684,107 @@ fn emit_method_call(
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
+    // `super.method(args)` inside a subclass method
+    if matches!(receiver, ExprIR::Ident(n) if n == "super")
+        && let Some(cls_name) = &scope.in_class
+        && let Some(parent_name) = ctx
+            .class_super
+            .get(cls_name)
+            .or_else(|| ctx.class_super.get(&type_ident(cls_name)))
+    {
+        let m_params = ctx
+            .lookup_class_method_sig(parent_name, method)
+            .map(|s| s.params.as_slice());
+        let emitted = emit_args_with_sig(args, m_params, ctx, scope);
+        let self_id = scope.self_ident();
+        let m_ident = var_ident(method);
+        if ctx.class_names.contains(parent_name)
+            || ctx.class_names.contains(&type_ident(parent_name))
+        {
+            return format!(
+                "{{ let __base = {self_id}.inner.lock().unwrap().base.clone(); __base.{m_ident}({emitted}) }}"
+            );
+        }
+        return format!("{self_id}.inner.lock().unwrap().base.{m_ident}({emitted})");
+    }
+
+    // `THREE.MathUtils.<method>(...)`
+    if let ExprIR::Member { object, property } = receiver
+        && matches!(object.as_ref(), ExprIR::Ident(n) if n == "THREE")
+        && property == "MathUtils"
+    {
+        let emitted = args
+            .iter()
+            .map(|a| emit_expr(a, ctx, scope))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("ThreeMathUtils::{}({emitted})", var_ident(method));
+    }
+
     if let ExprIR::Ident(name) = receiver {
         match name.as_str() {
+            "document" if method == "createElement" => {
+                if matches!(args.first(), Some(ExprIR::StringLit(s)) if s == "canvas") {
+                    return "js_document().create_element_canvas()".to_string();
+                }
+                let tag = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "\"div\"".to_string());
+                return format!("js_document().create_element({tag})");
+            }
+            "Intl" if method == "DateTimeFormat" => {
+                let loc = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                let opts = args
+                    .get(1)
+                    .map(|a| {
+                        emit_expr_owned(a, ctx, &scope.with_expected_type(Some(TypeIR::JsonValue)))
+                    })
+                    .unwrap_or_else(|| "serde_json::json!({})".to_string());
+                return format!("js_intl().date_time_format({loc}, {opts})");
+            }
+            "Intl" if method == "NumberFormat" => {
+                let loc = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                let opts = args
+                    .get(1)
+                    .map(|a| {
+                        emit_expr_owned(a, ctx, &scope.with_expected_type(Some(TypeIR::JsonValue)))
+                    })
+                    .unwrap_or_else(|| "serde_json::json!({})".to_string());
+                return format!("js_intl().number_format({loc}, {opts})");
+            }
+            "AbortSignal" if method == "abort" => {
+                return "AbortSignal::abort_signal()".to_string();
+            }
+            "AbortSignal" if method == "timeout" => {
+                let ms = args
+                    .first()
+                    .map(|a| emit_expr(a, ctx, scope))
+                    .unwrap_or_else(|| "0.0_f64".to_string());
+                return format!("AbortSignal::timeout({ms})");
+            }
+            "String" if method == "fromCharCode" => {
+                if has_spread_arg(args) {
+                    let mut lines = emit_spread_f64_build(args, ctx, scope);
+                    lines.push("__spread.into_iter().filter_map(|__c| char::from_u32(__c as u32)).collect::<String>()".to_string());
+                    return format!("{{ {} }}", lines.join(" "));
+                }
+                let mut lines = vec!["let mut __codes: Vec<f64> = Vec::new();".to_string()];
+                for arg in args {
+                    lines.push(format!(
+                        "__codes.push(({}) as f64);",
+                        emit_expr(arg, ctx, scope)
+                    ));
+                }
+                lines.push("__codes.into_iter().filter_map(|__c| char::from_u32(__c as u32)).collect::<String>()".to_string());
+                return format!("{{ {} }}", lines.join(" "));
+            }
             "localStorage" => {
                 if let Some(code) = emit_storage_method(method, args, ctx, scope) {
                     return code;
@@ -1604,6 +4825,54 @@ fn emit_method_call(
                     };
                 }
                 if method == "from" {
+                    if let Some(ExprIR::ObjectLit { fields, .. }) = args.first()
+                        && let Some(len_field) = fields.iter().find(|f| f.key == "length")
+                    {
+                        let len_code = emit_expr(&len_field.value, ctx, scope);
+                        if let Some(ExprIR::ArrowFn { params, body, .. }) = args.get(1) {
+                            let idx_name = params
+                                .get(1)
+                                .map(|p| var_ident(&p.name))
+                                .unwrap_or_else(|| "__idx".to_string());
+                            let mut inner_scope = scope.child();
+                            if let Some(p) = params.get(1) {
+                                inner_scope.insert(
+                                    p.name.clone(),
+                                    BindingInfo {
+                                        rust_name: idx_name.clone(),
+                                        kind: VarKind::Local,
+                                        ty: Some(TypeIR::Number),
+                                        is_fetch_response: false,
+                                    },
+                                );
+                            }
+                            if let Some(p) = params.first() {
+                                inner_scope.insert(
+                                    p.name.clone(),
+                                    BindingInfo {
+                                        rust_name: "_".to_string(),
+                                        kind: VarKind::Local,
+                                        ty: None,
+                                        is_fetch_response: false,
+                                    },
+                                );
+                            }
+                            inner_scope.expected_type = match &scope.expected_type {
+                                Some(TypeIR::Array(inner)) => Some(inner.as_ref().clone()),
+                                _ => None,
+                            };
+                            let body_code = match body {
+                                ArrowBody::Expr(e) => emit_expr_owned(e, ctx, &inner_scope),
+                                ArrowBody::Block(stmts) => {
+                                    emit_arrow_block(stmts, false, ctx, &mut inner_scope)
+                                }
+                            };
+                            return format!(
+                                "(0..(({len_code}) as usize)).map(|__i| {{ let {idx_name} = __i as f64; {body_code} }}).collect::<Vec<_>>()"
+                            );
+                        }
+                        return format!("vec![Default::default(); ({len_code}) as usize]");
+                    }
                     let arg = args
                         .first()
                         .map(|a| emit_expr_owned(a, ctx, scope))
@@ -1654,14 +4923,32 @@ fn emit_method_call(
                 }
             }
             "console" => {
-                if matches!(method, "log" | "warn" | "error") {
-                    let macro_name = if method == "log" {
-                        "println"
-                    } else {
+                if matches!(method, "log" | "warn" | "error" | "info" | "debug") {
+                    let macro_name = if matches!(method, "warn" | "error") {
                         "eprintln"
+                    } else {
+                        "println"
                     };
                     if args.is_empty() {
                         return format!("{macro_name}!()");
+                    }
+                    if has_spread_arg(args) {
+                        let mut lines =
+                            vec!["let mut __parts: Vec<String> = Vec::new();".to_string()];
+                        for arg in args {
+                            match arg {
+                                ExprIR::Spread(inner) => lines.push(format!(
+                                    "__parts.extend(({}).iter().map(|__x| format!(\"{{__x:?}}\")));",
+                                    emit_expr(inner, ctx, scope)
+                                )),
+                                other => lines.push(format!(
+                                    "__parts.push(format!(\"{{:?}}\", {}));",
+                                    emit_expr(other, ctx, scope)
+                                )),
+                            }
+                        }
+                        lines.push(format!("{macro_name}!(\"{{}}\", __parts.join(\" \"))"));
+                        return format!("{{ {} }}", lines.join(" "));
                     }
                     let placeholders = args
                         .iter()
@@ -1711,19 +4998,624 @@ fn emit_method_call(
         return format!("{}.set({arg})", binding.rust_name);
     }
 
+    if has_spread_arg(args) {
+        let raw_recv = emit_expr(receiver, ctx, scope);
+        let recv_ty = infer_expr_type(receiver, ctx, scope);
+        if method == "push" {
+            let mut lines = Vec::new();
+            for arg in args {
+                match arg {
+                    ExprIR::Spread(inner) => lines.push(format!(
+                        "{raw_recv}.extend(({}).iter().cloned());",
+                        emit_expr(inner, ctx, scope)
+                    )),
+                    other => lines.push(format!(
+                        "{raw_recv}.push({});",
+                        emit_expr_owned(other, ctx, scope)
+                    )),
+                }
+            }
+            lines.push(format!("({raw_recv}.len() as f64)"));
+            return format!("{{ {} }}", lines.join(" "));
+        }
+        let unwrapped_cls = match recv_ty {
+            Some(TypeIR::Option(inner)) => match *inner {
+                TypeIR::Named(n) => Some(n),
+                _ => None,
+            },
+            Some(TypeIR::Named(n)) => Some(n),
+            _ => None,
+        };
+        let m_params = unwrapped_cls
+            .as_deref()
+            .and_then(|c| ctx.lookup_class_method_sig(c, method))
+            .map(|s| s.params.as_slice());
+        let mut lines = emit_spread_json_build(args, ctx, scope);
+        let m_ident = var_ident(method);
+        if let Some(params) = m_params {
+            let unpacked = emit_unpacked_params_from_json(params, ctx, scope);
+            lines.push(format!("{raw_recv}.{m_ident}({unpacked})"));
+        } else {
+            lines.push(format!("{raw_recv}.{m_ident}(__args)"));
+        }
+        return format!("{{ {} }}", lines.join(" "));
+    }
+
+    // `new Array(n).fill(v)` -> `js_array_filled(n, v)`
+    if method == "fill"
+        && let ExprIR::New {
+            callee,
+            args: new_args,
+        } = receiver
+        && matches!(callee.as_ref(), ExprIR::Ident(n) if n == "Array")
+    {
+        let len = new_args
+            .first()
+            .map(|a| emit_expr(a, ctx, scope))
+            .unwrap_or_else(|| "0.0_f64".to_string());
+        let val = args
+            .first()
+            .map(|a| emit_expr_owned(a, ctx, scope))
+            .unwrap_or_else(|| "0.0_f64".to_string());
+        return format!("js_array_filled({len}, {val})");
+    }
+
+    // `ref.current(...)` when `ref` holds a `Callback`
+    if method == "current"
+        && let ExprIR::Ident(name) = receiver
+        && let Some(binding) = scope.get(name)
+        && binding.kind == VarKind::Ref
+    {
+        let cb_ty = match &binding.ty {
+            Some(TypeIR::Option(inner)) => Some(inner.as_ref()),
+            other => other.as_ref(),
+        };
+        let param_count = match cb_ty {
+            Some(TypeIR::Callback { params, .. }) => params.len(),
+            _ => args.len(),
+        };
+        return emit_callback_call(
+            &format!("{}.get()", binding.rust_name),
+            param_count,
+            cb_ty,
+            args,
+            ctx,
+            scope,
+        );
+    }
+
+    // `this.method(...)` inside class methods -> `self.method(...)` with default args filled
+    if matches!(receiver, ExprIR::Ident(n) if n == "this")
+        && let Some(cls_name) = &scope.in_class
+    {
+        let m_params = ctx
+            .lookup_class_method_sig(cls_name, method)
+            .map(|s| s.params.as_slice());
+        let emitted = emit_args_with_sig(args, m_params, ctx, scope);
+        let self_id = scope.self_ident();
+        return format!("{self_id}.{}({emitted})", var_ident(method));
+    }
+
     let raw_recv = emit_expr(receiver, ctx, scope);
-    let recv = if matches!(receiver, ExprIR::Conditional { .. }) {
-        format!("({raw_recv})")
-    } else {
-        raw_recv
-    };
     let recv_ty = infer_expr_type(receiver, ctx, scope);
+    let (recv, recv_ty) = if matches!(recv_ty, Some(TypeIR::Option(_)))
+        && !matches!(
+            method,
+            "is_some" | "is_none" | "unwrap_or" | "unwrap_or_else" | "map" | "and_then"
+        ) {
+        let unwrapped = match recv_ty {
+            Some(TypeIR::Option(inner)) => Some(*inner),
+            other => other,
+        };
+        let borrow_fn = if matches!(
+            method,
+            "push" | "pop" | "shift" | "unshift" | "set" | "fill" | "add" | "delete" | "clear"
+        ) {
+            "as_mut"
+        } else {
+            "as_ref"
+        };
+        (format!("{raw_recv}.{borrow_fn}().unwrap()"), unwrapped)
+    } else {
+        let r = if matches!(receiver, ExprIR::Conditional { .. }) {
+            format!("({raw_recv})")
+        } else {
+            raw_recv
+        };
+        (r, recv_ty)
+    };
+
+    // Document `createElement`
+    if method == "createElement"
+        && matches!(
+            recv_ty.as_ref(),
+            Some(TypeIR::Named(n)) if matches!(n.as_str(), "JsDocument" | "Document")
+        )
+    {
+        if matches!(args.first(), Some(ExprIR::StringLit(s)) if s == "canvas") {
+            return format!("{recv}.create_element_canvas()");
+        }
+        let tag = args
+            .first()
+            .map(|a| emit_expr_owned(a, ctx, scope))
+            .unwrap_or_else(|| "\"div\"".to_string());
+        return format!("{recv}.create_element({tag})");
+    }
+
+    // Canvas `getContext` dispatch
+    if method == "getContext" {
+        if let Some(ExprIR::StringLit(kind)) = args.first() {
+            return match kind.as_str() {
+                "webgl2" | "webgl" | "experimental-webgl" => {
+                    format!("{recv}.get_context_webgl2()")
+                }
+                "webgpu" => format!("{recv}.get_context_webgpu()"),
+                _ => format!(
+                    "{recv}.get_context(\"{}\".to_string())",
+                    escape_rust_string(kind)
+                ),
+            };
+        }
+        let kind = args
+            .first()
+            .map(|a| emit_expr_owned(a, ctx, scope))
+            .unwrap_or_else(|| "\"2d\".to_string()".to_string());
+        return format!("{recv}.get_context({kind})");
+    }
+
+    // RegExp receiver methods (`re.test(s)`, `re.exec(s)`)
+    if matches!(
+        recv_ty.as_ref(),
+        Some(TypeIR::Named(n)) if matches!(n.as_str(), "JsRegExp" | "RegExp")
+    ) {
+        let s_arg = args
+            .first()
+            .map(|a| emit_expr_as_str(a, ctx, scope))
+            .unwrap_or_else(|| "\"\"".to_string());
+        match method {
+            "test" => return format!("{recv}.test({s_arg})"),
+            "exec" => return format!("{recv}.exec({s_arg})"),
+            _ => {}
+        }
+    }
+
+    // String + RegExp methods (`s.match(re)`, `s.search(re)`, `s.replace(re, r)`, `s.replaceAll(re, r)`, `s.split(re)`)
+    if matches!(
+        method,
+        "match" | "search" | "replace" | "replaceAll" | "split"
+    ) && (matches!(recv_ty, Some(TypeIR::String) | None))
+        && let Some(first_arg) = args.first()
+        && is_regexp_expr(first_arg, ctx, scope)
+    {
+        let re_code = emit_expr(first_arg, ctx, scope);
+        let recv_str = if matches!(recv_ty, Some(TypeIR::String)) {
+            format!("{recv}.as_str()")
+        } else {
+            format!("format!(\"{{}}\", {recv}).as_str()")
+        };
+        return match method {
+            "match" => format!("({re_code}).match_str({recv_str})"),
+            "search" => format!("({re_code}).search_str({recv_str})"),
+            "replace" => {
+                let repl = args
+                    .get(1)
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                format!("({re_code}).replace_str({recv_str}, {repl})")
+            }
+            "replaceAll" => {
+                let repl = args
+                    .get(1)
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                format!("({re_code}).replace_all_str({recv_str}, {repl})")
+            }
+            "split" => format!("({re_code}).split_str({recv_str})"),
+            _ => unreachable!(),
+        };
+    }
+
+    // AbortController
+    if matches!(recv_ty.as_ref(), Some(TypeIR::Named(n)) if n == "AbortController")
+        && method == "abort"
+    {
+        return if let Some(reason) = args.first() {
+            format!(
+                "{recv}.abort_with_reason({})",
+                emit_expr_owned(reason, ctx, scope)
+            )
+        } else {
+            format!("{recv}.abort()")
+        };
+    }
+
+    // Path2D & CanvasRenderingContext2D path overloads
+    if matches!(recv_ty.as_ref(), Some(TypeIR::Named(n)) if n == "Path2D") {
+        if method == "arc" && args.len() >= 6 {
+            let emitted = args
+                .iter()
+                .take(6)
+                .map(|a| emit_expr(a, ctx, scope))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("{recv}.arc_ccw({emitted})");
+        }
+        if method == "addPath"
+            && let Some(other) = args.first()
+        {
+            return format!("{recv}.add_path(&{})", emit_expr(other, ctx, scope));
+        }
+    }
+    if matches!(recv_ty.as_ref(), Some(TypeIR::Named(n)) if n == "CanvasRenderingContext2D") {
+        if method == "stroke"
+            && let Some(p) = args.first()
+        {
+            return format!("{recv}.stroke_path(&{})", emit_expr(p, ctx, scope));
+        }
+        if method == "fill"
+            && let Some(p) = args.first()
+        {
+            return format!("{recv}.fill_path(&{})", emit_expr(p, ctx, scope));
+        }
+    }
+
+    // WebGPU typed runtime dispatch
+    if let Some(TypeIR::Named(ref gpu_ty)) = recv_ty {
+        let json_arg_or_empty = |idx: usize| -> String {
+            args.get(idx)
+                .map(|e| {
+                    let code =
+                        emit_expr_owned(e, ctx, &scope.with_expected_type(Some(TypeIR::JsonValue)));
+                    if matches!(
+                        infer_expr_type(e, ctx, scope),
+                        Some(TypeIR::JsonValue | TypeIR::Any)
+                    ) || code.starts_with("serde_json::")
+                    {
+                        code
+                    } else {
+                        format!("serde_json::to_value({code}).unwrap_or(serde_json::Value::Null)")
+                    }
+                })
+                .unwrap_or_else(|| "serde_json::json!({})".to_string())
+        };
+        let n_arg = |idx: usize, def: &str| {
+            args.get(idx)
+                .map(|e| emit_expr(e, ctx, scope))
+                .unwrap_or_else(|| def.to_string())
+        };
+        match (gpu_ty.as_str(), method) {
+            ("GPU", "requestAdapter") => {
+                return format!("{recv}.request_adapter({})", json_arg_or_empty(0));
+            }
+            ("GPUAdapter", "requestDevice") => {
+                return format!("{recv}.request_device({})", json_arg_or_empty(0));
+            }
+            ("GPUDevice", "createCommandEncoder")
+            | ("GPUDevice", "createShaderModule")
+            | ("GPUDevice", "createBuffer")
+            | ("GPUDevice", "createTexture")
+            | ("GPUDevice", "createSampler")
+            | ("GPUDevice", "createBindGroupLayout")
+            | ("GPUDevice", "createBindGroup")
+            | ("GPUDevice", "createPipelineLayout")
+            | ("GPUDevice", "createRenderPipeline")
+            | ("GPUDevice", "createRenderPipelineAsync")
+            | ("GPUDevice", "createComputePipeline")
+            | ("GPUDevice", "createComputePipelineAsync")
+            | ("GPUDevice", "createRenderBundleEncoder")
+            | ("GPUDevice", "createQuerySet")
+            | ("GPUCommandEncoder", "beginRenderPass")
+            | ("GPUCommandEncoder", "beginComputePass")
+            | ("GPUTexture", "createView")
+            | ("GPUCanvasContext", "configure") => {
+                return format!("{recv}.{}({})", var_ident(method), json_arg_or_empty(0));
+            }
+            ("GPUQueue", "writeBuffer") => {
+                let buf = n_arg(0, "Default::default()");
+                let off = n_arg(1, "0.0_f64");
+                let data = args
+                    .get(2)
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "Vec::<u8>::new()".to_string());
+                if args.len() >= 4 {
+                    return format!(
+                        "{recv}.write_buffer_slice(&{buf}, {off}, {data}, {}, {})",
+                        n_arg(3, "0.0_f64"),
+                        n_arg(4, "0.0_f64")
+                    );
+                }
+                return format!("{recv}.write_buffer(&{buf}, {off}, {data})");
+            }
+            ("GPUCommandEncoder", "copyBufferToBuffer") => {
+                return format!(
+                    "{recv}.copy_buffer_to_buffer(&{}, {}, &{}, {}, {})",
+                    n_arg(0, "Default::default()"),
+                    n_arg(1, "0.0_f64"),
+                    n_arg(2, "Default::default()"),
+                    n_arg(3, "0.0_f64"),
+                    n_arg(4, "0.0_f64")
+                );
+            }
+            ("GPUCommandEncoder", "clearBuffer") => {
+                return format!(
+                    "{recv}.clear_buffer(&{}, {}, {})",
+                    n_arg(0, "Default::default()"),
+                    n_arg(1, "0.0_f64"),
+                    n_arg(2, "0.0_f64")
+                );
+            }
+            ("GPUCommandEncoder", "resolveQuerySet") => {
+                return format!(
+                    "{recv}.resolve_query_set(&{}, {}, {}, &{}, {})",
+                    n_arg(0, "Default::default()"),
+                    n_arg(1, "0.0_f64"),
+                    n_arg(2, "0.0_f64"),
+                    n_arg(3, "Default::default()"),
+                    n_arg(4, "0.0_f64")
+                );
+            }
+            ("GPUCommandEncoder", "writeTimestamp") => {
+                return format!(
+                    "{recv}.write_timestamp(&{}, {})",
+                    n_arg(0, "Default::default()"),
+                    n_arg(1, "0.0_f64")
+                );
+            }
+            (
+                "GPURenderPassEncoder" | "GPUComputePassEncoder" | "GPURenderBundleEncoder",
+                "setPipeline",
+            ) => {
+                return format!("{recv}.set_pipeline(&{})", n_arg(0, "Default::default()"));
+            }
+            (
+                "GPURenderPassEncoder" | "GPUComputePassEncoder" | "GPURenderBundleEncoder",
+                "setBindGroup",
+            ) => {
+                return format!(
+                    "{recv}.set_bind_group({}, &{})",
+                    n_arg(0, "0.0_f64"),
+                    n_arg(1, "Default::default()")
+                );
+            }
+            ("GPURenderPassEncoder" | "GPURenderBundleEncoder", "setVertexBuffer") => {
+                return format!(
+                    "{recv}.set_vertex_buffer({}, &{})",
+                    n_arg(0, "0.0_f64"),
+                    n_arg(1, "Default::default()")
+                );
+            }
+            ("GPURenderPassEncoder" | "GPURenderBundleEncoder", "setIndexBuffer") => {
+                let fmt = args
+                    .get(1)
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "\"uint16\".to_string()".to_string());
+                return format!(
+                    "{recv}.set_index_buffer(&{}, {fmt})",
+                    n_arg(0, "Default::default()")
+                );
+            }
+            ("GPURenderPassEncoder" | "GPURenderBundleEncoder", "draw") => {
+                return format!(
+                    "{recv}.draw({}, {}, {}, {})",
+                    n_arg(0, "0.0_f64"),
+                    n_arg(1, "1.0_f64"),
+                    n_arg(2, "0.0_f64"),
+                    n_arg(3, "0.0_f64")
+                );
+            }
+            ("GPURenderPassEncoder" | "GPURenderBundleEncoder", "drawIndexed") => {
+                return format!(
+                    "{recv}.draw_indexed({}, {}, {}, {}, {})",
+                    n_arg(0, "0.0_f64"),
+                    n_arg(1, "1.0_f64"),
+                    n_arg(2, "0.0_f64"),
+                    n_arg(3, "0.0_f64"),
+                    n_arg(4, "0.0_f64")
+                );
+            }
+            ("GPURenderPassEncoder", "drawIndirect" | "drawIndexedIndirect") => {
+                return format!(
+                    "{recv}.{}(&{}, {})",
+                    var_ident(method),
+                    n_arg(0, "Default::default()"),
+                    n_arg(1, "0.0_f64")
+                );
+            }
+            ("GPUComputePassEncoder", "dispatchWorkgroups") => {
+                return format!(
+                    "{recv}.dispatch_workgroups({}, {}, {})",
+                    n_arg(0, "1.0_f64"),
+                    n_arg(1, "1.0_f64"),
+                    n_arg(2, "1.0_f64")
+                );
+            }
+            ("GPUComputePassEncoder", "dispatchWorkgroupsIndirect") => {
+                return format!(
+                    "{recv}.dispatch_workgroups_indirect(&{}, {})",
+                    n_arg(0, "Default::default()"),
+                    n_arg(1, "0.0_f64")
+                );
+            }
+            ("WebGL2RenderingContext" | "WebGLRenderingContext", "readPixels")
+                if args.len() >= 7 =>
+            {
+                let mut parts: Vec<String> = args
+                    .iter()
+                    .take(6)
+                    .map(|a| emit_expr(a, ctx, scope))
+                    .collect();
+                parts.push(format!("&mut {}", emit_place_expr(&args[6], ctx, scope)));
+                return format!("{recv}.read_pixels({})", parts.join(", "));
+            }
+            _ => {}
+        }
+    }
+
+    // Imperative Three.js ref-taking / default-arg methods
+    if let Some(TypeIR::Named(ref three_ty)) = recv_ty {
+        let r_arg = |idx: usize| -> Option<String> {
+            args.get(idx)
+                .map(|e| format!("&{}", emit_expr(e, ctx, scope)))
+        };
+        let n_arg = |idx: usize, def: &str| {
+            args.get(idx)
+                .map(|e| emit_expr(e, ctx, scope))
+                .unwrap_or_else(|| def.to_string())
+        };
+        match (three_ty.as_str(), method) {
+            (
+                "Vector2" | "Vector3" | "Vector4" | "Quaternion" | "Euler" | "Matrix3" | "Matrix4",
+                "copy",
+            )
+            | (
+                "Vector2" | "Vector3" | "Vector4",
+                "add"
+                | "sub"
+                | "dot"
+                | "distanceTo"
+                | "distanceToSquared"
+                | "equals"
+                | "multiply"
+                | "cross"
+                | "min"
+                | "max"
+                | "applyMatrix4"
+                | "applyQuaternion"
+                | "applyEuler"
+                | "setFromMatrixPosition"
+                | "fromArray",
+            )
+            | (
+                "Quaternion",
+                "setFromEuler" | "setFromRotationMatrix" | "multiply" | "premultiply",
+            )
+            | ("Euler", "setFromQuaternion")
+            | ("Matrix3" | "Matrix4", "multiply" | "premultiply" | "fromArray")
+            | (
+                "Box3",
+                "setFromPoints" | "expandByPoint" | "containsPoint" | "intersectsBox" | "union",
+            )
+            | ("Sphere", "containsPoint" | "intersectsSphere")
+            | ("Plane", "distanceToPoint")
+            | (
+                "Frustum",
+                "setFromProjectionMatrix" | "containsPoint" | "intersectsSphere" | "intersectsBox",
+            )
+            | ("Object3D" | "Camera" | "PerspectiveCamera" | "OrthographicCamera", "lookAt")
+            | ("Scene", "toScene3D")
+                if args.len() == 1 =>
+            {
+                if let Some(arg0) = r_arg(0) {
+                    return format!("{recv}.{}({arg0})", var_ident(method));
+                }
+            }
+            ("Vector2" | "Vector3" | "Vector4" | "ThreeColor" | "Quaternion", "lerp" | "slerp")
+            | ("Vector3", "addScaledVector" | "clamp")
+            | ("Vector3", "addVectors" | "subVectors" | "crossVectors")
+            | ("Matrix4", "multiplyMatrices")
+            | ("Plane", "setFromNormalAndCoplanarPoint")
+            | ("Quaternion", "setFromAxisAngle" | "setFromUnitVectors")
+                if args.len() == 2 =>
+            {
+                let second_is_ref = matches!(
+                    method,
+                    "addVectors"
+                        | "subVectors"
+                        | "crossVectors"
+                        | "multiplyMatrices"
+                        | "setFromNormalAndCoplanarPoint"
+                        | "setFromUnitVectors"
+                        | "clamp"
+                );
+                let a0 = r_arg(0).unwrap_or_default();
+                let a1 = if second_is_ref {
+                    r_arg(1).unwrap_or_default()
+                } else {
+                    n_arg(1, "0.0_f64")
+                };
+                return format!("{recv}.{}({a0}, {a1})", var_ident(method));
+            }
+            ("Vector3", "lerpVectors") | ("Matrix4", "lookAt" | "compose") if args.len() >= 3 => {
+                let a0 = r_arg(0).unwrap_or_default();
+                let a1 = r_arg(1).unwrap_or_default();
+                let a2 = if method == "lerpVectors" {
+                    n_arg(2, "0.0_f64")
+                } else {
+                    r_arg(2).unwrap_or_default()
+                };
+                return format!("{recv}.{}({a0}, {a1}, {a2})", var_ident(method));
+            }
+            ("Matrix4", "decompose") if args.len() >= 3 => {
+                return format!(
+                    "{recv}.decompose(&mut {}, &mut {}, &mut {})",
+                    emit_place_expr(&args[0], ctx, scope),
+                    emit_place_expr(&args[1], ctx, scope),
+                    emit_place_expr(&args[2], ctx, scope)
+                );
+            }
+            ("Euler", "set") if args.len() == 3 => {
+                return format!(
+                    "{recv}.set({}, {}, {}, \"XYZ\")",
+                    n_arg(0, "0.0_f64"),
+                    n_arg(1, "0.0_f64"),
+                    n_arg(2, "0.0_f64")
+                );
+            }
+            ("InstancedMesh", "setMatrixAt") if args.len() >= 2 => {
+                return format!(
+                    "{recv}.set_matrix_at({}, {})",
+                    n_arg(0, "0.0_f64"),
+                    r_arg(1).unwrap_or_default()
+                );
+            }
+            ("Raycaster", "setFromCamera") if args.len() >= 2 => {
+                return format!(
+                    "{recv}.set_from_camera({}, {})",
+                    r_arg(0).unwrap_or_default(),
+                    r_arg(1).unwrap_or_default()
+                );
+            }
+            ("Raycaster", "intersectObject" | "intersectObjects") if !args.is_empty() => {
+                let rec = n_arg(1, "true");
+                return format!(
+                    "{recv}.{}({}, {rec})",
+                    var_ident(method),
+                    r_arg(0).unwrap_or_default()
+                );
+            }
+            ("WebGLRenderer", "render") if args.len() >= 2 => {
+                return format!(
+                    "{recv}.render(&mut {}, &mut {})",
+                    emit_place_expr(&args[0], ctx, scope),
+                    emit_place_expr(&args[1], ctx, scope)
+                );
+            }
+            ("WebGLRenderer", "setClearColor") if args.len() == 1 => {
+                return format!(
+                    "{recv}.set_clear_color({}, 1.0_f64)",
+                    emit_expr_owned(&args[0], ctx, scope)
+                );
+            }
+            _ => {}
+        }
+    }
 
     match method {
         "trim" => format!("{recv}.trim().to_string()"),
         "toLowerCase" => format!("{recv}.to_lowercase()"),
         "toUpperCase" => format!("{recv}.to_uppercase()"),
-        "toString" => format!("format!(\"{{}}\", {recv})"),
+        "toString" => {
+            if let Some(radix) = args.first()
+                && matches!(recv_ty, Some(TypeIR::Number))
+            {
+                format!(
+                    "js_number_to_radix({recv}, {})",
+                    emit_expr(radix, ctx, scope)
+                )
+            } else {
+                format!("format!(\"{{}}\", {recv})")
+            }
+        }
         "includes" => {
             let Some(arg) = args.first() else {
                 return "false".to_string();
@@ -1763,9 +5655,14 @@ fn emit_method_call(
             format!("{recv}.join({sep})")
         }
         "push" => {
+            let elem_ty = match &recv_ty {
+                Some(TypeIR::Array(inner)) => Some(inner.as_ref().clone()),
+                _ => None,
+            };
+            let push_scope = scope.with_expected_type(elem_ty);
             let arg = args
                 .first()
-                .map(|a| emit_expr_owned(a, ctx, scope))
+                .map(|a| emit_expr_owned(a, ctx, &push_scope))
                 .unwrap_or_else(|| "()".to_string());
             format!("{recv}.push({arg})")
         }
@@ -1781,8 +5678,42 @@ fn emit_method_call(
                         "{recv}.iter().filter(|__x| {{ let __s = format!(\"{{}}\", __x); !__s.is_empty() && __s != \"false\" && __s != \"0\" }}).cloned().collect::<Vec<_>>()"
                     )
                 }
+            } else if let Some(ExprIR::Ident(fn_name)) = args.first()
+                && let Some(helper_fn) = ctx.helpers.get(fn_name)
+            {
+                let expects_json = ctx
+                    .helper_sigs
+                    .get(fn_name)
+                    .or_else(|| ctx.helper_sigs.get(helper_fn))
+                    .and_then(|s| s.params.first())
+                    .and_then(|p| p.ty.as_ref())
+                    .is_some_and(|t| matches!(t, TypeIR::Any | TypeIR::JsonValue));
+                let elem_is_json = matches!(
+                    &recv_ty,
+                    Some(TypeIR::Array(inner)) if matches!(inner.as_ref(), TypeIR::Any | TypeIR::JsonValue)
+                );
+                let helper_path = ctx.helper_call_path(fn_name, helper_fn);
+                if matches!(recv_ty, Some(TypeIR::JsonValue | TypeIR::Any)) {
+                    format!(
+                        "{recv}.as_array().map(|__a| __a.iter().filter(|__x| {helper_path}((*__x).clone())).filter_map(|__x| serde_json::from_value(__x.clone()).ok()).collect::<Vec<_>>()).unwrap_or_default()"
+                    )
+                } else if expects_json && !elem_is_json {
+                    format!(
+                        "{recv}.iter().filter(|__x| {helper_path}(serde_json::to_value(*__x).unwrap_or(serde_json::Value::Null))).cloned().collect::<Vec<_>>()"
+                    )
+                } else {
+                    format!(
+                        "{recv}.iter().filter(|__x| {helper_path}((*__x).clone())).cloned().collect::<Vec<_>>()"
+                    )
+                }
             } else if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first() {
-                if params.len() >= 2 {
+                if matches!(
+                    &recv_ty,
+                    Some(TypeIR::Array(inner)) if matches!(inner.as_ref(), TypeIR::Option(_))
+                ) && is_not_null_filter_arrow(params, body)
+                {
+                    format!("{recv}.iter().flatten().cloned().collect::<Vec<_>>()")
+                } else if params.len() >= 2 {
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, true, ctx, scope);
                     format!(
@@ -1800,7 +5731,20 @@ fn emit_method_call(
             }
         }
         "map" => {
-            if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first() {
+            if let Some(ExprIR::Ident(fn_name)) = args.first()
+                && let Some(helper_fn) = ctx.helpers.get(fn_name)
+            {
+                let helper_path = ctx.helper_call_path(fn_name, helper_fn);
+                if matches!(recv_ty, Some(TypeIR::JsonValue | TypeIR::Any)) {
+                    format!(
+                        "{recv}.as_array().map(|__a| __a.iter().map(|__x| {helper_path}(__x.clone())).collect::<Vec<_>>()).unwrap_or_default()"
+                    )
+                } else {
+                    format!(
+                        "{recv}.iter().map(|__x| {helper_path}(__x.clone())).collect::<Vec<_>>()"
+                    )
+                }
+            } else if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first() {
                 if params.len() >= 2 {
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, false, ctx, scope);
@@ -1877,10 +5821,6 @@ fn emit_method_call(
         }
         "reduce" => {
             if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first() {
-                let init = args
-                    .get(1)
-                    .map(|a| emit_expr_owned(a, ctx, scope))
-                    .unwrap_or_else(|| "Default::default()".to_string());
                 let acc_name = params
                     .first()
                     .map(|p| var_ident(&p.name))
@@ -1889,6 +5829,35 @@ fn emit_method_call(
                     .get(1)
                     .map(|p| var_ident(&p.name))
                     .unwrap_or_else(|| "item".to_string());
+                let is_empty_obj_init = matches!(
+                    args.get(1),
+                    Some(ExprIR::ObjectLit {
+                        spread: None,
+                        extra_spreads,
+                        fields,
+                        computed_fields,
+                        ..
+                    }) if extra_spreads.is_empty() && fields.is_empty() && computed_fields.is_empty()
+                );
+                let mutates_acc_index = params
+                    .first()
+                    .is_some_and(|p| arrow_body_mutates_ident_index(body, &p.name));
+                let (init, acc_ty_override, mut_acc) = if is_empty_obj_init && mutates_acc_index {
+                    (
+                        "HashMap::<String, f64>::new()".to_string(),
+                        Some(TypeIR::Map(
+                            Box::new(TypeIR::String),
+                            Box::new(TypeIR::Number),
+                        )),
+                        true,
+                    )
+                } else {
+                    let init_str = args
+                        .get(1)
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .unwrap_or_else(|| "Default::default()".to_string());
+                    (init_str, None, mutates_acc_index)
+                };
                 let elem_ty = match &recv_ty {
                     Some(TypeIR::Array(inner)) => Some(inner.as_ref().clone()),
                     _ => None,
@@ -1900,7 +5869,7 @@ fn emit_method_call(
                         BindingInfo {
                             rust_name: acc_name.clone(),
                             kind: VarKind::Local,
-                            ty: p.ty.clone().or_else(|| {
+                            ty: acc_ty_override.or_else(|| p.ty.clone()).or_else(|| {
                                 args.get(1).and_then(|a| infer_expr_type(a, ctx, scope))
                             }),
                             is_fetch_response: false,
@@ -1924,8 +5893,9 @@ fn emit_method_call(
                         emit_arrow_block(stmts, false, ctx, &mut inner_scope)
                     }
                 };
+                let mut_kw = if mut_acc { "mut " } else { "" };
                 format!(
-                    "{recv}.iter().fold({init}, |{acc_name}, __{item_name}| {{ let {item_name} = __{item_name}.clone(); {body_code} }})"
+                    "{recv}.iter().fold({init}, |{mut_kw}{acc_name}, __{item_name}| {{ let {item_name} = __{item_name}.clone(); {body_code} }})"
                 )
             } else {
                 format!("{recv}.clone()")
@@ -2068,7 +6038,7 @@ fn emit_method_call(
             if let Some(end) = args.get(1) {
                 let end_code = emit_expr(end, ctx, scope);
                 format!(
-                    "{{ let __s = {recv}.as_str(); let __a = ({start}).max(0.0_f64) as usize; let __b = ({end_code}).max(0.0_f64) as usize; let (__lo, __hi) = if __a <= __b {{ (__a, __b) }} else {{ (__b, __a) }}; __s.chars().skip(__lo).take(__hi - __lo).collect::<String>() }}"
+                    "{{ let __owned = {recv}; let __s = __owned.as_str(); let __a = ({start}).max(0.0_f64) as usize; let __b = ({end_code}).max(0.0_f64) as usize; let (__lo, __hi) = if __a <= __b {{ (__a, __b) }} else {{ (__b, __a) }}; __s.chars().skip(__lo).take(__hi - __lo).collect::<String>() }}"
                 )
             } else {
                 format!("{recv}.chars().skip(({start}).max(0.0_f64) as usize).collect::<String>()")
@@ -2093,7 +6063,7 @@ fn emit_method_call(
                 .map(|a| emit_expr_as_str(a, ctx, scope))
                 .unwrap_or_else(|| "\" \"".to_string());
             format!(
-                "{{ let __s = {recv}.as_str(); let __need = ({target}).saturating_sub(__s.chars().count()); let __pad: String = ({fill}).chars().cycle().take(__need).collect(); format!(\"{{__pad}}{{__s}}\") }}"
+                "{{ let __owned = {recv}; let __s = __owned.as_str(); let __need = ({target}).saturating_sub(__s.chars().count()); let __pad: String = ({fill}).chars().cycle().take(__need).collect(); format!(\"{{__pad}}{{__s}}\") }}"
             )
         }
         "padEnd" => {
@@ -2106,7 +6076,7 @@ fn emit_method_call(
                 .map(|a| emit_expr_as_str(a, ctx, scope))
                 .unwrap_or_else(|| "\" \"".to_string());
             format!(
-                "{{ let __s = {recv}.as_str(); let __need = ({target}).saturating_sub(__s.chars().count()); let __pad: String = ({fill}).chars().cycle().take(__need).collect(); format!(\"{{__s}}{{__pad}}\") }}"
+                "{{ let __owned = {recv}; let __s = __owned.as_str(); let __need = ({target}).saturating_sub(__s.chars().count()); let __pad: String = ({fill}).chars().cycle().take(__need).collect(); format!(\"{{__s}}{{__pad}}\") }}"
             )
         }
         "repeat" => {
@@ -2191,7 +6161,7 @@ fn emit_method_call(
                 if let Some(end_expr) = args.get(1) {
                     let end = emit_expr(end_expr, ctx, scope);
                     format!(
-                        "{{ let __s = {recv}.as_str(); let __start = ({start}).max(0.0_f64) as usize; let __end = ({end}).max(0.0_f64) as usize; __s.chars().skip(__start).take(__end.saturating_sub(__start)).collect::<String>() }}"
+                        "{{ let __owned = {recv}; let __s = __owned.as_str(); let __start = ({start}).max(0.0_f64) as usize; let __end = ({end}).max(0.0_f64) as usize; __s.chars().skip(__start).take(__end.saturating_sub(__start)).collect::<String>() }}"
                     )
                 } else {
                     format!(
@@ -2238,19 +6208,56 @@ fn emit_method_call(
                 .join(", ");
             format!("{recv}.call({arg})")
         }
+        "charCodeAt" => {
+            let idx = args
+                .first()
+                .map(|a| emit_expr(a, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            format!("js_char_code_at(&{recv}, {idx})")
+        }
         "set" => {
+            if args.len() >= 2 {
+                let src = emit_expr_owned(&args[0], ctx, scope);
+                let off = emit_expr(&args[1], ctx, scope);
+                format!("{recv}.set_at({src}, {off})")
+            } else {
+                let arg = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "()".to_string());
+                format!("{recv}.set({arg})")
+            }
+        }
+        "subarray" => {
+            let start = args
+                .first()
+                .map(|a| emit_expr(a, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            if let Some(end) = args.get(1) {
+                format!("{recv}.subarray({start}, {})", emit_expr(end, ctx, scope))
+            } else {
+                format!("{recv}.subarray_from({start})")
+            }
+        }
+        "has" => {
             let arg = args
                 .first()
-                .map(|a| emit_expr_owned(a, ctx, scope))
-                .unwrap_or_else(|| "()".to_string());
-            format!("{recv}.set({arg})")
+                .map(|a| emit_expr(a, ctx, scope))
+                .unwrap_or_else(|| "Default::default()".to_string());
+            if matches!(recv_ty, Some(TypeIR::Map(_, _))) {
+                format!("{recv}.contains_key(&{arg})")
+            } else {
+                format!("{recv}.has(&{arg})")
+            }
         }
         _ => {
-            let emitted_args = args
-                .iter()
-                .map(|a| emit_expr_owned(a, ctx, scope))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let class_params = match &recv_ty {
+                Some(TypeIR::Named(cls_name)) => ctx
+                    .lookup_class_method_sig(cls_name, method)
+                    .map(|s| s.params.as_slice()),
+                _ => None,
+            };
+            let emitted_args = emit_args_with_sig(args, class_params, ctx, scope);
             format!("{recv}.{}({emitted_args})", var_ident(method))
         }
     }
@@ -2279,10 +6286,18 @@ fn emit_math_method(
         "cbrt" => Some(unary("cbrt")),
         "trunc" => Some(unary("trunc")),
         "log" => Some(unary("ln")),
+        "log2" => Some(unary("log2")),
+        "log10" => Some(unary("log10")),
         "exp" => Some(unary("exp")),
         "sin" => Some(unary("sin")),
         "cos" => Some(unary("cos")),
         "tan" => Some(unary("tan")),
+        "asin" => Some(unary("asin")),
+        "acos" => Some(unary("acos")),
+        "atan" => Some(unary("atan")),
+        "sinh" => Some(unary("sinh")),
+        "cosh" => Some(unary("cosh")),
+        "tanh" => Some(unary("tanh")),
         "sign" => {
             let x = args
                 .first()
@@ -2326,6 +6341,29 @@ fn emit_math_method(
             Some(format!("({a}).powf({b})"))
         }
         "min" | "max" => {
+            if has_spread_arg(args) {
+                let ident = if method == "min" {
+                    "f64::INFINITY"
+                } else {
+                    "f64::NEG_INFINITY"
+                };
+                let mut lines = vec!["let mut __vals: Vec<f64> = Vec::new();".to_string()];
+                for arg in args {
+                    match arg {
+                        ExprIR::Spread(inner) => {
+                            lines.push(format!(
+                                "__vals.extend(({}).iter().copied());",
+                                emit_expr(inner, ctx, scope)
+                            ));
+                        }
+                        other => {
+                            lines.push(format!("__vals.push({});", emit_expr(other, ctx, scope)));
+                        }
+                    }
+                }
+                lines.push(format!("__vals.into_iter().fold({ident}, f64::{method})"));
+                return Some(format!("{{ {} }}", lines.join(" ")));
+            }
             let mut iter = args.iter().map(|x| emit_expr(x, ctx, scope));
             let first = iter.next().unwrap_or_else(|| "0.0_f64".to_string());
             let mut acc = format!("({first})");
@@ -2341,6 +6379,16 @@ fn emit_math_method(
 fn emit_optional_chain(
     object: &ExprIR,
     op: &OptionalChainOp,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> String {
+    emit_optional_chain_inner(object, op, false, ctx, scope)
+}
+
+fn emit_optional_chain_inner(
+    object: &ExprIR,
+    op: &OptionalChainOp,
+    is_awaited: bool,
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
@@ -2398,7 +6446,7 @@ fn emit_optional_chain(
         }
         OptionalChainOp::Call(args) => {
             let body = if let Some(TypeIR::Callback { params, .. }) = &inner_ty {
-                emit_callback_call("__opt", params.len(), args, ctx, scope)
+                emit_callback_call("__opt", params.len(), inner_ty.as_ref(), args, ctx, scope)
             } else {
                 let emitted_args = args
                     .iter()
@@ -2411,7 +6459,18 @@ fn emit_optional_chain(
         }
     };
 
-    if is_opt {
+    if is_awaited {
+        let awaited_body = if returns_option {
+            format!("{body_code}.await")
+        } else {
+            format!("Some({body_code}.await)")
+        };
+        if is_opt {
+            format!("match {obj_code}.as_ref() {{ Some(__opt) => {awaited_body}, None => None }}")
+        } else {
+            format!("{{ let __opt = &{obj_code}; {awaited_body} }}")
+        }
+    } else if is_opt {
         let combinator = if returns_option { "and_then" } else { "map" };
         format!("{obj_code}.as_ref().{combinator}(|__opt| {body_code})")
     } else if returns_option {
@@ -2435,6 +6494,14 @@ fn emit_iter_callback_with_index(
     };
     let mut inner_scope = scope.child();
     inner_scope.in_try_block = false;
+    inner_scope.expected_type = if bool_result {
+        None
+    } else {
+        match &scope.expected_type {
+            Some(TypeIR::Array(inner)) => Some(inner.as_ref().clone()),
+            _ => None,
+        }
+    };
     let param_name = if let Some(p) = params.first() {
         let rust_p = var_ident(&p.name);
         inner_scope.insert(
@@ -2492,6 +6559,14 @@ fn emit_iter_callback(
     };
     let mut inner_scope = scope.child();
     inner_scope.in_try_block = false;
+    inner_scope.expected_type = if bool_result {
+        None
+    } else {
+        match &scope.expected_type {
+            Some(TypeIR::Array(inner)) => Some(inner.as_ref().clone()),
+            _ => None,
+        }
+    };
     let param_name = if let Some(p) = params.first() {
         let rust_p = var_ident(&p.name);
         inner_scope.insert(
@@ -2555,7 +6630,15 @@ fn emit_arrow_fn(
     let mut bound = HashSet::new();
     let mut inner_scope = scope.child();
     inner_scope.in_try_block = false;
+    inner_scope.try_return_mode = TryReturnMode::None;
+    inner_scope.in_effect = false;
     inner_scope.in_async = is_async || scope.in_async;
+    let mut clones = Vec::new();
+    if scope.in_class.is_some() {
+        let cur_self = scope.self_ident();
+        clones.push(format!("let __this = {cur_self}.clone();"));
+        inner_scope.class_self_ident = Some("__this".to_string());
+    }
 
     let param_list = params
         .iter()
@@ -2585,7 +6668,7 @@ fn emit_arrow_fn(
         ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &bound),
         ArrowBody::Block(stmts) => collect_free_vars_stmts(stmts, ctx, scope, &bound),
     };
-    let clones = clone_preamble(&free, scope);
+    clones.extend(clone_preamble(&free, scope));
 
     let body_str = match body {
         ArrowBody::Expr(e) => {
@@ -2622,9 +6705,10 @@ pub fn emit_stmts(
     mutables: &HashSet<String>,
     depth: usize,
 ) -> String {
+    let closure_muts = find_closure_mutated_locals(stmts);
     stmts
         .iter()
-        .map(|s| emit_stmt(s, ctx, scope, mutables, depth))
+        .map(|s| emit_stmt_inner(s, ctx, scope, mutables, &closure_muts, depth))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2635,6 +6719,18 @@ pub fn emit_stmt(
     ctx: &CodegenCtx,
     scope: &mut Scope,
     mutables: &HashSet<String>,
+    depth: usize,
+) -> String {
+    let empty = HashSet::new();
+    emit_stmt_inner(stmt, ctx, scope, mutables, &empty, depth)
+}
+
+fn emit_stmt_inner(
+    stmt: &StmtIR,
+    ctx: &CodegenCtx,
+    scope: &mut Scope,
+    mutables: &HashSet<String>,
+    closure_muts: &HashSet<String>,
     depth: usize,
 ) -> String {
     let pad = indent(depth);
@@ -2652,11 +6748,30 @@ pub fn emit_stmt(
             ) || matches!(init, ExprIR::Fetch { .. });
 
             let mut init_scope = scope.clone();
+            init_scope.defining_local = Some(name.clone());
             if !is_fetch {
                 init_scope.expected_type = ty.clone();
             }
 
-            let is_mut = *mutable || mutables.contains(name) || mutables.contains(&rust_name);
+            let inferred_ty = if is_fetch {
+                None
+            } else {
+                ty.clone()
+                    .filter(|t| !matches!(t, TypeIR::Any))
+                    .or_else(|| infer_expr_type(init, ctx, scope))
+            };
+            let is_fn_mut_local = matches!(
+                inferred_ty,
+                Some(TypeIR::Callback { ref ret, .. })
+                    if !matches!(ret.as_ref(), TypeIR::Void | TypeIR::Null)
+            );
+            let is_closure_mut =
+                !is_fetch && (closure_muts.contains(name) || closure_muts.contains(&rust_name));
+            let is_mut = !is_closure_mut
+                && (*mutable
+                    || is_fn_mut_local
+                    || mutables.contains(name)
+                    || mutables.contains(&rust_name));
             let mut_kw = if is_mut { "mut " } else { "" };
 
             // Handle `await fetch(...)` outside try/catch without panicking on network failure.
@@ -2678,14 +6793,38 @@ pub fn emit_stmt(
                 );
             }
 
-            let init_expr = emit_expr_owned(init, ctx, &init_scope);
-            let inferred_ty = if is_fetch {
-                None
-            } else {
-                ty.clone()
-                    .filter(|t| !matches!(t, TypeIR::Any))
-                    .or_else(|| infer_expr_type(init, ctx, scope))
-            };
+            let mut init_expr = emit_expr_owned(init, ctx, &init_scope);
+            if let Some(TypeIR::Named(sname)) = ty.as_ref()
+                && ctx.struct_fields.contains_key(sname)
+                && !ctx.callback_types.contains(sname)
+                && matches!(
+                    infer_expr_type(init, ctx, scope),
+                    Some(TypeIR::JsonValue | TypeIR::Any)
+                )
+            {
+                let rust_ty = ctx.rust_type_path(sname);
+                init_expr =
+                    format!("serde_json::from_value::<{rust_ty}>({init_expr}).unwrap_or_default()");
+            }
+
+            if is_closure_mut {
+                let ref_ty_ann =
+                    if let Some(explicit) = ty.as_ref().filter(|t| !matches!(t, TypeIR::Any)) {
+                        format!(": RefHandle<{}>", type_ir_to_rust(explicit))
+                    } else {
+                        String::new()
+                    };
+                scope.insert(
+                    name.clone(),
+                    BindingInfo {
+                        rust_name: rust_name.clone(),
+                        kind: VarKind::ClosureMutLocal,
+                        ty: inferred_ty,
+                        is_fetch_response: false,
+                    },
+                );
+                return format!("{pad}let {rust_name}{ref_ty_ann} = RefHandle::new({init_expr});");
+            }
 
             let ty_ann = if is_fetch {
                 String::new()
@@ -2710,98 +6849,59 @@ pub fn emit_stmt(
             format!("{pad}let {mut_kw}{rust_name}{ty_ann} = {init_expr};")
         }
         StmtIR::Assign { target, op, value } => {
-            if let ExprIR::Member { object, property } = target
-                && property == "current"
-                && let ExprIR::Ident(name) = object.as_ref()
-                && let Some(binding) = scope.get(name)
-                && binding.kind == VarKind::Ref
-            {
-                let val = emit_expr_owned(value, ctx, scope);
-                return match op {
-                    AssignOp::Assign => {
-                        format!("{pad}{}.set({val});", binding.rust_name)
-                    }
-                    AssignOp::AddAssign => {
-                        format!("{pad}{}.update(|v| *v += {val});", binding.rust_name)
-                    }
-                    AssignOp::SubAssign => {
-                        format!("{pad}{}.update(|v| *v -= {val});", binding.rust_name)
-                    }
-                    AssignOp::MulAssign => {
-                        format!("{pad}{}.update(|v| *v *= {val});", binding.rust_name)
-                    }
-                    AssignOp::DivAssign => {
-                        format!("{pad}{}.update(|v| *v /= {val});", binding.rust_name)
-                    }
-                    AssignOp::ModAssign => {
-                        format!("{pad}{}.update(|v| *v %= {val});", binding.rust_name)
-                    }
-                    AssignOp::NullishAssign => {
-                        format!(
-                            "{pad}{}.update(|v| if v.is_none() {{ *v = Some({val}); }});",
-                            binding.rust_name
-                        )
-                    }
-                    AssignOp::OrAssign | AssignOp::AndAssign => {
-                        format!("{pad}// compound logical assignment on ref")
-                    }
-                };
-            }
-            match op {
-                AssignOp::NullishAssign => {
-                    let place = emit_place_expr(target, ctx, scope);
-                    let val = emit_expr_owned(value, ctx, scope);
-                    if is_option_expr(target, ctx, scope) {
-                        return format!("{pad}if {place}.is_none() {{ {place} = Some({val}); }}");
-                    }
-                    return format!("{pad}// nullish assign on non-Option `{place}`");
-                }
-                AssignOp::OrAssign => {
-                    let place = emit_place_expr(target, ctx, scope);
-                    let cond = emit_bool_expr(target, ctx, scope);
-                    let val = emit_expr_owned(value, ctx, scope);
-                    return format!("{pad}if !({cond}) {{ {place} = {val}; }}");
-                }
-                AssignOp::AndAssign => {
-                    let place = emit_place_expr(target, ctx, scope);
-                    let cond = emit_bool_expr(target, ctx, scope);
-                    let val = emit_expr_owned(value, ctx, scope);
-                    return format!("{pad}if {cond} {{ {place} = {val}; }}");
-                }
-                _ => {}
-            }
-            let op_str = match op {
-                AssignOp::Assign => "=",
-                AssignOp::AddAssign => "+=",
-                AssignOp::SubAssign => "-=",
-                AssignOp::MulAssign => "*=",
-                AssignOp::DivAssign => "/=",
-                AssignOp::ModAssign => "%=",
-                AssignOp::NullishAssign | AssignOp::OrAssign | AssignOp::AndAssign => "=",
-            };
-            format!(
-                "{pad}{} {op_str} {};",
-                emit_place_expr(target, ctx, scope),
-                emit_expr_owned(value, ctx, scope)
-            )
+            emit_assign_stmt(target, *op, value, ctx, scope, depth)
         }
         StmtIR::Expr(expr) => format!("{pad}{};", emit_expr(expr, ctx, scope)),
         StmtIR::Return(opt) => match opt {
             None => {
                 if scope.in_try_block {
-                    format!("{pad}return Ok(());")
+                    match scope.try_return_mode {
+                        TryReturnMode::OptionValue => format!("{pad}return Ok(None);"),
+                        _ => format!("{pad}return Ok(());"),
+                    }
+                } else if scope.in_effect {
+                    format!("{pad}return None;")
                 } else {
                     format!("{pad}return;")
                 }
             }
             Some(e) => {
-                if scope.in_try_block {
-                    format!(
-                        "{pad}// return value inside try block\n{pad}let _ = {};\n{pad}return Ok(());",
-                        emit_expr(e, ctx, scope)
+                let ret_scope = scope.with_expected_type(scope.return_type.clone());
+                let mut val = emit_expr_owned(e, ctx, &ret_scope);
+                if matches!(
+                    scope.return_type,
+                    Some(TypeIR::Callback { ref ret, .. })
+                        if !matches!(ret.as_ref(), TypeIR::Void | TypeIR::Null)
+                ) && matches!(e, ExprIR::ArrowFn { .. })
+                {
+                    val = format!("Box::new({val})");
+                } else if matches!(scope.return_type, Some(TypeIR::Option(_)))
+                    && !is_option_expr(e, ctx, scope)
+                    && !matches!(e, ExprIR::NullLit)
+                    && !val.starts_with("Some(")
+                    && val != "None"
+                {
+                    val = format!("Some({val})");
+                } else if let Some(ref rt) = scope.return_type
+                    && !matches!(
+                        rt,
+                        TypeIR::Option(_) | TypeIR::Any | TypeIR::JsonValue | TypeIR::Void
                     )
+                    && is_option_expr(e, ctx, scope)
+                    && !matches!(e, ExprIR::NullLit)
+                {
+                    val = format!("{val}.unwrap_or_default()");
+                }
+                if scope.in_try_block {
+                    match scope.try_return_mode {
+                        TryReturnMode::Value => format!("{pad}return Ok({val});"),
+                        TryReturnMode::OptionValue => format!("{pad}return Ok(Some({val}));"),
+                        TryReturnMode::Void | TryReturnMode::None => {
+                            format!("{pad}let _ = {val};\n{pad}return Ok(());")
+                        }
+                    }
                 } else {
-                    format!("{pad}return {};", emit_expr_owned(e, ctx, scope))
+                    format!("{pad}return {val};")
                 }
             }
         },
@@ -2810,7 +6910,7 @@ pub fn emit_stmt(
             if scope.in_try_block {
                 format!("{pad}return Err(anyhow::anyhow!(\"{{}}\", {msg}));")
             } else {
-                format!("{pad}// uncaught throw: {msg}")
+                format!("{pad}/* uncaught throw: {} */", msg.replace("*/", "* /"))
             }
         }
         StmtIR::If {
@@ -2943,7 +7043,15 @@ pub fn emit_stmt(
                     Some(ExprIR::StringLit(s)) if is_str => {
                         format!("\"{}\"", escape_rust_string(s))
                     }
-                    Some(other) => emit_expr(other, ctx, scope),
+                    Some(ExprIR::BoolLit(b)) => b.to_string(),
+                    Some(other) => {
+                        let test_expr = if is_str {
+                            emit_expr_as_str(other, ctx, scope)
+                        } else {
+                            emit_expr(other, ctx, scope)
+                        };
+                        format!("__sw if __sw == {test_expr}")
+                    }
                 };
                 let stripped_body: &[StmtIR] = match case.body.split_last() {
                     Some((StmtIR::Break, rest)) => rest,
@@ -2971,7 +7079,7 @@ pub fn emit_stmt(
         }
         StmtIR::Break => {
             if scope.in_switch_arm {
-                format!("{pad}// break")
+                format!("{pad}/* break */")
             } else {
                 format!("{pad}break;")
             }
@@ -2981,10 +7089,35 @@ pub fn emit_stmt(
             try_body,
             catch_param,
             catch_body,
+            finally_body,
         } => {
             let use_async = scope.in_async || stmts_contain_await(try_body);
+            let has_value_return = stmts_contain_value_return(try_body);
+            let ret_type = scope
+                .return_type
+                .as_ref()
+                .filter(|t| !matches!(t, TypeIR::Void | TypeIR::Null));
+            let always_returns = stmts_always_return(try_body);
+
+            let (try_mode, result_inner_ty, trailing_ok) =
+                if has_value_return && let Some(rt) = ret_type {
+                    let rust_rt = type_ir_to_rust(rt);
+                    if always_returns {
+                        (TryReturnMode::Value, rust_rt, None)
+                    } else {
+                        (
+                            TryReturnMode::OptionValue,
+                            format!("Option<{rust_rt}>"),
+                            Some("Ok(None)"),
+                        )
+                    }
+                } else {
+                    (TryReturnMode::Void, "()".to_string(), Some("Ok(())"))
+                };
+
             let mut try_scope = scope.child();
             try_scope.in_try_block = true;
+            try_scope.try_return_mode = try_mode;
             try_scope.in_async = try_scope.in_async || use_async;
             let inner_muts = find_reassigned_locals(try_body);
             let try_code = emit_stmts(try_body, ctx, &mut try_scope, &inner_muts, depth + 1);
@@ -3015,21 +7148,400 @@ pub fn emit_stmt(
             }
             let catch_code = catch_lines.join("\n");
 
-            if use_async {
+            let finally_code = if finally_body.is_empty() {
+                String::new()
+            } else {
+                let mut fin_scope = scope.child();
+                fin_scope.in_try_block = false;
+                fin_scope.try_return_mode = TryReturnMode::None;
+                let fin_muts = find_reassigned_locals(finally_body);
+                emit_stmts(finally_body, ctx, &mut fin_scope, &fin_muts, depth)
+            };
+
+            let tail_line = trailing_ok
+                .map(|ok| format!("\n{}{ok}", indent(depth + 1)))
+                .unwrap_or_default();
+
+            let try_decl = if use_async {
                 format!(
-                    "{pad}let __try_res: anyhow::Result<()> = async {{\n{try_code}\n{}Ok(())\n{pad}}}.await;\n{pad}if let Err(__err) = __try_res {{\n{catch_code}\n{pad}}}",
-                    indent(depth + 1)
+                    "{pad}let __try_res: anyhow::Result<{result_inner_ty}> = async {{\n{try_code}{tail_line}\n{pad}}}.await;"
                 )
             } else {
                 format!(
-                    "{pad}let __try_res: anyhow::Result<()> = (|| -> anyhow::Result<()> {{\n{try_code}\n{}Ok(())\n{pad}}})();\n{pad}if let Err(__err) = __try_res {{\n{catch_code}\n{pad}}}",
-                    indent(depth + 1)
+                    "{pad}let __try_res: anyhow::Result<{result_inner_ty}> = (|| -> anyhow::Result<{result_inner_ty}> {{\n{try_code}{tail_line}\n{pad}}})();"
                 )
+            };
+
+            let handle_res = match try_mode {
+                TryReturnMode::Value => {
+                    let err_body = if catch_code.is_empty() {
+                        format!("{}return Default::default();", indent(depth + 1))
+                    } else if !stmts_always_return(catch_body) {
+                        format!(
+                            "{catch_code}\n{}return Default::default();",
+                            indent(depth + 1)
+                        )
+                    } else {
+                        catch_code
+                    };
+                    format!(
+                        "{pad}match __try_res {{\n{}Ok(__ret) => return __ret,\n{}Err(__err) => {{\n{err_body}\n{}}}\n{pad}}}",
+                        indent(depth + 1),
+                        indent(depth + 1),
+                        indent(depth + 1),
+                    )
+                }
+                TryReturnMode::OptionValue => {
+                    format!(
+                        "{pad}match __try_res {{\n{}Ok(Some(__ret)) => return __ret,\n{}Ok(None) => {{}}\n{}Err(__err) => {{\n{catch_code}\n{}}}\n{pad}}}",
+                        indent(depth + 1),
+                        indent(depth + 1),
+                        indent(depth + 1),
+                        indent(depth + 1),
+                    )
+                }
+                TryReturnMode::Void | TryReturnMode::None => {
+                    format!("{pad}if let Err(__err) = __try_res {{\n{catch_code}\n{pad}}}")
+                }
+            };
+
+            if finally_code.is_empty() {
+                format!("{try_decl}\n{handle_res}")
+            } else {
+                format!("{try_decl}\n{finally_code}\n{handle_res}")
             }
         }
-        StmtIR::PreventDefault => format!("{pad}// preventDefault handled by native runtime"),
+        StmtIR::PreventDefault => format!("{pad}/* preventDefault handled by native runtime */"),
         StmtIR::NativeRust(code) => indent_block(code, depth),
     }
+}
+
+fn emit_assign_stmt(
+    target: &ExprIR,
+    op: AssignOp,
+    value: &ExprIR,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    depth: usize,
+) -> String {
+    emit_assign_stmt_with_rhs(target, op, value, value, ctx, scope, depth)
+}
+
+fn emit_assign_stmt_with_rhs(
+    target: &ExprIR,
+    op: AssignOp,
+    orig_value: &ExprIR,
+    rhs_value: &ExprIR,
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    depth: usize,
+) -> String {
+    let pad = indent(depth);
+    let is_override_rhs = !std::ptr::eq(orig_value, rhs_value);
+    if let ExprIR::Ident(name) = target
+        && let Some(binding) = scope.get(name)
+        && binding.kind == VarKind::ClosureMutLocal
+    {
+        let ref_scope = scope.with_expected_type(binding.ty.clone());
+        let raw_val = emit_expr_owned(rhs_value, ctx, &ref_scope);
+        let val = if !is_override_rhs
+            && matches!(binding.ty, Some(TypeIR::Option(_)))
+            && !is_option_expr(orig_value, ctx, scope)
+            && !matches!(orig_value, ExprIR::NullLit)
+            && !raw_val.starts_with("Some(")
+            && raw_val != "None"
+        {
+            format!("Some({raw_val})")
+        } else {
+            raw_val
+        };
+        return match op {
+            AssignOp::Assign => format!("{pad}{}.set({val});", binding.rust_name),
+            AssignOp::AddAssign => {
+                format!("{pad}{}.update(|v| *v += {val});", binding.rust_name)
+            }
+            AssignOp::SubAssign => {
+                format!("{pad}{}.update(|v| *v -= {val});", binding.rust_name)
+            }
+            AssignOp::MulAssign => {
+                format!("{pad}{}.update(|v| *v *= {val});", binding.rust_name)
+            }
+            AssignOp::DivAssign => {
+                format!("{pad}{}.update(|v| *v /= {val});", binding.rust_name)
+            }
+            AssignOp::ModAssign => {
+                format!("{pad}{}.update(|v| *v %= {val});", binding.rust_name)
+            }
+            _ => format!("{pad}{}.set({val});", binding.rust_name),
+        };
+    }
+    if let ExprIR::Member { object, property } = target
+        && property == "current"
+        && let ExprIR::Ident(name) = object.as_ref()
+        && let Some(binding) = scope.get(name)
+        && binding.kind == VarKind::Ref
+    {
+        let ref_scope = scope.with_expected_type(binding.ty.clone());
+        let raw_val = emit_expr_owned(rhs_value, ctx, &ref_scope);
+        let val = if !is_override_rhs
+            && matches!(binding.ty, Some(TypeIR::Option(_)))
+            && !is_option_expr(orig_value, ctx, scope)
+            && !matches!(orig_value, ExprIR::NullLit)
+            && !raw_val.starts_with("Some(")
+            && raw_val != "None"
+        {
+            format!("Some({raw_val})")
+        } else {
+            raw_val
+        };
+        return match op {
+            AssignOp::Assign => {
+                format!("{pad}{}.set({val});", binding.rust_name)
+            }
+            AssignOp::AddAssign => {
+                format!("{pad}{}.update(|v| *v += {val});", binding.rust_name)
+            }
+            AssignOp::SubAssign => {
+                format!("{pad}{}.update(|v| *v -= {val});", binding.rust_name)
+            }
+            AssignOp::MulAssign => {
+                format!("{pad}{}.update(|v| *v *= {val});", binding.rust_name)
+            }
+            AssignOp::DivAssign => {
+                format!("{pad}{}.update(|v| *v /= {val});", binding.rust_name)
+            }
+            AssignOp::ModAssign => {
+                format!("{pad}{}.update(|v| *v %= {val});", binding.rust_name)
+            }
+            AssignOp::BitAndAssign => {
+                format!(
+                    "{pad}{}.update(|v| *v = (*v as i64 & {val} as i64) as f64);",
+                    binding.rust_name
+                )
+            }
+            AssignOp::BitOrAssign => {
+                format!(
+                    "{pad}{}.update(|v| *v = (*v as i64 | {val} as i64) as f64);",
+                    binding.rust_name
+                )
+            }
+            AssignOp::BitXorAssign => {
+                format!(
+                    "{pad}{}.update(|v| *v = (*v as i64 ^ {val} as i64) as f64);",
+                    binding.rust_name
+                )
+            }
+            AssignOp::ShlAssign | AssignOp::ShrAssign | AssignOp::UShrAssign => {
+                format!("{pad}{}.update(|v| *v = {val});", binding.rust_name)
+            }
+            AssignOp::NullishAssign => {
+                format!(
+                    "{pad}{}.update(|v| if v.is_none() {{ *v = Some({val}); }});",
+                    binding.rust_name
+                )
+            }
+            AssignOp::OrAssign | AssignOp::AndAssign => {
+                format!("{pad}/* compound logical assignment on ref */")
+            }
+        };
+    }
+    // `this.field = val` / `this.field += val` inside class methods (own or inherited)
+    if let ExprIR::Member { object, property } = target
+        && matches!(object.as_ref(), ExprIR::Ident(n) if n == "this")
+        && let Some(cls_name) = &scope.in_class
+    {
+        let field_hit = ctx.lookup_class_field_with_depth(cls_name, property);
+        let (field_info, depth_hops) = match field_hit {
+            Some((f, d)) => (Some(f), d),
+            None => (None, 0),
+        };
+        let rust_field = field_info
+            .map(|f| f.rust_name.clone())
+            .unwrap_or_else(|| var_ident(property));
+        let fscope = scope.with_expected_type(field_info.map(|f| f.ty.clone()));
+        let mut val = emit_expr_owned(rhs_value, ctx, &fscope);
+        if !is_override_rhs
+            && let Some(info) = field_info
+            && (info.optional || matches!(info.ty, TypeIR::Option(_)))
+            && !is_option_expr(orig_value, ctx, scope)
+            && !matches!(orig_value, ExprIR::NullLit)
+            && !val.starts_with("Some(")
+            && val != "None"
+        {
+            val = format!("Some({val})");
+        }
+        let op_str = match op {
+            AssignOp::AddAssign => "+=",
+            AssignOp::SubAssign => "-=",
+            AssignOp::MulAssign => "*=",
+            AssignOp::DivAssign => "/=",
+            AssignOp::ModAssign => "%=",
+            _ => "=",
+        };
+        let self_id = scope.self_ident();
+        let (setup, guard_expr, _) =
+            emit_class_field_chain_guard(self_id, cls_name, depth_hops, ctx);
+        if setup.is_empty() {
+            return format!("{pad}{guard_expr}.{rust_field} {op_str} {val};");
+        }
+        return format!(
+            "{pad}{{ {} {guard_expr}.{rust_field} {op_str} {val}; }}",
+            setup.join(" ")
+        );
+    }
+
+    // `map.prop = val` or `map[key] = val` / `map[key] += val` on `HashMap<K, V>`
+    if let ExprIR::Member { object, property } = target
+        && matches!(infer_expr_type(object, ctx, scope), Some(TypeIR::Map(_, _)))
+    {
+        let map_code = emit_place_expr(object, ctx, scope);
+        let key = format!("\"{}\".to_string()", escape_rust_string(property));
+        let val = emit_expr_owned(rhs_value, ctx, scope);
+        return match op {
+            AssignOp::Assign => format!("{pad}{map_code}.insert({key}, {val});"),
+            AssignOp::AddAssign => {
+                format!("{pad}*{map_code}.entry({key}).or_default() += {val};")
+            }
+            AssignOp::SubAssign => {
+                format!("{pad}*{map_code}.entry({key}).or_default() -= {val};")
+            }
+            _ => format!("{pad}{map_code}.insert({key}, {val});"),
+        };
+    }
+    if let ExprIR::Index { object, index } = target {
+        let obj_ty = infer_expr_type(object, ctx, scope);
+        if matches!(obj_ty, Some(TypeIR::Map(_, _))) {
+            let map_code = emit_place_expr(object, ctx, scope);
+            let key = emit_expr_owned(index, ctx, scope);
+            let val = emit_expr_owned(rhs_value, ctx, scope);
+            return match op {
+                AssignOp::Assign => format!("{pad}{map_code}.insert({key}, {val});"),
+                AssignOp::AddAssign => {
+                    format!("{pad}*{map_code}.entry({key}).or_default() += {val};")
+                }
+                AssignOp::SubAssign => {
+                    format!("{pad}*{map_code}.entry({key}).or_default() -= {val};")
+                }
+                _ => format!("{pad}{map_code}.insert({key}, {val});"),
+            };
+        }
+        if matches!(obj_ty, Some(TypeIR::JsonValue | TypeIR::Any)) {
+            let obj_code = emit_place_expr(object, ctx, scope);
+            let key = emit_expr(index, ctx, scope);
+            let val = emit_expr_owned(rhs_value, ctx, scope);
+            return format!(
+                "{pad}if let Some(__obj) = {obj_code}.as_object_mut() {{ __obj.insert(format!(\"{{}}\", {key}), serde_json::to_value({val}).unwrap_or(serde_json::Value::Null)); }}"
+            );
+        }
+    }
+    if let ExprIR::Member { object, property } = target
+        && matches!(
+            infer_expr_type(object, ctx, scope),
+            Some(TypeIR::JsonValue | TypeIR::Any)
+        )
+    {
+        let obj_code = emit_place_expr(object, ctx, scope);
+        let val = emit_expr_owned(rhs_value, ctx, scope);
+        return format!(
+            "{pad}if let Some(__obj) = {obj_code}.as_object_mut() {{ __obj.insert(\"{}\".to_string(), serde_json::to_value({val}).unwrap_or(serde_json::Value::Null)); }}",
+            escape_rust_string(property)
+        );
+    }
+
+    // Bitwise compound assignments on `f64` numbers (`<<=`, `>>=`, `>>>=`, `^=`, `&=`, `|=`).
+    if matches!(
+        op,
+        AssignOp::BitAndAssign
+            | AssignOp::BitOrAssign
+            | AssignOp::BitXorAssign
+            | AssignOp::ShlAssign
+            | AssignOp::ShrAssign
+            | AssignOp::UShrAssign
+    ) {
+        let place = emit_place_expr(target, ctx, scope);
+        let val = emit_expr(rhs_value, ctx, scope);
+        let rhs = match op {
+            AssignOp::BitAndAssign => format!("(({place} as i64 & {val} as i64) as f64)"),
+            AssignOp::BitOrAssign => format!("(({place} as i64 | {val} as i64) as f64)"),
+            AssignOp::BitXorAssign => format!("(({place} as i64 ^ {val} as i64) as f64)"),
+            AssignOp::ShlAssign => {
+                format!("((({place} as i64) << (({val} as u32) & 31)) as f64)")
+            }
+            AssignOp::ShrAssign => {
+                format!("((({place} as i64) >> (({val} as u32) & 31)) as f64)")
+            }
+            AssignOp::UShrAssign => {
+                format!("((({place} as u32) >> (({val} as u32) & 31)) as f64)")
+            }
+            _ => unreachable!(),
+        };
+        return format!("{pad}{place} = {rhs};");
+    }
+
+    match op {
+        AssignOp::NullishAssign => {
+            let place = emit_place_expr(target, ctx, scope);
+            let val = emit_expr_owned(rhs_value, ctx, scope);
+            if is_option_expr(target, ctx, scope) {
+                return format!("{pad}if {place}.is_none() {{ {place} = Some({val}); }}");
+            }
+            return format!("{pad}/* nullish assign on non-Option `{place}` */");
+        }
+        AssignOp::OrAssign => {
+            let place = emit_place_expr(target, ctx, scope);
+            let cond = emit_bool_expr(target, ctx, scope);
+            let val = emit_expr_owned(rhs_value, ctx, scope);
+            return format!("{pad}if !({cond}) {{ {place} = {val}; }}");
+        }
+        AssignOp::AndAssign => {
+            let place = emit_place_expr(target, ctx, scope);
+            let cond = emit_bool_expr(target, ctx, scope);
+            let val = emit_expr_owned(rhs_value, ctx, scope);
+            return format!("{pad}if {cond} {{ {place} = {val}; }}");
+        }
+        _ => {}
+    }
+    let op_str = match op {
+        AssignOp::Assign => "=",
+        AssignOp::AddAssign => "+=",
+        AssignOp::SubAssign => "-=",
+        AssignOp::MulAssign => "*=",
+        AssignOp::DivAssign => "/=",
+        AssignOp::ModAssign => "%=",
+        _ => "=",
+    };
+    let target_ty = infer_expr_type(target, ctx, scope);
+    let assign_scope = scope.with_expected_type(target_ty.clone());
+    let cb_params_opt = match &target_ty {
+        Some(TypeIR::Callback { params, .. }) => Some(params.as_slice()),
+        Some(TypeIR::Option(inner)) => match inner.as_ref() {
+            TypeIR::Callback { params, .. } => Some(params.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut val_code = if !is_override_rhs
+        && let Some(cb_params) = cb_params_opt
+        && matches!(orig_value, ExprIR::ArrowFn { .. })
+    {
+        emit_callback_wrapper_for_arrow(orig_value, cb_params, ctx, &assign_scope)
+    } else {
+        emit_expr_owned(rhs_value, ctx, &assign_scope)
+    };
+    if !is_override_rhs
+        && op == AssignOp::Assign
+        && matches!(target_ty, Some(TypeIR::Option(_)))
+        && !is_option_expr(orig_value, ctx, scope)
+        && !matches!(orig_value, ExprIR::NullLit)
+        && !val_code.starts_with("Some(")
+        && val_code != "None"
+    {
+        val_code = format!("Some({val_code})");
+    }
+    format!(
+        "{pad}{} {op_str} {val_code};",
+        emit_place_expr(target, ctx, scope)
+    )
 }
 
 fn emit_place_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
@@ -3041,20 +7553,444 @@ fn emit_place_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
         ExprIR::Index { object, index } => {
             let obj = emit_place_expr(object, ctx, scope);
             let idx = emit_expr(index, ctx, scope);
-            format!("{obj}[{idx} as usize]")
+            if is_option_expr(object, ctx, scope) {
+                format!("{obj}.as_mut().unwrap()[{idx} as usize]")
+            } else {
+                format!("{obj}[{idx} as usize]")
+            }
         }
         ExprIR::Member { object, property } => {
+            if matches!(object.as_ref(), ExprIR::Ident(n) if n == "this")
+                && let Some(cls_name) = &scope.in_class
+            {
+                let rust_field = ctx
+                    .lookup_struct_field(cls_name, property)
+                    .map(|f| f.rust_name.clone())
+                    .unwrap_or_else(|| var_ident(property));
+                let self_id = scope.self_ident();
+                return format!("{self_id}.inner.lock().unwrap().{rust_field}");
+            }
             let obj = emit_place_expr(object, ctx, scope);
-            let field_name = match infer_expr_type(object, ctx, scope) {
+            let obj_ty = infer_expr_type(object, ctx, scope);
+            let (base, unwrapped_ty) = match obj_ty {
+                Some(TypeIR::Option(inner)) => (format!("{obj}.as_mut().unwrap()"), Some(*inner)),
+                other => (obj, other),
+            };
+            let field_name = match unwrapped_ty {
                 Some(TypeIR::Named(struct_name)) => ctx
                     .lookup_struct_field(&struct_name, property)
                     .map(|f| f.rust_name.clone())
                     .unwrap_or_else(|| var_ident(property)),
+                Some(TypeIR::InlineStruct(fields)) => {
+                    let sname = inline_struct_name(&fields);
+                    ctx.lookup_struct_field(&sname, property)
+                        .map(|f| f.rust_name.clone())
+                        .unwrap_or_else(|| var_ident(property))
+                }
                 _ => var_ident(property),
             };
-            format!("{obj}.{field_name}")
+            format!("{base}.{field_name}")
         }
         other => emit_expr(other, ctx, scope),
+    }
+}
+
+fn is_not_null_filter_arrow(params: &[ParamIR], body: &ArrowBody) -> bool {
+    let Some(p) = params.first() else {
+        return false;
+    };
+    match body {
+        ArrowBody::Expr(e) => match e.as_ref() {
+            ExprIR::Binary {
+                op: BinaryOp::Ne,
+                left,
+                right,
+            } => {
+                (matches!(left.as_ref(), ExprIR::Ident(n) if n == &p.name)
+                    && matches!(right.as_ref(), ExprIR::NullLit))
+                    || (matches!(right.as_ref(), ExprIR::Ident(n) if n == &p.name)
+                        && matches!(left.as_ref(), ExprIR::NullLit))
+            }
+            ExprIR::Ident(n) => n == &p.name,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn arrow_body_mutates_ident_index(body: &ArrowBody, ident: &str) -> bool {
+    match body {
+        ArrowBody::Expr(_) => false,
+        ArrowBody::Block(stmts) => stmts.iter().any(|s| stmt_mutates_ident_index(s, ident)),
+    }
+}
+
+fn stmt_mutates_ident_index(stmt: &StmtIR, ident: &str) -> bool {
+    match stmt {
+        StmtIR::Assign {
+            target: ExprIR::Index { object, .. },
+            ..
+        } => matches!(object.as_ref(), ExprIR::Ident(n) if n == ident),
+        StmtIR::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            consequent
+                .iter()
+                .any(|s| stmt_mutates_ident_index(s, ident))
+                || alternate
+                    .as_deref()
+                    .is_some_and(|a| a.iter().any(|s| stmt_mutates_ident_index(s, ident)))
+        }
+        _ => false,
+    }
+}
+
+fn find_closure_mutated_locals(stmts: &[StmtIR]) -> HashSet<String> {
+    let mut declared = HashSet::new();
+    for s in stmts {
+        if let StmtIR::Let { name, .. } = s {
+            declared.insert(name.clone());
+            declared.insert(var_ident(name));
+        }
+    }
+    let mut mutated = HashSet::new();
+    for s in stmts {
+        collect_mutations_inside_arrows_stmt(s, &mut mutated);
+    }
+    mutated.retain(|k| declared.contains(k));
+    mutated
+}
+
+fn collect_mutations_inside_arrows_stmt(stmt: &StmtIR, out: &mut HashSet<String>) {
+    match stmt {
+        StmtIR::Let { init, .. }
+        | StmtIR::Assign { value: init, .. }
+        | StmtIR::Expr(init)
+        | StmtIR::Return(Some(init))
+        | StmtIR::Throw(init) => collect_mutations_inside_arrows_expr(init, out),
+        StmtIR::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            collect_mutations_inside_arrows_expr(test, out);
+            for s in consequent {
+                collect_mutations_inside_arrows_stmt(s, out);
+            }
+            if let Some(alt) = alternate {
+                for s in alt {
+                    collect_mutations_inside_arrows_stmt(s, out);
+                }
+            }
+        }
+        StmtIR::While { test, body } => {
+            collect_mutations_inside_arrows_expr(test, out);
+            for s in body {
+                collect_mutations_inside_arrows_stmt(s, out);
+            }
+        }
+        StmtIR::For { body, .. } | StmtIR::ForOf { body, .. } => {
+            for s in body {
+                collect_mutations_inside_arrows_stmt(s, out);
+            }
+        }
+        StmtIR::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            for s in try_body.iter().chain(catch_body).chain(finally_body) {
+                collect_mutations_inside_arrows_stmt(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_mutations_inside_arrows_expr(expr: &ExprIR, out: &mut HashSet<String>) {
+    match expr {
+        ExprIR::ArrowFn {
+            body: ArrowBody::Block(stmts),
+            ..
+        } => {
+            for name in find_reassigned_locals(stmts) {
+                out.insert(name);
+            }
+            for s in stmts {
+                collect_mutations_inside_arrows_stmt(s, out);
+            }
+        }
+        ExprIR::ArrowFn {
+            body: ArrowBody::Expr(e),
+            ..
+        } => {
+            collect_expr_mutations(e, out);
+            collect_mutations_inside_arrows_expr(e, out);
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            collect_mutations_inside_arrows_expr(callee, out);
+            for a in args {
+                collect_mutations_inside_arrows_expr(a, out);
+            }
+        }
+        ExprIR::MethodCall { receiver, args, .. } => {
+            collect_mutations_inside_arrows_expr(receiver, out);
+            for a in args {
+                collect_mutations_inside_arrows_expr(a, out);
+            }
+        }
+        ExprIR::ObjectLit { fields, .. } => {
+            for f in fields {
+                collect_mutations_inside_arrows_expr(&f.value, out);
+            }
+        }
+        ExprIR::ArrayLit(items) => {
+            for item in items {
+                match item {
+                    SpreadItem::Item(e) | SpreadItem::Spread(e) => {
+                        collect_mutations_inside_arrows_expr(e, out)
+                    }
+                }
+            }
+        }
+        ExprIR::Update { target, .. } | ExprIR::Delete(target) => {
+            collect_mutations_inside_arrows_expr(target, out);
+        }
+        ExprIR::Assign { target, value, .. } => {
+            collect_mutations_inside_arrows_expr(target, out);
+            collect_mutations_inside_arrows_expr(value, out);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_expr_mutations(expr: &ExprIR, out: &mut HashSet<String>) {
+    match expr {
+        ExprIR::Update { target, .. } => {
+            if let Some(name) = root_ident_name(target) {
+                out.insert(name.to_string());
+                out.insert(var_ident(name));
+            }
+            collect_expr_mutations(target, out);
+        }
+        ExprIR::Delete(inner) => {
+            match inner.as_ref() {
+                ExprIR::Index { object, .. } | ExprIR::Member { object, .. } => {
+                    if let Some(name) = root_ident_name(object) {
+                        out.insert(name.to_string());
+                        out.insert(var_ident(name));
+                    }
+                }
+                _ => {}
+            }
+            collect_expr_mutations(inner, out);
+        }
+        ExprIR::Assign { target, value, .. } => {
+            if let Some(name) = root_ident_name(target) {
+                out.insert(name.to_string());
+                out.insert(var_ident(name));
+            }
+            collect_expr_mutations(target, out);
+            collect_expr_mutations(value, out);
+        }
+        ExprIR::Member { object, .. }
+        | ExprIR::Unary {
+            operand: object, ..
+        }
+        | ExprIR::Await(object)
+        | ExprIR::Spread(object)
+        | ExprIR::InstanceOf { expr: object, .. } => collect_expr_mutations(object, out),
+        ExprIR::Index { object, index } => {
+            collect_expr_mutations(object, out);
+            collect_expr_mutations(index, out);
+        }
+        ExprIR::Binary { left, right, .. } => {
+            collect_expr_mutations(left, out);
+            collect_expr_mutations(right, out);
+        }
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            collect_expr_mutations(test, out);
+            collect_expr_mutations(consequent, out);
+            collect_expr_mutations(alternate, out);
+        }
+        ExprIR::Template(parts) => {
+            for p in parts {
+                if let TemplatePart::Expr(e) = p {
+                    collect_expr_mutations(e, out);
+                }
+            }
+        }
+        ExprIR::ArrayLit(items) => {
+            for i in items {
+                match i {
+                    SpreadItem::Item(e) | SpreadItem::Spread(e) => collect_expr_mutations(e, out),
+                }
+            }
+        }
+        ExprIR::ObjectLit {
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } => {
+            if let Some(s) = spread {
+                collect_expr_mutations(s, out);
+            }
+            for s in extra_spreads {
+                collect_expr_mutations(s, out);
+            }
+            for f in fields {
+                collect_expr_mutations(&f.value, out);
+            }
+            for (k, v) in computed_fields {
+                collect_expr_mutations(k, out);
+                collect_expr_mutations(v, out);
+            }
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            collect_expr_mutations(callee, out);
+            for a in args {
+                collect_expr_mutations(a, out);
+            }
+        }
+        ExprIR::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            if matches!(
+                method.as_str(),
+                "setAttribute"
+                    | "deleteAttribute"
+                    | "setIndex"
+                    | "computeVertexNormals"
+                    | "computeBoundingBox"
+                    | "computeBoundingSphere"
+                    | "rotateX"
+                    | "rotateY"
+                    | "rotateZ"
+                    | "dispose"
+                    | "setSize"
+                    | "setPixelRatio"
+                    | "setClearColor"
+                    | "lookAt"
+                    | "updateMatrix"
+                    | "updateMatrixWorld"
+                    | "updateProjectionMatrix"
+                    | "setMatrixAt"
+                    | "setFromCamera"
+                    | "setFromEuler"
+                    | "setFromQuaternion"
+                    | "setFromAxisAngle"
+                    | "setFromRotationMatrix"
+                    | "setFromUnitVectors"
+                    | "setFromMatrixPosition"
+                    | "setFromProjectionMatrix"
+                    | "setFromPoints"
+                    | "expandByPoint"
+                    | "applyMatrix4"
+                    | "applyQuaternion"
+                    | "applyEuler"
+                    | "multiplyScalar"
+                    | "divideScalar"
+                    | "normalize"
+                    | "invert"
+                    | "transpose"
+                    | "compose"
+                    | "premultiply"
+                    | "multiplyMatrices"
+                    | "fromArray"
+                    | "setX"
+                    | "setY"
+                    | "setZ"
+                    | "setW"
+                    | "setXYZ"
+                    | "setHex"
+                    | "setRGB"
+                    | "addVectors"
+                    | "addScaledVector"
+                    | "subVectors"
+                    | "crossVectors"
+                    | "lerpVectors"
+                    | "makeTranslation"
+                    | "makeRotationX"
+                    | "makeRotationY"
+                    | "makeRotationZ"
+                    | "makeScale"
+                    | "makePerspective"
+                    | "makeOrthographic"
+                    | "render"
+                    | "appendChild"
+                    | "removeChild"
+                    | "getDelta"
+                    | "getElapsedTime"
+            ) && let Some(name) = root_ident_name(receiver)
+            {
+                out.insert(name.to_string());
+                out.insert(var_ident(name));
+            }
+            if method == "render" && args.len() >= 2 {
+                for a in args.iter().take(2) {
+                    if let Some(name) = root_ident_name(a) {
+                        out.insert(name.to_string());
+                        out.insert(var_ident(name));
+                    }
+                }
+            } else if method == "readPixels" && args.len() >= 7 {
+                if let Some(name) = root_ident_name(&args[6]) {
+                    out.insert(name.to_string());
+                    out.insert(var_ident(name));
+                }
+            } else if method == "decompose" && args.len() >= 3 {
+                for a in args.iter().take(3) {
+                    if let Some(name) = root_ident_name(a) {
+                        out.insert(name.to_string());
+                        out.insert(var_ident(name));
+                    }
+                }
+            }
+            collect_expr_mutations(receiver, out);
+            for a in args {
+                collect_expr_mutations(a, out);
+            }
+        }
+        ExprIR::OptionalChain { object, op } => {
+            collect_expr_mutations(object, out);
+            match op {
+                OptionalChainOp::Member(_) => {}
+                OptionalChainOp::Index(idx) => collect_expr_mutations(idx, out),
+                OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                    for a in args {
+                        collect_expr_mutations(a, out);
+                    }
+                }
+            }
+        }
+        ExprIR::SuperCall(args) => {
+            for a in args {
+                collect_expr_mutations(a, out);
+            }
+        }
+        ExprIR::Fetch {
+            url, headers, body, ..
+        } => {
+            collect_expr_mutations(url, out);
+            if let Some(h) = headers {
+                collect_expr_mutations(h, out);
+            }
+            if let Some(b) = body {
+                collect_expr_mutations(b, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3071,61 +8007,159 @@ pub fn find_reassigned_locals(stmts: &[StmtIR]) -> HashSet<String> {
     let mut out = HashSet::new();
     for stmt in stmts {
         match stmt {
-            StmtIR::Assign { target, .. } => {
+            StmtIR::Assign { target, value, .. } => {
                 if let Some(name) = root_ident_name(target) {
                     out.insert(name.to_string());
                     out.insert(var_ident(name));
                 }
+                collect_expr_mutations(value, &mut out);
+            }
+            StmtIR::Let { init, .. } => {
+                collect_expr_mutations(init, &mut out);
+            }
+            StmtIR::Return(Some(e)) | StmtIR::Throw(e) => {
+                collect_expr_mutations(e, &mut out);
             }
             StmtIR::Expr(ExprIR::MethodCall {
-                receiver, method, ..
-            }) if matches!(method.as_str(), "push" | "pop" | "shift" | "unshift") => {
+                receiver,
+                method,
+                args,
+            }) if matches!(
+                method.as_str(),
+                "push"
+                    | "pop"
+                    | "shift"
+                    | "unshift"
+                    | "set"
+                    | "set_at"
+                    | "fill"
+                    | "sort"
+                    | "add"
+                    | "delete"
+                    | "clear"
+                    | "save"
+                    | "restore"
+                    | "scale"
+                    | "translate"
+                    | "fillRect"
+                    | "strokeRect"
+                    | "clearRect"
+                    | "beginPath"
+                    | "closePath"
+                    | "moveTo"
+                    | "lineTo"
+                    | "arc"
+                    | "stroke"
+                    | "fillText"
+                    | "strokeText"
+            ) =>
+            {
                 if let Some(name) = root_ident_name(receiver) {
                     out.insert(name.to_string());
                     out.insert(var_ident(name));
                 }
+                for a in args {
+                    collect_expr_mutations(a, &mut out);
+                }
+            }
+            StmtIR::Expr(e) => {
+                collect_expr_mutations(e, &mut out);
             }
             StmtIR::If {
+                test,
                 consequent,
                 alternate,
-                ..
             } => {
+                collect_expr_mutations(test, &mut out);
                 out.extend(find_reassigned_locals(consequent));
                 if let Some(alt) = alternate {
                     out.extend(find_reassigned_locals(alt));
                 }
             }
-            StmtIR::While { body, .. } | StmtIR::ForOf { body, .. } => {
+            StmtIR::While { test, body } => {
+                collect_expr_mutations(test, &mut out);
+                out.extend(find_reassigned_locals(body));
+            }
+            StmtIR::ForOf { iterable, body, .. } => {
+                collect_expr_mutations(iterable, &mut out);
                 out.extend(find_reassigned_locals(body));
             }
             StmtIR::For {
-                init, update, body, ..
+                init,
+                test,
+                update,
+                body,
             } => {
                 if let Some(i) = init {
                     out.extend(find_reassigned_locals(std::slice::from_ref(i.as_ref())));
+                }
+                if let Some(t) = test {
+                    collect_expr_mutations(t, &mut out);
                 }
                 if let Some(u) = update {
                     out.extend(find_reassigned_locals(std::slice::from_ref(u.as_ref())));
                 }
                 out.extend(find_reassigned_locals(body));
             }
-            StmtIR::Switch { cases, .. } => {
+            StmtIR::Switch {
+                discriminant,
+                cases,
+            } => {
+                collect_expr_mutations(discriminant, &mut out);
                 for c in cases {
+                    if let Some(t) = &c.test {
+                        collect_expr_mutations(t, &mut out);
+                    }
                     out.extend(find_reassigned_locals(&c.body));
                 }
             }
             StmtIR::TryCatch {
                 try_body,
                 catch_body,
+                finally_body,
                 ..
             } => {
                 out.extend(find_reassigned_locals(try_body));
                 out.extend(find_reassigned_locals(catch_body));
+                out.extend(find_reassigned_locals(finally_body));
             }
             _ => {}
         }
     }
     out
+}
+
+fn stmts_contain_value_return(stmts: &[StmtIR]) -> bool {
+    stmts.iter().any(|s| match s {
+        StmtIR::Return(Some(_)) => true,
+        StmtIR::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            stmts_contain_value_return(consequent)
+                || alternate.as_deref().is_some_and(stmts_contain_value_return)
+        }
+        StmtIR::While { body, .. } | StmtIR::For { body, .. } | StmtIR::ForOf { body, .. } => {
+            stmts_contain_value_return(body)
+        }
+        StmtIR::Switch { cases, .. } => cases.iter().any(|c| stmts_contain_value_return(&c.body)),
+        StmtIR::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            stmts_contain_value_return(try_body)
+                || stmts_contain_value_return(catch_body)
+                || stmts_contain_value_return(finally_body)
+        }
+        _ => false,
+    })
+}
+
+fn stmts_always_return(stmts: &[StmtIR]) -> bool {
+    matches!(stmts.last(), Some(StmtIR::Return(Some(_))))
 }
 
 pub fn stmts_contain_await(stmts: &[StmtIR]) -> bool {
@@ -3174,8 +8208,13 @@ fn stmt_contains_await(stmt: &StmtIR) -> bool {
         StmtIR::TryCatch {
             try_body,
             catch_body,
+            finally_body,
             ..
-        } => stmts_contain_await(try_body) || stmts_contain_await(catch_body),
+        } => {
+            stmts_contain_await(try_body)
+                || stmts_contain_await(catch_body)
+                || stmts_contain_await(finally_body)
+        }
         StmtIR::Return(None)
         | StmtIR::Break
         | StmtIR::Continue
@@ -3225,8 +8264,11 @@ fn expr_contains_await(expr: &ExprIR) -> bool {
                     .iter()
                     .any(|(k, v)| expr_contains_await(k) || expr_contains_await(v))
         }
-        ExprIR::Call { callee, args } => {
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
             expr_contains_await(callee) || args.iter().any(expr_contains_await)
+        }
+        ExprIR::Spread(inner) | ExprIR::InstanceOf { expr: inner, .. } => {
+            expr_contains_await(inner)
         }
         ExprIR::MethodCall { receiver, args, .. } => {
             expr_contains_await(receiver) || args.iter().any(expr_contains_await)
@@ -3249,6 +8291,11 @@ fn expr_contains_await(expr: &ExprIR) -> bool {
                 || headers.as_deref().is_some_and(expr_contains_await)
                 || body.as_deref().is_some_and(expr_contains_await)
         }
+        ExprIR::Update { target, .. } | ExprIR::Delete(target) => expr_contains_await(target),
+        ExprIR::Assign { target, value, .. } => {
+            expr_contains_await(target) || expr_contains_await(value)
+        }
+        ExprIR::SuperCall(args) => args.iter().any(expr_contains_await),
         _ => false,
     }
 }
@@ -3261,6 +8308,13 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
         | ExprIR::EventTargetValue
         | ExprIR::EventKey => Some(TypeIR::String),
         ExprIR::EventTargetChecked => Some(TypeIR::Bool),
+        ExprIR::RegExpLit { .. } => Some(TypeIR::Named("JsRegExp".to_string())),
+        ExprIR::Update { .. } => Some(TypeIR::Number),
+        ExprIR::Delete(_) => Some(TypeIR::Bool),
+        ExprIR::ImportMeta => Some(TypeIR::Named("JsImportMeta".to_string())),
+        ExprIR::Assign { target, value, .. } => {
+            infer_expr_type(value, ctx, scope).or_else(|| infer_expr_type(target, ctx, scope))
+        }
         ExprIR::StopPropagation => Some(TypeIR::Void),
         ExprIR::Jsx(_) => Some(TypeIR::Named("ReactNode".to_string())),
         ExprIR::NumberLit(_) => Some(TypeIR::Number),
@@ -3269,9 +8323,77 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
         ExprIR::Ident(name) => scope
             .get(name)
             .and_then(|b| b.ty.clone())
+            .or_else(|| match name.as_str() {
+                "window" => Some(TypeIR::Named("JsWindow".to_string())),
+                "navigator" => Some(TypeIR::Named("JsNavigator".to_string())),
+                "document" => Some(TypeIR::Named("JsDocument".to_string())),
+                "Intl" => Some(TypeIR::Named("JsIntl".to_string())),
+                "URL" => Some(TypeIR::Named("JsUrl".to_string())),
+                "crypto" => Some(TypeIR::Named("JsCrypto".to_string())),
+                "Infinity" | "NaN" => Some(TypeIR::Number),
+                _ => None,
+            })
             .or_else(|| ctx.shaders.get(name).map(|_| TypeIR::String))
             .or_else(|| ctx.constants.get(name).and_then(|(_, t)| t.clone())),
         ExprIR::Member { object, property } => {
+            if matches!(object.as_ref(), ExprIR::ImportMeta) {
+                return match property.as_str() {
+                    "url" => Some(TypeIR::String),
+                    "env" => Some(TypeIR::Map(
+                        Box::new(TypeIR::String),
+                        Box::new(TypeIR::String),
+                    )),
+                    "hot" => Some(TypeIR::Option(Box::new(TypeIR::JsonValue))),
+                    _ => Some(TypeIR::String),
+                };
+            }
+            if let ExprIR::Member {
+                object: inner,
+                property: mid,
+            } = object.as_ref()
+                && matches!(inner.as_ref(), ExprIR::ImportMeta)
+                && mid == "env"
+            {
+                return if matches!(property.as_str(), "DEV" | "PROD") {
+                    Some(TypeIR::Bool)
+                } else {
+                    Some(TypeIR::String)
+                };
+            }
+            if let ExprIR::Ident(name) = object.as_ref() {
+                if matches!(
+                    name.as_str(),
+                    "GPUBufferUsage"
+                        | "GPUTextureUsage"
+                        | "GPUShaderStage"
+                        | "GPUMapMode"
+                        | "GPUColorWrite"
+                        | "WebGL2RenderingContext"
+                        | "WebGLRenderingContext"
+                ) {
+                    return Some(TypeIR::Number);
+                }
+                if name == "THREE"
+                    && let Some((_, is_str)) = three_const_name(property)
+                {
+                    return Some(if is_str {
+                        TypeIR::String
+                    } else {
+                        TypeIR::Number
+                    });
+                }
+            }
+            if matches!(object.as_ref(), ExprIR::Ident(name) if name == "this")
+                && let Some(cls_name) = &scope.in_class
+            {
+                return ctx.lookup_struct_field(cls_name, property).map(|f| {
+                    if f.optional && !matches!(f.ty, TypeIR::Option(_)) {
+                        TypeIR::Option(Box::new(f.ty.clone()))
+                    } else {
+                        f.ty.clone()
+                    }
+                });
+            }
             if matches!(object.as_ref(), ExprIR::Ident(name) if name == "Math")
                 && matches!(property.as_str(), "PI" | "E")
             {
@@ -3305,22 +8427,78 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                     };
                 }
             }
-            if let Some(TypeIR::Named(struct_name)) = infer_expr_type(object, ctx, scope) {
-                return ctx.lookup_struct_field(&struct_name, property).map(|f| {
-                    if f.optional && !matches!(f.ty, TypeIR::Option(_)) {
-                        TypeIR::Option(Box::new(f.ty.clone()))
-                    } else {
-                        f.ty.clone()
+            let obj_ty = infer_expr_type(object, ctx, scope);
+            let unwrapped_obj = match obj_ty {
+                Some(TypeIR::Option(inner)) => Some(*inner),
+                other => other,
+            };
+            match unwrapped_obj {
+                Some(TypeIR::Named(struct_name)) => {
+                    match (struct_name.as_str(), property.as_str()) {
+                        ("AbortSignal", "aborted") => return Some(TypeIR::Bool),
+                        ("AbortSignal", "reason") => {
+                            return Some(TypeIR::Option(Box::new(TypeIR::String)));
+                        }
+                        ("URLSearchParams", "size")
+                        | ("Blob", "size")
+                        | ("ArrayBuffer", "byteLength") => return Some(TypeIR::Number),
+                        (s, "size") if s.starts_with("JsSet<") => return Some(TypeIR::Number),
+                        ("WebGL2RenderingContext" | "WebGLRenderingContext", p)
+                            if is_upper_snake_const(p) =>
+                        {
+                            return Some(TypeIR::Number);
+                        }
+                        _ => {}
                     }
-                });
+                    return ctx.lookup_struct_field(&struct_name, property).map(|f| {
+                        if f.optional && !matches!(f.ty, TypeIR::Option(_)) {
+                            TypeIR::Option(Box::new(f.ty.clone()))
+                        } else {
+                            f.ty.clone()
+                        }
+                    });
+                }
+                Some(TypeIR::InlineStruct(fields)) => {
+                    let sname = inline_struct_name(&fields);
+                    return ctx.lookup_struct_field(&sname, property).map(|f| {
+                        if f.optional && !matches!(f.ty, TypeIR::Option(_)) {
+                            TypeIR::Option(Box::new(f.ty.clone()))
+                        } else {
+                            f.ty.clone()
+                        }
+                    });
+                }
+                Some(TypeIR::Map(_, val)) => return Some(*val),
+                _ => {}
+            }
+            if matches!(object.as_ref(), ExprIR::Ident(n) if n == "window")
+                && property == "devicePixelRatio"
+            {
+                return Some(TypeIR::Number);
             }
             None
         }
-        ExprIR::Index { object, .. } => match infer_expr_type(object, ctx, scope) {
-            Some(TypeIR::Array(inner)) => Some(*inner),
-            Some(TypeIR::Map(_, val)) => Some(TypeIR::Option(val)),
-            _ => None,
-        },
+        ExprIR::Index { object, index } => {
+            let unwrapped_obj = match infer_expr_type(object, ctx, scope) {
+                Some(TypeIR::Option(inner)) => Some(*inner),
+                other => other,
+            };
+            match unwrapped_obj {
+                Some(TypeIR::Array(inner)) => Some(*inner),
+                Some(TypeIR::Tuple(elems)) => {
+                    if let ExprIR::NumberLit(n) = index.as_ref() {
+                        elems.get(*n as usize).cloned()
+                    } else {
+                        None
+                    }
+                }
+                Some(TypeIR::Map(_, val)) => Some(*val),
+                Some(TypeIR::Named(n)) if matches!(n.as_str(), "Float32Array" | "Uint8Array") => {
+                    Some(TypeIR::Number)
+                }
+                _ => None,
+            }
+        }
         ExprIR::Binary { op, left, right } => match op {
             BinaryOp::Add => {
                 if is_string_expr(left, ctx, scope) || is_string_expr(right, ctx, scope) {
@@ -3354,10 +8532,20 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                 }
             }
             BinaryOp::Or => {
+                let l_ty = infer_expr_type(left, ctx, scope);
+                let r_ty = infer_expr_type(right, ctx, scope);
                 if is_string_expr(left, ctx, scope) && is_string_expr(right, ctx, scope) {
                     Some(TypeIR::String)
+                } else if matches!(l_ty, Some(TypeIR::Number))
+                    && matches!(r_ty, Some(TypeIR::Number))
+                {
+                    Some(TypeIR::Number)
+                } else if is_option_expr(left, ctx, scope)
+                    && matches!(right.as_ref(), ExprIR::NullLit)
+                {
+                    l_ty
                 } else if is_option_expr(left, ctx, scope) && !is_option_expr(right, ctx, scope) {
-                    infer_expr_type(right, ctx, scope)
+                    r_ty
                 } else {
                     Some(TypeIR::Bool)
                 }
@@ -3405,10 +8593,18 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                             | "cbrt"
                             | "trunc"
                             | "log"
+                            | "log2"
+                            | "log10"
                             | "exp"
                             | "sin"
                             | "cos"
                             | "tan"
+                            | "asin"
+                            | "acos"
+                            | "atan"
+                            | "sinh"
+                            | "cosh"
+                            | "tanh"
                             | "sign"
                             | "atan2"
                             | "hypot"
@@ -3421,6 +8617,23 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                 }
                 if name == "Date" && method == "now" {
                     return Some(TypeIR::Number);
+                }
+                if name == "crypto" && method == "randomUUID" {
+                    return Some(TypeIR::String);
+                }
+                if name == "URL" && method == "createObjectURL" {
+                    return Some(TypeIR::String);
+                }
+                if name == "Object"
+                    && let Some(arg) = args.first()
+                    && let Some(TypeIR::Map(k, v)) = infer_expr_type(arg, ctx, scope)
+                {
+                    return match method.as_str() {
+                        "keys" => Some(TypeIR::Array(k)),
+                        "values" => Some(TypeIR::Array(v)),
+                        "entries" => Some(TypeIR::Array(Box::new(TypeIR::Tuple(vec![*k, *v])))),
+                        _ => None,
+                    };
                 }
                 if name == "Number" && matches!(method.as_str(), "isNaN" | "isFinite") {
                     return Some(TypeIR::Bool);
@@ -3438,6 +8651,19 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                         _ => None,
                     };
                 }
+                if name == "String" && method == "fromCharCode" {
+                    return Some(TypeIR::String);
+                }
+                if name == "AbortSignal" && matches!(method.as_str(), "abort" | "timeout") {
+                    return Some(TypeIR::Named("AbortSignal".to_string()));
+                }
+                if name == "Intl" {
+                    return match method.as_str() {
+                        "DateTimeFormat" => Some(TypeIR::Named("IntlDateTimeFormat".to_string())),
+                        "NumberFormat" => Some(TypeIR::Named("IntlNumberFormat".to_string())),
+                        _ => None,
+                    };
+                }
             }
             if matches!(
                 receiver.as_ref(),
@@ -3449,35 +8675,247 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                 return Some(TypeIR::Option(Box::new(TypeIR::String)));
             }
             match method.as_str() {
-                "trim" | "toLowerCase" | "toUpperCase" | "join" | "text" | "toString"
-                | "toFixed" | "replace" | "replaceAll" | "substring" | "charAt" | "padStart"
-                | "padEnd" | "repeat" => Some(TypeIR::String),
-                "indexOf" | "lastIndexOf" | "findIndex" | "localeCompare" | "unshift" => {
-                    Some(TypeIR::Number)
+                "trim"
+                | "toLowerCase"
+                | "toUpperCase"
+                | "join"
+                | "text"
+                | "toString"
+                | "toFixed"
+                | "replace"
+                | "replaceAll"
+                | "substring"
+                | "charAt"
+                | "padStart"
+                | "padEnd"
+                | "repeat"
+                | "toISOString"
+                | "toLocaleTimeString"
+                | "randomUUID"
+                | "createObjectURL"
+                | "decode"
+                | "format"
+                | "getShaderInfoLog"
+                | "getProgramInfoLog"
+                | "getPreferredCanvasFormat" => Some(TypeIR::String),
+                "indexOf"
+                | "lastIndexOf"
+                | "findIndex"
+                | "localeCompare"
+                | "unshift"
+                | "charCodeAt"
+                | "getTime"
+                | "setInterval"
+                | "setTimeout"
+                | "search"
+                | "getAttribLocation"
+                | "getUniformBlockIndex"
+                | "checkFramebufferStatus"
+                | "clientWaitSync"
+                | "getError"
+                | "distanceTo"
+                | "distanceToSquared"
+                | "dot"
+                | "lengthSq"
+                | "getDelta"
+                | "getElapsedTime" => Some(TypeIR::Number),
+                "createElement" => {
+                    if matches!(args.first(), Some(ExprIR::StringLit(s)) if s == "canvas") {
+                        Some(TypeIR::Named("HTMLCanvasElement".to_string()))
+                    } else {
+                        Some(TypeIR::Named("HTMLElement".to_string()))
+                    }
                 }
-                "slice" => infer_expr_type(receiver, ctx, scope),
-                "includes" | "startsWith" | "endsWith" | "some" | "every" => Some(TypeIR::Bool),
+                "createElementNS" | "cloneNode" => Some(TypeIR::Named("HTMLElement".to_string())),
+                "getElementById" | "querySelector" => Some(TypeIR::Option(Box::new(
+                    TypeIR::Named("HTMLElement".to_string()),
+                ))),
+                "querySelectorAll" => Some(TypeIR::Array(Box::new(TypeIR::Named(
+                    "HTMLElement".to_string(),
+                )))),
+                "getBoundingClientRect" => Some(TypeIR::Named("DOMRect".to_string())),
+                "encode" => Some(TypeIR::Named("Uint8Array".to_string())),
+                "test" | "hasFocus" | "isContextLost" | "aborted" | "check" => Some(TypeIR::Bool),
+                "exec" | "match" => Some(TypeIR::Option(Box::new(TypeIR::Array(Box::new(
+                    TypeIR::String,
+                ))))),
+                "slice" | "subarray" => infer_expr_type(receiver, ctx, scope),
+                "getChannelData" => Some(TypeIR::Named("Float32Array".to_string())),
+                "decodeAudioData" => Some(TypeIR::Named("AudioBuffer".to_string())),
+                "arrayBuffer" | "getMappedRange" => Some(TypeIR::Named("ArrayBuffer".to_string())),
+                "getUserMedia" => Some(TypeIR::Named("MediaStream".to_string())),
+                "createMediaStreamSource" => {
+                    Some(TypeIR::Named("MediaStreamAudioSourceNode".to_string()))
+                }
+                "createAnalyser" => Some(TypeIR::Named("AnalyserNode".to_string())),
+                "createScriptProcessor" => Some(TypeIR::Named("ScriptProcessorNode".to_string())),
+                "createGain" => Some(TypeIR::Named("GainNode".to_string())),
+                "getTracks" => Some(TypeIR::Array(Box::new(TypeIR::Named(
+                    "MediaStreamTrack".to_string(),
+                )))),
+                "getContext" => match args.first() {
+                    Some(ExprIR::StringLit(k))
+                        if matches!(k.as_str(), "webgl2" | "webgl" | "experimental-webgl") =>
+                    {
+                        Some(TypeIR::Option(Box::new(TypeIR::Named(
+                            "WebGL2RenderingContext".to_string(),
+                        ))))
+                    }
+                    Some(ExprIR::StringLit(k)) if k == "webgpu" => Some(TypeIR::Option(Box::new(
+                        TypeIR::Named("GPUCanvasContext".to_string()),
+                    ))),
+                    _ => Some(TypeIR::Option(Box::new(TypeIR::Named(
+                        "CanvasRenderingContext2D".to_string(),
+                    )))),
+                },
+                // WebGL2
+                "createBuffer" => {
+                    let r_ty = infer_expr_type(receiver, ctx, scope);
+                    let unwrapped = match r_ty {
+                        Some(TypeIR::Option(inner)) => Some(*inner),
+                        other => other,
+                    };
+                    if matches!(unwrapped, Some(TypeIR::Named(ref n)) if n == "GPUDevice") {
+                        Some(TypeIR::Named("GPUBuffer".to_string()))
+                    } else {
+                        Some(TypeIR::Named("WebGLBuffer".to_string()))
+                    }
+                }
+                "createTexture" => {
+                    let r_ty = infer_expr_type(receiver, ctx, scope);
+                    let unwrapped = match r_ty {
+                        Some(TypeIR::Option(inner)) => Some(*inner),
+                        other => other,
+                    };
+                    if matches!(unwrapped, Some(TypeIR::Named(ref n)) if n == "GPUDevice") {
+                        Some(TypeIR::Named("GPUTexture".to_string()))
+                    } else {
+                        Some(TypeIR::Named("WebGLTexture".to_string()))
+                    }
+                }
+                "createSampler" => {
+                    let r_ty = infer_expr_type(receiver, ctx, scope);
+                    let unwrapped = match r_ty {
+                        Some(TypeIR::Option(inner)) => Some(*inner),
+                        other => other,
+                    };
+                    if matches!(unwrapped, Some(TypeIR::Named(ref n)) if n == "GPUDevice") {
+                        Some(TypeIR::Named("GPUSampler".to_string()))
+                    } else {
+                        Some(TypeIR::Named("WebGLSampler".to_string()))
+                    }
+                }
+                "createShader" => Some(TypeIR::Named("WebGLShader".to_string())),
+                "createProgram" => Some(TypeIR::Named("WebGLProgram".to_string())),
+                "createVertexArray" => Some(TypeIR::Named("WebGLVertexArrayObject".to_string())),
+                "createFramebuffer" => Some(TypeIR::Named("WebGLFramebuffer".to_string())),
+                "createRenderbuffer" => Some(TypeIR::Named("WebGLRenderbuffer".to_string())),
+                "createQuery" => Some(TypeIR::Named("WebGLQuery".to_string())),
+                "fenceSync" => Some(TypeIR::Named("WebGLSync".to_string())),
+                "getUniformLocation" => Some(TypeIR::Option(Box::new(TypeIR::Named(
+                    "WebGLUniformLocation".to_string(),
+                )))),
+                // WebGPU
+                "requestAdapter" => Some(TypeIR::Option(Box::new(TypeIR::Named(
+                    "GPUAdapter".to_string(),
+                )))),
+                "requestDevice" => Some(TypeIR::Named("GPUDevice".to_string())),
+                "createShaderModule" => Some(TypeIR::Named("GPUShaderModule".to_string())),
+                "createBindGroupLayout" | "getBindGroupLayout" => {
+                    Some(TypeIR::Named("GPUBindGroupLayout".to_string()))
+                }
+                "createBindGroup" => Some(TypeIR::Named("GPUBindGroup".to_string())),
+                "createPipelineLayout" => Some(TypeIR::Named("GPUPipelineLayout".to_string())),
+                "createRenderPipeline" | "createRenderPipelineAsync" => {
+                    Some(TypeIR::Named("GPURenderPipeline".to_string()))
+                }
+                "createComputePipeline" | "createComputePipelineAsync" => {
+                    Some(TypeIR::Named("GPUComputePipeline".to_string()))
+                }
+                "createCommandEncoder" => Some(TypeIR::Named("GPUCommandEncoder".to_string())),
+                "createRenderBundleEncoder" => {
+                    Some(TypeIR::Named("GPURenderBundleEncoder".to_string()))
+                }
+                "createQuerySet" => Some(TypeIR::Named("GPUQuerySet".to_string())),
+                "beginRenderPass" => Some(TypeIR::Named("GPURenderPassEncoder".to_string())),
+                "beginComputePass" => Some(TypeIR::Named("GPUComputePassEncoder".to_string())),
+                "createView" => Some(TypeIR::Named("GPUTextureView".to_string())),
+                "getCurrentTexture" => Some(TypeIR::Named("GPUTexture".to_string())),
+                "finish" => {
+                    let r_ty = infer_expr_type(receiver, ctx, scope);
+                    let unwrapped = match r_ty {
+                        Some(TypeIR::Option(inner)) => Some(*inner),
+                        other => other,
+                    };
+                    match unwrapped {
+                        Some(TypeIR::Named(ref n)) if n == "GPUCommandEncoder" => {
+                            Some(TypeIR::Named("GPUCommandBuffer".to_string()))
+                        }
+                        Some(TypeIR::Named(ref n)) if n == "GPURenderBundleEncoder" => {
+                            Some(TypeIR::Named("GPURenderBundle".to_string()))
+                        }
+                        _ => None,
+                    }
+                }
+                "includes" | "startsWith" | "endsWith" | "some" | "every" | "has" => {
+                    Some(TypeIR::Bool)
+                }
                 "split" => Some(TypeIR::Array(Box::new(TypeIR::String))),
-                "filter" => infer_expr_type(receiver, ctx, scope),
+                "filter" => {
+                    let r_ty = infer_expr_type(receiver, ctx, scope);
+                    if let Some(TypeIR::Array(inner)) = &r_ty
+                        && let TypeIR::Option(unwrapped) = inner.as_ref()
+                        && let Some(ExprIR::ArrowFn { params, body, .. }) = args.first()
+                        && is_not_null_filter_arrow(params, body)
+                    {
+                        Some(TypeIR::Array(unwrapped.clone()))
+                    } else {
+                        r_ty
+                    }
+                }
+                "reduce" => {
+                    if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first()
+                        && matches!(
+                            args.get(1),
+                            Some(ExprIR::ObjectLit {
+                                spread: None,
+                                extra_spreads,
+                                fields,
+                                computed_fields,
+                                ..
+                            }) if extra_spreads.is_empty()
+                                && fields.is_empty()
+                                && computed_fields.is_empty()
+                        )
+                        && params
+                            .first()
+                            .is_some_and(|p| arrow_body_mutates_ident_index(body, &p.name))
+                    {
+                        Some(TypeIR::Map(
+                            Box::new(TypeIR::String),
+                            Box::new(TypeIR::Number),
+                        ))
+                    } else {
+                        args.get(1).and_then(|a| infer_expr_type(a, ctx, scope))
+                    }
+                }
+                "sort" => infer_expr_type(receiver, ctx, scope),
                 "find" => match infer_expr_type(receiver, ctx, scope) {
                     Some(TypeIR::Array(inner)) => Some(TypeIR::Option(inner)),
-                    _ => None,
+                    _ => Some(TypeIR::Option(Box::new(TypeIR::Any))),
                 },
                 "get" => match infer_expr_type(receiver, ctx, scope) {
                     Some(TypeIR::Map(_, val)) => Some(TypeIR::Option(val)),
                     _ => None,
                 },
-                "has" => match infer_expr_type(receiver, ctx, scope) {
-                    Some(TypeIR::Map(_, _)) => Some(TypeIR::Bool),
-                    _ => None,
-                },
                 "map" => {
-                    if let Some(ExprIR::ArrowFn {
-                        params,
-                        body: ArrowBody::Expr(e),
-                        ..
-                    }) = args.first()
+                    if let Some(ExprIR::Ident(fn_name)) = args.first()
+                        && let Some(sig) = ctx.helper_sigs.get(fn_name)
+                        && let Some(ret) = &sig.return_type
                     {
+                        return Some(TypeIR::Array(Box::new(ret.clone())));
+                    }
+                    if let Some(ExprIR::ArrowFn { params, body, .. }) = args.first() {
                         let mut inner_scope = scope.child();
                         if let (Some(p), Some(TypeIR::Array(elem))) =
                             (params.first(), infer_expr_type(receiver, ctx, scope))
@@ -3492,12 +8930,31 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                                 },
                             );
                         }
-                        infer_expr_type(e, ctx, &inner_scope).map(|t| TypeIR::Array(Box::new(t)))
+                        let elem_ret = match body {
+                            ArrowBody::Expr(e) => infer_expr_type(e, ctx, &inner_scope),
+                            ArrowBody::Block(stmts) => stmts.iter().rev().find_map(|s| match s {
+                                StmtIR::Return(Some(e)) => infer_expr_type(e, ctx, &inner_scope),
+                                _ => None,
+                            }),
+                        };
+                        elem_ret.map(|t| TypeIR::Array(Box::new(t)))
                     } else {
                         None
                     }
                 }
-                _ => None,
+                _ => {
+                    let recv_ty = infer_expr_type(receiver, ctx, scope);
+                    let unwrapped = match recv_ty {
+                        Some(TypeIR::Option(inner)) => Some(*inner),
+                        other => other,
+                    };
+                    if let Some(TypeIR::Named(cls_name)) = unwrapped
+                        && let Some(sig) = ctx.lookup_class_method_sig(&cls_name, method)
+                    {
+                        return sig.return_type.clone();
+                    }
+                    None
+                }
             }
         }
         ExprIR::OptionalChain { object, op } => {
@@ -3551,24 +9008,116 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
             })
         }
         ExprIR::Unsupported { .. } => Some(TypeIR::Option(Box::new(TypeIR::String))),
+        ExprIR::New { callee, .. } => {
+            let (raw_name, is_three) = match callee.as_ref() {
+                ExprIR::Ident(name) => (name.as_str(), name.starts_with("THREE.")),
+                ExprIR::Member { object, property } => (
+                    property.as_str(),
+                    matches!(object.as_ref(), ExprIR::Ident(n) if n == "THREE"),
+                ),
+                _ => return None,
+            };
+            let stripped = raw_name.strip_prefix("THREE.").unwrap_or(raw_name);
+            let is_intl = matches!(
+                callee.as_ref(),
+                ExprIR::Member { object, .. } if matches!(object.as_ref(), ExprIR::Ident(n) if n == "Intl")
+            );
+            match stripped {
+                "Float32Array" | "Float64Array" => Some(TypeIR::Named("Float32Array".to_string())),
+                "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Uint16Array" | "Int16Array"
+                | "Uint32Array" | "Int32Array" => Some(TypeIR::Named("Uint8Array".to_string())),
+                "ArrayBuffer" => Some(TypeIR::Named("ArrayBuffer".to_string())),
+                "DataView" => Some(TypeIR::Named("DataView".to_string())),
+                "Blob" => Some(TypeIR::Named("Blob".to_string())),
+                "File" => Some(TypeIR::Named("File".to_string())),
+                "Date" => Some(TypeIR::Named("JsDate".to_string())),
+                "RegExp" => Some(TypeIR::Named("JsRegExp".to_string())),
+                "TextDecoder" => Some(TypeIR::Named("TextDecoder".to_string())),
+                "TextEncoder" => Some(TypeIR::Named("TextEncoder".to_string())),
+                "URLSearchParams" => Some(TypeIR::Named("URLSearchParams".to_string())),
+                "URL" => Some(TypeIR::Named("JsUrl".to_string())),
+                "Path2D" => Some(TypeIR::Named("Path2D".to_string())),
+                "AbortController" => Some(TypeIR::Named("AbortController".to_string())),
+                "DateTimeFormat" if is_intl || stripped == "DateTimeFormat" => {
+                    Some(TypeIR::Named("IntlDateTimeFormat".to_string()))
+                }
+                "NumberFormat" if is_intl || stripped == "NumberFormat" => {
+                    Some(TypeIR::Named("IntlNumberFormat".to_string()))
+                }
+                "Worker" => Some(TypeIR::Named("JsWorker".to_string())),
+                "Image" | "HTMLImageElement" => Some(TypeIR::Named("HTMLImageElement".to_string())),
+                "EventTarget" => Some(TypeIR::Named("JsEventTarget".to_string())),
+                "Set" => Some(TypeIR::Named("JsSet<String>".to_string())),
+                "Array" => Some(TypeIR::Array(Box::new(TypeIR::Number))),
+                "Color" if is_three => Some(TypeIR::Named("ThreeColor".to_string())),
+                "ThreeColor" => Some(TypeIR::Named("ThreeColor".to_string())),
+                "BufferAttribute"
+                | "Float32BufferAttribute"
+                | "Uint16BufferAttribute"
+                | "Uint32BufferAttribute"
+                | "InstancedBufferAttribute" => Some(TypeIR::Named("BufferAttribute".to_string())),
+                "BufferGeometry"
+                | "BoxGeometry"
+                | "SphereGeometry"
+                | "PlaneGeometry"
+                | "CylinderGeometry"
+                | "TorusGeometry"
+                | "CircleGeometry"
+                | "RingGeometry"
+                | "ConeGeometry"
+                | "IcosahedronGeometry"
+                | "InstancedBufferGeometry" => Some(TypeIR::Named("BufferGeometry".to_string())),
+                "Texture" | "DataTexture" | "Data3DTexture" | "DataArrayTexture"
+                | "CanvasTexture" | "CubeTexture" | "DepthTexture" => {
+                    Some(TypeIR::Named("Texture".to_string()))
+                }
+                "Material"
+                | "MeshBasicMaterial"
+                | "MeshStandardMaterial"
+                | "MeshPhysicalMaterial"
+                | "MeshLambertMaterial"
+                | "MeshPhongMaterial"
+                | "ShaderMaterial"
+                | "RawShaderMaterial"
+                | "NodeMaterial"
+                | "MeshBasicNodeMaterial"
+                | "MeshStandardNodeMaterial"
+                | "MeshPhysicalNodeMaterial"
+                | "PointsMaterial"
+                | "LineBasicMaterial"
+                | "SpriteMaterial" => Some(TypeIR::Named("Material".to_string())),
+                "Object3D" | "Group" | "Mesh" | "Points" | "Line" | "LineSegments" | "Sprite"
+                | "AmbientLight" | "DirectionalLight" | "PointLight" | "HemisphereLight"
+                | "SpotLight" => Some(TypeIR::Named("Object3D".to_string())),
+                other => Some(TypeIR::Named(other.to_string())),
+            }
+        }
         ExprIR::Call { callee, .. } => {
             if let ExprIR::Ident(name) = callee.as_ref() {
                 match name.as_str() {
-                    "Number" | "parseInt" | "parseFloat" => Some(TypeIR::Number),
+                    "Number" | "parseInt" | "parseFloat" | "requestAnimationFrame" => {
+                        Some(TypeIR::Number)
+                    }
                     "String" | "clsx" | "cn" | "twMerge" => Some(TypeIR::String),
                     "Boolean" => Some(TypeIR::Bool),
-                    _ => None,
+                    _ => ctx
+                        .helper_sigs
+                        .get(name)
+                        .and_then(|s| s.return_type.clone())
+                        .or_else(|| scope.get(name).and_then(|b| b.ty.clone())),
                 }
             } else {
                 None
             }
         }
+        ExprIR::Await(inner) => infer_expr_type(inner, ctx, scope),
         _ => None,
     }
 }
 
 pub fn is_string_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> bool {
-    matches!(infer_expr_type(expr, ctx, scope), Some(TypeIR::String))
+    infer_expr_type(expr, ctx, scope)
+        .is_some_and(|t| matches!(ctx.resolve_alias(&t), TypeIR::String))
 }
 
 pub fn is_option_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> bool {
@@ -3707,11 +9256,14 @@ fn visit_expr_free(
                 visit_expr_free(v, ctx, scope, bound, out);
             }
         }
-        ExprIR::Call { callee, args } => {
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
             visit_expr_free(callee, ctx, scope, bound, out);
             for a in args {
                 visit_expr_free(a, ctx, scope, bound, out);
             }
+        }
+        ExprIR::Spread(inner) | ExprIR::InstanceOf { expr: inner, .. } => {
+            visit_expr_free(inner, ctx, scope, bound, out);
         }
         ExprIR::MethodCall { receiver, args, .. } => {
             visit_expr_free(receiver, ctx, scope, bound, out);
@@ -3755,6 +9307,18 @@ fn visit_expr_free(
             }
         }
         ExprIR::Jsx(view) => visit_view_free(view, ctx, scope, bound, out),
+        ExprIR::Update { target: inner, .. } | ExprIR::Delete(inner) => {
+            visit_expr_free(inner, ctx, scope, bound, out);
+        }
+        ExprIR::Assign { target, value, .. } => {
+            visit_expr_free(target, ctx, scope, bound, out);
+            visit_expr_free(value, ctx, scope, bound, out);
+        }
+        ExprIR::SuperCall(args) => {
+            for a in args {
+                visit_expr_free(a, ctx, scope, bound, out);
+            }
+        }
         ExprIR::StringLit(_)
         | ExprIR::NumberLit(_)
         | ExprIR::BoolLit(_)
@@ -3764,6 +9328,9 @@ fn visit_expr_free(
         | ExprIR::EventKey
         | ExprIR::StopPropagation
         | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
         | ExprIR::Unsupported { .. } => {}
     }
 }
@@ -3865,6 +9432,7 @@ fn visit_stmts_free(
                 try_body,
                 catch_param,
                 catch_body,
+                finally_body,
             } => {
                 let mut try_bound = bound.clone();
                 visit_stmts_free(try_body, ctx, scope, &mut try_bound, out);
@@ -3874,6 +9442,8 @@ fn visit_stmts_free(
                     catch_bound.insert(var_ident(p));
                 }
                 visit_stmts_free(catch_body, ctx, scope, &mut catch_bound, out);
+                let mut fin_bound = bound.clone();
+                visit_stmts_free(finally_body, ctx, scope, &mut fin_bound, out);
             }
             StmtIR::Return(None)
             | StmtIR::Break
@@ -3926,6 +9496,7 @@ fn visit_view_free(
             item_var,
             index_var,
             key_expr,
+            item_stmts,
             item_view,
         } => {
             visit_expr_free(iterable, ctx, scope, bound, out);
@@ -3939,7 +9510,16 @@ fn visit_view_free(
             if let Some(k) = key_expr {
                 visit_expr_free(k, ctx, scope, &inner, out);
             }
+            if !item_stmts.is_empty() {
+                let mut stmt_bound = inner.clone();
+                visit_stmts_free(item_stmts, ctx, scope, &mut stmt_bound, out);
+            }
             visit_view_free(item_view, ctx, scope, &inner, out);
+        }
+        ViewNodeIR::Block { stmts, view } => {
+            let mut inner = bound.clone();
+            visit_stmts_free(stmts, ctx, scope, &mut inner, out);
+            visit_view_free(view, ctx, scope, &inner, out);
         }
         ViewNodeIR::Fragment(children) | ViewNodeIR::Router { children } => {
             for c in children {
@@ -4233,6 +9813,19 @@ pub fn collect_zero_arg_event_handlers(node: &ViewNodeIR, out: &mut HashSet<Stri
                         | rusty_ir::EventKind::MouseUp
                         | rusty_ir::EventKind::MouseEnter
                         | rusty_ir::EventKind::MouseLeave
+                        | rusty_ir::EventKind::PointerDown
+                        | rusty_ir::EventKind::PointerUp
+                        | rusty_ir::EventKind::PointerMove
+                        | rusty_ir::EventKind::PointerCancel
+                        | rusty_ir::EventKind::MouseMove
+                        | rusty_ir::EventKind::Wheel
+                        | rusty_ir::EventKind::ContextMenu
+                        | rusty_ir::EventKind::DragStart
+                        | rusty_ir::EventKind::DragOver
+                        | rusty_ir::EventKind::Drop
+                        | rusty_ir::EventKind::TouchStart
+                        | rusty_ir::EventKind::TouchMove
+                        | rusty_ir::EventKind::TouchEnd
                 ) && let ExprIR::Ident(name) = &ev.handler
                 {
                     out.insert(name.clone());
@@ -4265,6 +9858,9 @@ pub fn collect_zero_arg_event_handlers(node: &ViewNodeIR, out: &mut HashSet<Stri
         }
         ViewNodeIR::List { item_view, .. } => {
             collect_zero_arg_event_handlers(item_view, out);
+        }
+        ViewNodeIR::Block { view, .. } => {
+            collect_zero_arg_event_handlers(view, out);
         }
         ViewNodeIR::Routes { routes } => {
             for r in routes {

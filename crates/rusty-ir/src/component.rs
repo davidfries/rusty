@@ -108,6 +108,8 @@ pub struct LocalBindingIR {
 pub struct HandlerIR {
     pub name: String,
     pub params: Vec<ParamIR>,
+    #[serde(default)]
+    pub return_type: Option<TypeIR>,
     pub body: Vec<StmtIR>,
     pub is_async: bool,
 }
@@ -129,6 +131,20 @@ pub enum EventKind {
     MouseEnter,
     MouseLeave,
     Scroll,
+    PointerDown,
+    PointerUp,
+    PointerMove,
+    PointerCancel,
+    MouseMove,
+    Wheel,
+    ContextMenu,
+    DragStart,
+    DragOver,
+    Drop,
+    TouchStart,
+    TouchMove,
+    TouchEnd,
+    KeyPress,
 }
 
 /// Binding between an element event and its handler expression.
@@ -197,7 +213,13 @@ pub enum ViewNodeIR {
         item_var: String,
         index_var: Option<String>,
         key_expr: Option<ExprIR>,
+        #[serde(default)]
+        item_stmts: Vec<StmtIR>,
         item_view: Box<ViewNodeIR>,
+    },
+    Block {
+        stmts: Vec<StmtIR>,
+        view: Box<ViewNodeIR>,
     },
     Fragment(Vec<ViewNodeIR>),
     Router {
@@ -264,7 +286,10 @@ impl ViewNodeIR {
                 consequent.count_escape_hatches()
                     + alternate.as_deref().map_or(0, Self::count_escape_hatches)
             }
-            Self::List { item_view, .. } => item_view.count_escape_hatches(),
+            Self::List { item_view, .. }
+            | Self::Block {
+                view: item_view, ..
+            } => item_view.count_escape_hatches(),
             Self::Routes { routes } => routes.iter().map(count_route_escape_hatches).sum(),
             Self::EscapeHatch { .. } => 1,
             Self::Text(_)
@@ -302,6 +327,38 @@ pub struct ComponentIR {
     pub handlers: Vec<HandlerIR>,
     pub native_directives: Vec<String>,
     pub body: ViewNodeIR,
+}
+
+/// Field definition inside a lowered TypeScript class.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClassFieldIR {
+    pub name: String,
+    pub rust_name: String,
+    pub ty: TypeIR,
+    pub initial: Option<ExprIR>,
+}
+
+/// Method definition inside a lowered TypeScript class.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClassMethodIR {
+    pub name: String,
+    pub params: Vec<ParamIR>,
+    pub return_type: Option<TypeIR>,
+    pub body: Vec<StmtIR>,
+    pub is_async: bool,
+}
+
+/// TypeScript class declaration lowered to a Rust struct with interior-mutable state and `impl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClassDefIR {
+    pub name: String,
+    pub exported: bool,
+    #[serde(default)]
+    pub super_class: Option<String>,
+    pub fields: Vec<ClassFieldIR>,
+    pub constructor_params: Vec<ParamIR>,
+    pub constructor_body: Vec<StmtIR>,
+    pub methods: Vec<ClassMethodIR>,
 }
 
 /// Module-level helper function lowered from TypeScript/JavaScript.

@@ -1,0 +1,552 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use rusty_runtime::js_web::{
+    AbortController, AbortSignal, CSSStyleDeclaration, DOMRect, FontFace, HTMLImageElement,
+    IntlDateTimeFormat, JsEventTarget, JsRegExp, JsWorker, Path2D, TextDecoder, TextEncoder,
+    URLSearchParams, js_delete_json_key, js_document, js_import_meta, js_intl,
+};
+use rusty_runtime::prelude::*;
+
+#[test]
+fn typed_arrays_array_buffer_and_dataview_roundtrip() {
+    let mut f = Float32Array::new(4.0);
+    assert_eq!(f.len(), 4);
+    f[0] = 0.25;
+    f[1] = -0.5;
+    let sub = f.subarray(0.0, 2.0);
+    assert_eq!(sub.len(), 2);
+    assert!((sub[1] + 0.5).abs() < 1e-9);
+
+    let mut dst = Float32Array::new(4.0);
+    dst.set_at(sub, 2.0);
+    assert!((dst[2] - 0.25).abs() < 1e-9);
+    assert!((dst[3] + 0.5).abs() < 1e-9);
+
+    let u = Uint8Array::new(3.0);
+    assert_eq!(u.len(), 3);
+
+    let buf = ArrayBuffer::new(8.0);
+    let view = DataView::new(buf.clone());
+    view.set_uint16(0.0, 0x1234 as f64, true);
+    view.set_int16(2.0, -1234.0, true);
+    view.set_uint32(4.0, 0xdeadbeefu32 as f64, true);
+    assert_eq!(view.get_uint16(0.0, true), 0x1234 as f64);
+    assert_eq!(view.get_int16(2.0, true), -1234.0);
+    assert_eq!(view.get_uint32(4.0, true), 0xdeadbeefu32 as f64);
+}
+
+#[test]
+fn js_date_set_crypto_url_and_helpers_work() {
+    let d = JsDate::from_str_input("2026-04-15T12:34:56.000Z");
+    assert_eq!(d.to_iso_string(), "2026-04-15T12:34:56.000Z");
+    assert_eq!(
+        d.to_locale_time_string(vec![], serde_json::json!({})),
+        "12:34"
+    );
+
+    let mut set = JsSet::new(vec!["a".to_string(), "b".to_string()]);
+    assert!(set.has("a"));
+    assert_eq!(set.size(), 2.0);
+    assert!(set.add("c".to_string()));
+    assert!(set.delete("b"));
+    assert!(!set.has("b"));
+
+    let uuid = js_crypto().random_uuid();
+    assert_eq!(uuid.len(), 36);
+    assert_eq!(&uuid[14..15], "4");
+
+    let blob = Blob::from_bytes(b"hello".to_vec(), "text/plain");
+    let url = js_url().create_object_url(blob.clone());
+    assert!(url.starts_with("blob:rusty://"));
+    assert_eq!(js_url().get_blob(&url), Some(blob));
+    js_url().revoke_object_url(Some(url.clone()));
+    assert_eq!(js_url().get_blob(&url), None);
+
+    assert_eq!(js_char_code_at("ABC", 1.0), 66.0);
+    assert_eq!(js_number_to_radix(255.0, 16.0), "ff");
+    assert!(js_value_truthy(&serde_json::json!("non-empty")));
+    assert!(!js_value_truthy(&serde_json::json!("")));
+    assert!(!js_value_truthy(&serde_json::json!(0)));
+    assert!(!js_value_truthy(&serde_json::Value::Null));
+}
+
+#[test]
+fn audio_context_decodes_16bit_pcm_wav() {
+    // Build a minimal 4-sample mono 16-bit PCM WAV buffer at 16000 Hz.
+    let samples: [i16; 4] = [0, 16384, -16384, 32767];
+    let data_len = (samples.len() * 2) as u32;
+    let buf = ArrayBuffer::new((44 + data_len) as f64);
+    let view = DataView::new(buf.clone());
+    for (i, b) in b"RIFF".iter().enumerate() {
+        view.set_uint8(i as f64, *b as f64);
+    }
+    view.set_uint32(4.0, (36 + data_len) as f64, true);
+    for (i, b) in b"WAVEfmt ".iter().enumerate() {
+        view.set_uint8((8 + i) as f64, *b as f64);
+    }
+    view.set_uint32(16.0, 16.0, true);
+    view.set_uint16(20.0, 1.0, true); // PCM
+    view.set_uint16(22.0, 1.0, true); // mono
+    view.set_uint32(24.0, 16000.0, true);
+    view.set_uint32(28.0, 32000.0, true);
+    view.set_uint16(32.0, 2.0, true);
+    view.set_uint16(34.0, 16.0, true);
+    for (i, b) in b"data".iter().enumerate() {
+        view.set_uint8((36 + i) as f64, *b as f64);
+    }
+    view.set_uint32(40.0, data_len as f64, true);
+    for (i, s) in samples.iter().enumerate() {
+        view.set_int16((44 + i * 2) as f64, *s as f64, true);
+    }
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let decoded = rt.block_on(async { AudioContext::new().decode_audio_data(buf).await });
+    assert_eq!(decoded.sample_rate, 16000.0);
+    assert_eq!(decoded.number_of_channels, 1.0);
+    let ch = decoded.get_channel_data(0.0);
+    assert_eq!(ch.len(), 4);
+    assert!((ch[1] - 0.5).abs() < 1e-4);
+    assert!((ch[2] + 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn ref_handle_new_callback_eq_and_change_event() {
+    let r = RefHandle::new(10.0_f64);
+    assert_eq!(r.get(), 10.0);
+    r.set(42.0);
+    assert_eq!(r.get(), 42.0);
+
+    let cb1 = Callback::new(|_: ()| {});
+    let cb2 = cb1.clone();
+    let cb3 = Callback::new(|_: ()| {});
+    assert_eq!(cb1, cb2);
+    assert_ne!(cb1, cb3);
+
+    let ev = ChangeEvent::from_value("hello.wav".to_string());
+    assert_eq!(ev.target.value, "hello.wav");
+    assert!(ev.target.files.is_none());
+}
+
+#[test]
+fn js_regexp_patterns_and_methods() {
+    let ws = JsRegExp::new(r"\s+", "g");
+    assert!(ws.global);
+    assert!(!ws.ignore_case);
+    assert!(!ws.multiline);
+    assert!(!ws.dot_all);
+    assert_eq!(ws.source, r"\s+");
+    assert_eq!(ws.flags, "g");
+    assert!(ws.test("hello   world"));
+    assert!(!ws.test("helloworld"));
+    assert_eq!(
+        ws.match_str("a  b\tc\nd"),
+        Some(vec!["  ".into(), "\t".into(), "\n".into()])
+    );
+    assert_eq!(ws.replace_str("a   b\t\tc", " "), "a b c");
+    assert_eq!(ws.split_str("a  b\tc"), vec!["a", "b", "c"]);
+    assert_eq!(ws.split_str("  a  b  "), vec!["", "a", "b", ""]);
+    assert_eq!(ws.search_str("abc  def"), 3.0);
+    assert_eq!(ws.search_str("abcdef"), -1.0);
+
+    let phone = JsRegExp::new(r"^\d{10}$", "");
+    assert!(phone.test("1234567890"));
+    assert!(!phone.test("123456789"));
+    assert!(!phone.test("12345678901"));
+    assert!(!phone.test("12345abcde"));
+    assert!(!phone.test("1234567890\n"));
+
+    let hex = JsRegExp::new(r"^#[0-9a-f]{6}$", "i");
+    assert!(hex.ignore_case);
+    assert!(hex.test("#a1B2c3"));
+    assert!(hex.test("#00FF99"));
+    assert!(!hex.test("#12345"));
+    assert!(!hex.test("#zzzzzz"));
+    assert!(!hex.test("a1b2c3"));
+
+    // Capture groups & replacement expansion
+    let pair = JsRegExp::new(r"(\w+)=(\d+)", "");
+    assert_eq!(
+        pair.exec("foo=42 bar=99"),
+        Some(vec!["foo=42".into(), "foo".into(), "42".into()])
+    );
+    assert_eq!(
+        pair.replace_str("foo=42 bar=99", "$2:$1 [$&] $$"),
+        "42:foo [foo=42] $ bar=99"
+    );
+    assert_eq!(
+        pair.replace_all_str("foo=42 bar=99", "$1:$2"),
+        "foo:42 bar:99"
+    );
+
+    // Lazy vs greedy quantifiers
+    let lazy = JsRegExp::new(r"<.*?>", "");
+    let greedy = JsRegExp::new(r"<.*>", "");
+    assert_eq!(lazy.exec("<b>hi</b>"), Some(vec!["<b>".into()]));
+    assert_eq!(greedy.exec("<b>hi</b>"), Some(vec!["<b>hi</b>".into()]));
+
+    // Non-capturing group & alternation
+    let alt = JsRegExp::new(r"(?:cat|dog)s?\b", "g");
+    assert_eq!(
+        alt.match_str("cat dogs catalog"),
+        Some(vec!["cat".into(), "dogs".into()])
+    );
+
+    // Multiline and dotAll flags
+    let ml = JsRegExp::new(r"^bar$", "m");
+    assert!(ml.multiline);
+    assert!(ml.test("foo\nbar\nbaz"));
+    let no_dot_all = JsRegExp::new(r"a.b", "");
+    let with_dot_all = JsRegExp::new(r"a.b", "s");
+    assert!(!no_dot_all.test("a\nb"));
+    assert!(with_dot_all.dot_all);
+    assert!(with_dot_all.test("a\nb"));
+
+    // Negated class, Unicode safety, malformed braces, and empty-pattern split
+    let non_digit = JsRegExp::new(r"[^0-9]+", "");
+    assert_eq!(non_digit.exec("123abc456"), Some(vec!["abc".into()]));
+    assert_eq!(
+        JsRegExp::new(r"\s+", "g").split_str("café  naïve"),
+        vec!["café", "naïve"]
+    );
+    assert!(JsRegExp::new(r"a{abc}b", "").test("a{abc}b"));
+    assert_eq!(JsRegExp::new("", "g").split_str("abc"), vec!["a", "b", "c"]);
+    assert_eq!(
+        JsRegExp::new("", "g").match_str("ab"),
+        Some(vec!["".into(), "".into(), "".into()])
+    );
+}
+
+#[test]
+fn text_encoder_and_decoder_encodings() {
+    let enc = TextEncoder::new();
+    assert_eq!(enc.encoding, "utf-8");
+    let encoded = enc.encode("hello 🌍");
+    let dec = TextDecoder::default_utf8();
+    assert_eq!(dec.encoding, "utf-8");
+    assert_eq!(dec.decode(encoded.clone()), "hello 🌍");
+    assert_eq!(dec.decode(&encoded), "hello 🌍");
+
+    let raw = b"rusty".to_vec();
+    let ab = ArrayBuffer::from_bytes(raw.clone());
+    assert_eq!(dec.decode(ab.clone()), "rusty");
+    assert_eq!(dec.decode(&ab), "rusty");
+    assert_eq!(dec.decode(raw.clone()), "rusty");
+    assert_eq!(dec.decode(raw.as_slice()), "rusty");
+
+    let f64_bytes = vec![65.0_f64, 66.0, 67.0];
+    assert_eq!(dec.decode(f64_bytes.clone()), "ABC");
+    assert_eq!(dec.decode(f64_bytes.as_slice()), "ABC");
+
+    let json_arr = serde_json::json!([72, 105]);
+    assert_eq!(dec.decode(json_arr.clone()), "Hi");
+    assert_eq!(dec.decode(&json_arr), "Hi");
+
+    let f32_arr = Float32Array::from_vec(vec![0.0]);
+    assert_eq!(dec.decode(f32_arr.clone()).len(), 4);
+    assert_eq!(dec.decode(&f32_arr).len(), 4);
+
+    let latin1 = TextDecoder::new("ISO-8859-1");
+    assert_eq!(latin1.decode(vec![0x41u8, 0xe9]), "Aé");
+
+    let utf16 = TextDecoder::new("utf-16le");
+    assert_eq!(utf16.decode(vec![b'H', 0, b'i', 0]), "Hi");
+}
+
+#[test]
+fn url_search_params_and_js_url_parsing() {
+    let mut sp = URLSearchParams::new("?a=1&b=hello+world&a=2&c=%C3%A9");
+    assert_eq!(sp.size(), 4.0);
+    assert!(sp.has("a"));
+    assert_eq!(sp.get("a"), Some("1".into()));
+    assert_eq!(sp.get_all("a"), vec!["1", "2"]);
+    assert_eq!(sp.get("b"), Some("hello world".into()));
+    assert_eq!(sp.get("c"), Some("é".into()));
+    assert_eq!(sp.keys(), vec!["a", "b", "a", "c"]);
+    assert_eq!(sp.values(), vec!["1", "hello world", "2", "é"]);
+    assert_eq!(sp.entries().len(), 4);
+
+    sp.set("a", "9");
+    assert_eq!(sp.get_all("a"), vec!["9"]);
+    sp.append("d", "last");
+    sp.delete("b");
+    sp.sort();
+    assert_eq!(sp.to_string(), "a=9&c=%C3%A9&d=last");
+
+    let mut map = HashMap::new();
+    map.insert("k".into(), "v 1".into());
+    assert_eq!(URLSearchParams::from_map(&map).to_string(), "k=v+1");
+    assert_eq!(URLSearchParams::empty().size(), 0.0);
+
+    let parsed = JsUrl::parse("https://Example.COM:8443/path/to/file?x=1&x=2#frag");
+    assert_eq!(parsed.protocol, "https:");
+    assert_eq!(parsed.hostname, "example.com");
+    assert_eq!(parsed.port, "8443");
+    assert_eq!(parsed.host, "example.com:8443");
+    assert_eq!(parsed.origin, "https://example.com:8443");
+    assert_eq!(parsed.pathname, "/path/to/file");
+    assert_eq!(parsed.search, "?x=1&x=2");
+    assert_eq!(parsed.hash, "#frag");
+    assert_eq!(parsed.search_params.get_all("x"), vec!["1", "2"]);
+    assert_eq!(
+        parsed.href,
+        "https://example.com:8443/path/to/file?x=1&x=2#frag"
+    );
+
+    let default_port = JsUrl::parse("https://example.com:443/a");
+    assert_eq!(default_port.port, "");
+    assert_eq!(default_port.host, "example.com");
+
+    let ipv6 = JsUrl::parse("http://[::1]:3000/api");
+    assert_eq!(ipv6.hostname, "[::1]");
+    assert_eq!(ipv6.port, "3000");
+
+    assert_eq!(
+        JsUrl::parse_with_base("/next?k=v", "https://example.com/a/b").href,
+        "https://example.com/next?k=v"
+    );
+    assert_eq!(
+        JsUrl::parse_with_base("sibling.js", "https://example.com/a/b").href,
+        "https://example.com/a/sibling.js"
+    );
+    assert_eq!(
+        JsUrl::parse_with_base("?q=1", "https://example.com/a").href,
+        "https://example.com/a?q=1"
+    );
+}
+
+#[test]
+fn path2d_and_expanded_canvas_context() {
+    let p = Path2D::new();
+    assert!(p.is_empty());
+    let shared = p.clone();
+    p.move_to(0.0, 0.0);
+    p.line_to(10.0, 10.0);
+    p.bezier_curve_to(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+    p.quadratic_curve_to(1.0, 2.0, 3.0, 4.0);
+    p.arc(5.0, 5.0, 3.0, 0.0, std::f64::consts::PI);
+    p.arc_ccw(5.0, 5.0, 3.0, 0.0, std::f64::consts::PI, true);
+    p.arc_to(1.0, 2.0, 3.0, 4.0, 5.0);
+    p.ellipse(5.0, 5.0, 3.0, 2.0, 0.0, 0.0, std::f64::consts::TAU);
+    p.rect(0.0, 0.0, 20.0, 10.0);
+    p.round_rect(0.0, 0.0, 20.0, 10.0, 4.0);
+    p.round_rect(0.0, 0.0, 20.0, 10.0, vec![2.0, 4.0]);
+    p.close_path();
+    assert_eq!(shared.len(), 12);
+
+    let copy = Path2D::from_path(&p);
+    copy.line_to(99.0, 99.0);
+    assert_eq!(p.len(), 12);
+    assert_eq!(copy.len(), 13);
+
+    let svg = Path2D::from_svg("M0 0 L10 10");
+    assert_eq!(svg.len(), 1);
+    p.add_path(&svg);
+    assert_eq!(p.len(), 13);
+    p.add_path(&p); // must not deadlock
+    assert_eq!(p.len(), 26);
+
+    let ctx = CanvasRenderingContext2D::default();
+    ctx.save();
+    ctx.translate(1.0, 2.0);
+    ctx.rotate(0.5);
+    ctx.scale(2.0, 2.0);
+    ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    ctx.reset_transform();
+    ctx.clip();
+    ctx.clear_rect(0.0, 0.0, 10.0, 10.0);
+    ctx.stroke_rect(0.0, 0.0, 10.0, 10.0);
+    ctx.bezier_curve_to(0.0, 0.0, 1.0, 1.0, 2.0, 2.0);
+    ctx.quadratic_curve_to(0.0, 0.0, 2.0, 2.0);
+    ctx.rect(0.0, 0.0, 5.0, 5.0);
+    ctx.round_rect(0.0, 0.0, 5.0, 5.0, 2.0);
+    ctx.ellipse(0.0, 0.0, 2.0, 1.0, 0.0, 0.0, std::f64::consts::TAU);
+    ctx.fill_path(&p);
+    ctx.stroke_path(&p);
+    let metrics = ctx.measure_text("hello");
+    assert!(metrics.width > 0.0);
+    let grad = ctx.create_linear_gradient(0.0, 0.0, 10.0, 10.0);
+    grad.add_color_stop(0.0, "#000");
+    let rgrad = ctx.create_radial_gradient(0.0, 0.0, 1.0, 0.0, 0.0, 10.0);
+    rgrad.add_color_stop(1.0, "#fff");
+    let img = ctx.get_image_data(0.0, 0.0, 4.0, 3.0);
+    assert_eq!(img.data.len(), 48);
+    ctx.put_image_data(&img, 0.0, 0.0);
+    ctx.draw_image(HTMLImageElement::with_size(4.0, 3.0), 0.0, 0.0);
+    ctx.restore();
+}
+
+#[test]
+fn abort_controller_and_signal_live_state_and_listeners() {
+    let controller = AbortController::new();
+    let cloned_signal = controller.signal.clone();
+    assert!(!cloned_signal.aborted());
+    assert!(cloned_signal.reason().is_none());
+    assert!(cloned_signal.throw_if_aborted().is_ok());
+
+    let fired = Arc::new(AtomicUsize::new(0));
+    let saw_aborted = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let saw_cb = Arc::clone(&saw_aborted);
+    let sig_cb = cloned_signal.clone();
+    cloned_signal.add_event_listener("abort", move || {
+        fired_cb.fetch_add(1, Ordering::SeqCst);
+        saw_cb.store(sig_cb.aborted(), Ordering::SeqCst);
+    });
+
+    controller.abort_with_reason("cancelled");
+    assert!(cloned_signal.aborted());
+    assert_eq!(cloned_signal.reason().as_deref(), Some("cancelled"));
+    assert!(cloned_signal.throw_if_aborted().is_err());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert!(saw_aborted.load(Ordering::SeqCst));
+
+    // Subsequent aborts are no-ops
+    controller.abort_with_reason("second");
+    assert_eq!(cloned_signal.reason().as_deref(), Some("cancelled"));
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    let pre = AbortSignal::abort_signal();
+    assert!(pre.aborted());
+    assert_eq!(pre.reason().as_deref(), Some("AbortError"));
+
+    let timeout_sig = AbortSignal::timeout(10.0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !timeout_sig.aborted() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(timeout_sig.aborted());
+    assert_eq!(timeout_sig.reason().as_deref(), Some("TimeoutError"));
+}
+
+#[test]
+fn intl_date_time_format_and_number_format() {
+    // 2026-04-15T14:05:09.000Z is a Wednesday.
+    let d = JsDate::from_str_input("2026-04-15T14:05:09.000Z");
+
+    let full = IntlDateTimeFormat::new("en-US", serde_json::json!({ "dateStyle": "full" }));
+    assert_eq!(full.format(&d), "Wednesday, April 15, 2026");
+
+    let med_time = IntlDateTimeFormat::new(
+        "en-US",
+        serde_json::json!({ "dateStyle": "medium", "timeStyle": "short", "timeZone": "UTC" }),
+    );
+    assert_eq!(med_time.format(d.clone()), "Apr 15, 2026, 2:05 PM");
+
+    let time_24 = IntlDateTimeFormat::new(
+        "en-US",
+        serde_json::json!({ "timeStyle": "medium", "hour12": false }),
+    );
+    assert_eq!(time_24.format(d.epoch_ms), "14:05:09");
+
+    let json_val = serde_json::json!("2026-04-15T14:05:09.000Z");
+    let short_dt = IntlDateTimeFormat::new("en-US", serde_json::json!({ "dateStyle": "short" }));
+    assert_eq!(short_dt.format(json_val), "4/15/26");
+
+    let parts = full.format_to_parts(&d);
+    assert!(
+        parts
+            .iter()
+            .any(|p| p["type"] == "weekday" && p["value"] == "Wednesday")
+    );
+    let resolved = med_time.resolved_options();
+    assert_eq!(resolved["timeZone"], "UTC");
+    assert_eq!(resolved["calendar"], "gregory");
+
+    let intl = js_intl();
+    let num = intl.number_format("en-US", serde_json::json!({}));
+    assert_eq!(num.format(1234567.89), "1,234,567.89");
+    let usd = intl.number_format(
+        "en-US",
+        serde_json::json!({ "style": "currency", "currency": "USD" }),
+    );
+    assert_eq!(usd.format(-1234.5), "-$1,234.50");
+    let pct = intl.number_format(
+        "en-US",
+        serde_json::json!({ "style": "percent", "minimumFractionDigits": 1 }),
+    );
+    assert_eq!(pct.format(0.256), "25.6%");
+    assert_eq!(num.format(f64::NAN), "NaN");
+}
+
+#[test]
+fn worker_image_document_import_meta_event_target_window_and_delete() {
+    let worker = JsWorker::new("worker.js");
+    assert_eq!(worker.script_url, "worker.js");
+    assert!(!worker.terminated.load(Ordering::Acquire));
+    worker.post_message(serde_json::json!({ "ping": true }));
+    worker.terminate();
+    assert!(worker.terminated.load(Ordering::Acquire));
+
+    let img = HTMLImageElement::with_size(640.0, 480.0);
+    assert_eq!(img.natural_width, 640.0);
+    assert_eq!(img.natural_height, 480.0);
+    let _p = img.decode();
+
+    let doc = js_document();
+    assert_eq!(doc.body.tag_name, "BODY");
+    assert_eq!(doc.head.tag_name, "HEAD");
+    assert_eq!(doc.document_element.tag_name, "HTML");
+    assert_eq!(doc.visibility_state, "visible");
+    assert!(!doc.hidden);
+    assert!(doc.fullscreen_element.is_none());
+    assert_eq!(doc.fonts.status, "loaded");
+    assert!(doc.fonts.check("12px sans-serif"));
+    doc.fonts.add(FontFace::new("Inter", "url(inter.woff2)"));
+    assert!(doc.has_focus());
+
+    let mut el = doc.create_element("div");
+    assert_eq!(el.tag_name, "DIV");
+    el.set_attribute("data-role", "panel");
+    assert_eq!(el.get_attribute("data-role").as_deref(), Some("panel"));
+    el.remove_attribute("data-role");
+    assert!(el.get_attribute("data-role").is_none());
+
+    let style = CSSStyleDeclaration::default();
+    style.set_property("color", "red");
+    assert_eq!(style.get_property_value("color"), "red");
+    assert_eq!(style.remove_property("color"), "red");
+    el.style = style;
+
+    let mut child = doc.create_element("span");
+    child.id = "c1".into();
+    el.append_child(child.clone());
+    assert_eq!(el.children.len(), 1);
+    assert!(el.clone_node(false).children.is_empty());
+    assert_eq!(el.clone_node(true).children.len(), 1);
+    assert!(el.remove_child(&child).is_some());
+    assert!(el.children.is_empty());
+
+    let rect: DOMRect = el.get_bounding_client_rect();
+    assert_eq!(rect.width, 0.0);
+    assert!(el.get_context("2d".into()).is_some());
+    assert!(el.get_context("webgl".into()).is_none());
+    let _canvas = doc.create_element_canvas();
+
+    let meta = js_import_meta();
+    assert_eq!(meta.env.get("MODE").map(String::as_str), Some("production"));
+    assert_eq!(meta.env.get("PROD").map(String::as_str), Some("true"));
+    assert_eq!(meta.env.get("DEV").map(String::as_str), Some("false"));
+    assert_eq!(meta.env.get("BASE_URL").map(String::as_str), Some("/"));
+
+    let target = JsEventTarget::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_cb = Arc::clone(&count);
+    target.add_event_listener("custom", move || {
+        count_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(target.dispatch_event("custom"));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    let win = js_window();
+    assert_eq!(win.inner_width, 1100.0);
+    assert_eq!(win.inner_height, 760.0);
+    assert_eq!(win.document.visibility_state, "visible");
+    assert!(win.performance_now() >= 0.0);
+
+    let mut obj = serde_json::json!({ "a": 1, "b": 2 });
+    assert!(js_delete_json_key(&mut obj, "a"));
+    assert!(!js_delete_json_key(&mut obj, "a"));
+    assert_eq!(obj, serde_json::json!({ "b": 2 }));
+}

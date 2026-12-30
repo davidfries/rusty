@@ -69,9 +69,13 @@ pub enum Dimension {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Edges {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<Dimension>,
 }
 
@@ -236,9 +240,13 @@ pub enum BorderStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct BorderWidths {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<f32>,
 }
 
@@ -268,9 +276,13 @@ impl BorderWidths {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct BorderRadii {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_left: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_right: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom_right: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom_left: Option<f32>,
 }
 
@@ -313,6 +325,7 @@ pub enum GridTrack {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GradientStop {
     pub color: Color,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<f32>,
 }
 
@@ -324,10 +337,15 @@ pub struct LinearGradient {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Transform2D {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translate_x: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translate_y: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate_deg: Option<f32>,
 }
 
@@ -387,6 +405,25 @@ pub enum PointerEvents {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FontVariantNumeric {
+    Normal,
+    TabularNums,
+    SlashedZero,
+    Ordinal,
+    ProportionalNums,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchAction {
+    Auto,
+    None,
+    PanX,
+    PanY,
+    Manipulation,
+    PinchZoom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Breakpoint {
     Sm,
@@ -442,9 +479,13 @@ pub enum CssCombinator {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CssSelectorPart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pseudo: Option<PseudoSelector>,
 }
 
@@ -470,148 +511,195 @@ pub struct BoxShadow {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NativeStyle {
     // Layout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<Display>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flex_direction: Option<FlexDirection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flex_wrap: Option<FlexWrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify_content: Option<JustifyContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_items: Option<AlignItems>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_self: Option<AlignSelf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flex_grow: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flex_shrink: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flex_basis: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_gap: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column_gap: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_columns: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_rows: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_template_columns: Option<Vec<GridTrack>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_template_rows: Option<Vec<GridTrack>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_column_span: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_row_span: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify_items: Option<AlignItems>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify_self: Option<AlignSelf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<Position>,
+    #[serde(default, skip_serializing_if = "Edges::is_empty")]
     pub inset: Edges,
 
     // Box model
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_width: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_width: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_height: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_height: Option<Dimension>,
+    #[serde(default, skip_serializing_if = "Edges::is_empty")]
     pub padding: Edges,
+    #[serde(default, skip_serializing_if = "Edges::is_empty")]
     pub margin: Edges,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow_x: Option<Overflow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow_y: Option<Overflow>,
 
     // Visual
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_color: Option<Color>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_gradient: Option<LinearGradient>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_radial_gradient: Option<RadialGradient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_width: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BorderWidths::is_empty")]
     pub border_widths: BorderWidths,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_style: Option<BorderStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_radius: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BorderRadii::is_empty")]
     pub border_radii: BorderRadii,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_width: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_color: Option<Color>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_offset_width: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring_offset_color: Option<Color>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divide_x_width: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divide_y_width: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divide_color: Option<Color>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline_width: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline_color: Option<Color>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline_offset: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Transform2D::is_empty")]
     pub transform: Transform2D,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<Visibility>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_events: Option<PointerEvents>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_action: Option<TouchAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_fit: Option<ObjectFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_blur: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_shadow: Option<BoxShadow>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub box_shadows: Vec<BoxShadow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Cursor>,
 
     // Typography
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight: Option<FontWeight>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<FontFamily>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_variant_numeric: Option<FontVariantNumeric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_align: Option<TextAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub letter_spacing: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_transform: Option<TextTransform>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub white_space: Option<WhiteSpace>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_overflow_ellipsis: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_clamp: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_decoration_line_through: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_decoration_underline: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_decoration_overline: Option<bool>,
 
     // Interactive state overrides & responsive breakpoints
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hover: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_hover: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_child: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_child: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub odd_child: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub even_child: Option<Box<NativeStyle>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub responsive: BTreeMap<Breakpoint, NativeStyle>,
 }
 
@@ -713,8 +801,10 @@ impl NativeStyle {
             transform: self.transform.merge(&other.transform),
             visibility: other.visibility.or(self.visibility),
             pointer_events: other.pointer_events.or(self.pointer_events),
+            touch_action: other.touch_action.or(self.touch_action),
             object_fit: other.object_fit.or(self.object_fit),
             opacity: other.opacity.or(self.opacity),
+            backdrop_blur: other.backdrop_blur.or(self.backdrop_blur),
             box_shadow: other.box_shadow.or(self.box_shadow),
             box_shadows: if !other.box_shadows.is_empty() {
                 other.box_shadows.clone()
@@ -731,6 +821,7 @@ impl NativeStyle {
                 .clone()
                 .or_else(|| self.font_family.clone()),
             font_italic: other.font_italic.or(self.font_italic),
+            font_variant_numeric: other.font_variant_numeric.or(self.font_variant_numeric),
             line_height: other.line_height.or(self.line_height),
             text_align: other.text_align.or(self.text_align),
             letter_spacing: other.letter_spacing.or(self.letter_spacing),
@@ -833,18 +924,21 @@ impl NativeStyle {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CssStylesheet {
     /// Class selector name (without leading `.`) -> base style
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub classes: BTreeMap<String, NativeStyle>,
     /// Element tag selector (lowercase, e.g. `body`, `button`) -> base style
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, NativeStyle>,
     /// ID selector name (without leading `#`) -> base style
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ids: BTreeMap<String, NativeStyle>,
     /// Compound, combinator, and structural pseudo-class selector rules
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<CssRule>,
     /// CSS custom properties (e.g. `--primary` -> `#3b82f6`)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<String, String>,
     /// Warnings for unsupported CSS properties encountered while parsing
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

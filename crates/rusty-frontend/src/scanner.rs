@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusty_ir::{Diagnostic, SourceSpan, to_snake_case};
-use rusty_style::{CssStylesheet, parse_css};
+use rusty_style::{CssStylesheet, extract_css_variables, parse_css_with_vars};
 use walkdir::{DirEntry, WalkDir};
 
 /// Discovered project layout, parsed CSS stylesheet, WGSL shaders, and sorted source files.
@@ -21,16 +21,50 @@ pub struct ScannedProject {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-const IGNORED_DIRS: &[&str] = &["node_modules", "dist", "build", ".git", "target"];
+const IGNORED_DIRS: &[&str] = &[
+    "node_modules",
+    "dist",
+    "build",
+    ".git",
+    "target",
+    "public",
+    "coverage",
+    ".next",
+    ".vite",
+    "out",
+    "__tests__",
+    "__mocks__",
+    "tests",
+];
 const SOURCE_EXTS: &[&str] = &["tsx", "ts", "jsx", "js"];
+
+fn is_ignored_source_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".d.ts")
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.mjs")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".test.jsx")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with(".spec.jsx")
+        || lower.ends_with(".stories.ts")
+        || lower.ends_with(".stories.tsx")
+}
 
 /// Scan a React/TypeScript project directory for metadata, stylesheets, and source modules.
 pub fn scan_project(project_dir: &Path) -> Result<ScannedProject> {
     let (name, title) = read_package_metadata(project_dir);
 
     let src_dir = project_dir.join("src");
+    let frontend_src_dir = project_dir.join("frontend").join("src");
     let scan_root = if src_dir.is_dir() {
         src_dir.as_path()
+    } else if !project_dir.join("package.json").is_file() && frontend_src_dir.is_dir() {
+        frontend_src_dir.as_path()
     } else {
         project_dir
     };
@@ -55,13 +89,11 @@ pub fn scan_project(project_dir: &Path) -> Result<ScannedProject> {
         let ext_lower = ext.to_ascii_lowercase();
         let rel = relative_posix(project_dir, path);
 
-        if ext_lower == "css" {
+        if ext_lower == "css" && !rel.to_ascii_lowercase().ends_with(".min.css") {
             css_files.push((rel, path.to_path_buf()));
         } else if ext_lower == "wgsl" {
             wgsl_paths.push((rel, path.to_path_buf()));
-        } else if SOURCE_EXTS.contains(&ext_lower.as_str())
-            && !rel.to_ascii_lowercase().ends_with(".d.ts")
-        {
+        } else if SOURCE_EXTS.contains(&ext_lower.as_str()) && !is_ignored_source_file(&rel) {
             source_files.push((rel, path.to_path_buf()));
         }
     }
@@ -75,10 +107,19 @@ pub fn scan_project(project_dir: &Path) -> Result<ScannedProject> {
     let mut used_module_prefixes: HashSet<String> = HashSet::new();
     let mut diagnostics = Vec::new();
 
+    let mut loaded_css: Vec<(String, PathBuf, String)> = Vec::with_capacity(css_files.len());
+    let mut global_vars: BTreeMap<String, String> = BTreeMap::new();
     for (rel, path) in &css_files {
         let css_text = fs::read_to_string(path)
             .with_context(|| format!("reading stylesheet {}", path.display()))?;
-        let mut parsed = parse_css(&css_text);
+        for (var, val) in extract_css_variables(&css_text) {
+            global_vars.insert(var, val);
+        }
+        loaded_css.push((rel.clone(), path.clone(), css_text));
+    }
+
+    for (rel, path, css_text) in &loaded_css {
+        let mut parsed = parse_css_with_vars(css_text, &global_vars);
         if rel.to_ascii_lowercase().ends_with(".module.css") {
             let prefix = css_module_prefix(rel, &mut used_module_prefixes);
             let class_map = scope_css_module(&mut parsed, &prefix);

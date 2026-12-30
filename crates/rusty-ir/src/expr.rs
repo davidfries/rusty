@@ -46,9 +46,22 @@ pub enum AssignOp {
     MulAssign,
     DivAssign,
     ModAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+    UShrAssign,
     NullishAssign,
     OrAssign,
     AndAssign,
+}
+
+/// Prefix/postfix increment or decrement operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UpdateOp {
+    Inc,
+    Dec,
 }
 
 /// Optional chaining operation (`?.prop`, `?.[index]`, `?.(args)`, `?.method(args)`).
@@ -82,10 +95,12 @@ pub struct ObjectFieldIR {
 }
 
 /// Function or closure parameter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParamIR {
     pub name: String,
     pub ty: Option<TypeIR>,
+    #[serde(default)]
+    pub default_value: Option<ExprIR>,
 }
 
 /// Body of an arrow function expression.
@@ -140,6 +155,15 @@ pub enum ExprIR {
         callee: Box<ExprIR>,
         args: Vec<ExprIR>,
     },
+    New {
+        callee: Box<ExprIR>,
+        args: Vec<ExprIR>,
+    },
+    Spread(Box<ExprIR>),
+    InstanceOf {
+        expr: Box<ExprIR>,
+        class_name: String,
+    },
     MethodCall {
         receiver: Box<ExprIR>,
         method: String,
@@ -175,6 +199,24 @@ pub enum ExprIR {
     Jsx(Box<crate::component::ViewNodeIR>),
     /// Inline native Rust expression escape hatch.
     NativeRust(String),
+    RegExpLit {
+        pattern: String,
+        flags: String,
+    },
+    Update {
+        target: Box<ExprIR>,
+        op: UpdateOp,
+        prefix: bool,
+    },
+    Delete(Box<ExprIR>),
+    ImportMeta,
+    Assign {
+        target: Box<ExprIR>,
+        op: AssignOp,
+        value: Box<ExprIR>,
+    },
+    SuperCall(Vec<ExprIR>),
+    SuperMember(String),
     Unsupported {
         source: String,
         reason: String,
@@ -235,6 +277,8 @@ pub enum StmtIR {
         try_body: Vec<StmtIR>,
         catch_param: Option<String>,
         catch_body: Vec<StmtIR>,
+        #[serde(default)]
+        finally_body: Vec<StmtIR>,
     },
     /// Represents `e.preventDefault()`.
     PreventDefault,
