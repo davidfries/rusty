@@ -8,10 +8,8 @@
 //! `JsWindow`, `JsNavigator`) provide typed native bridges so ported crates compile cleanly while
 //! `rusty check` emits `RUSTY_BROWSER_API` warnings for any browser-only API usage.
 
-use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
-use std::hash::Hash;
 use std::ops::{Index, IndexMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -619,45 +617,111 @@ fn parse_iso_timestamp_ms(s: &str) -> Option<f64> {
     Some((secs as f64) * 1000.0)
 }
 
-/// Pure-Rust `Set<T>` polyfill supporting `.has()`, `.add()`, `.delete()`, and `.size()`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct JsSet<T: Eq + Hash>(pub HashSet<T>);
+/// Pure-Rust `Set<T>` polyfill supporting `.has()`, `.add()`, `.delete()`, `.size()`, and iteration.
+///
+/// Backed by an insertion-ordered `Vec` with `PartialEq` so numeric (`f64`) and other non-`Eq`/`Hash`
+/// element types work without trait-bound errors, matching JavaScript `Set` insertion semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsSet<T>(pub Vec<T>);
 
-impl<T: Eq + Hash> JsSet<T> {
+impl<T> Default for JsSet<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: PartialEq> JsSet<T> {
     pub fn new(iter: impl IntoIterator<Item = T>) -> Self {
-        Self(iter.into_iter().collect())
+        let mut out = Self::empty();
+        for item in iter {
+            out.add(item);
+        }
+        out
     }
 
     pub fn empty() -> Self {
-        Self(HashSet::new())
+        Self(Vec::new())
     }
 
     pub fn has<Q>(&self, val: &Q) -> bool
     where
-        T: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: ?Sized,
+        T: PartialEq<Q>,
     {
-        self.0.contains(val)
+        self.0.iter().any(|item| item == val)
     }
 
     pub fn add(&mut self, val: T) -> bool {
-        self.0.insert(val)
+        if self.0.contains(&val) {
+            false
+        } else {
+            self.0.push(val);
+            true
+        }
     }
 
     pub fn delete<Q>(&mut self, val: &Q) -> bool
     where
-        T: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: ?Sized,
+        T: PartialEq<Q>,
     {
-        self.0.remove(val)
+        if let Some(pos) = self.0.iter().position(|item| item == val) {
+            self.0.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn size(&self) -> f64 {
         self.0.len() as f64
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+
+    pub fn to_vec(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.0.clone()
+    }
+}
+
+impl<T> IntoIterator for JsSet<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a JsSet<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<T: Serialize> Serialize for JsSet<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
     }
 }
 
@@ -1274,6 +1338,30 @@ pub fn js_as_string(val: &serde_json::Value) -> String {
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Generic JavaScript truthiness coercion for any serializable value (used when static type is unknown).
+pub fn js_to_bool<T: Serialize + ?Sized>(val: &T) -> bool {
+    match serde_json::to_value(val) {
+        Ok(v) => js_value_truthy(&v),
+        Err(_) => true,
+    }
+}
+
+/// Generic nullish (`== null`) check for any serializable value (used when static type is unknown).
+pub fn js_is_nullish<T: Serialize + ?Sized>(val: &T) -> bool {
+    match serde_json::to_value(val) {
+        Ok(v) => v.is_null(),
+        Err(_) => false,
+    }
+}
+
+/// Generic JavaScript numeric coercion for any serializable value (used when static type is unknown).
+pub fn js_to_f64<T: Serialize + ?Sized>(val: &T) -> f64 {
+    match serde_json::to_value(val) {
+        Ok(v) => js_as_f64(&v),
+        Err(_) => f64::NAN,
     }
 }
 

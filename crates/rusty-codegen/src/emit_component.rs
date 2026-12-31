@@ -860,10 +860,19 @@ fn emit_hook(hook: &HookIR, ctx: &CodegenCtx, scope: &mut Scope, depth: usize) -
             initial,
         } => {
             let rust_name = var_ident(var_name);
-            let effective_ty = if *value_type == TypeIR::Null {
-                TypeIR::Option(Box::new(TypeIR::JsonValue))
+            let base_ty = if *value_type == TypeIR::Null {
+                TypeIR::JsonValue
             } else {
                 value_type.clone()
+            };
+            let effective_ty = if matches!(ctx.resolve_alias(&base_ty), TypeIR::Option(_) | TypeIR::Any) {
+                base_ty
+            } else if matches!(initial, ExprIR::NullLit)
+                || crate::emit_expr::is_option_expr(initial, ctx, scope)
+            {
+                TypeIR::Option(Box::new(base_ty))
+            } else {
+                base_ty
             };
             let init_scope = scope.with_expected_type(Some(effective_ty.clone()));
             let init_code = emit_expr_owned(initial, ctx, &init_scope);

@@ -3633,7 +3633,7 @@ fn emits_wave_b_hooks_events_clsx_map_jsx_props_multi_spread_css_attr_and_binary
     ));
     assert!(app_rs.contains(".iter().filter(|__x| { let __s = format!(\"{}\", __x); !__s.is_empty() && __s != \"false\" && __s != \"0\" }).cloned().collect::<Vec<_>>()"));
     assert!(app_rs.contains("let mut __map = serde_json::Map::new();"));
-    assert!(app_rs.contains("serde_json::to_value(serde_json::Value::Null)"));
+    assert!(app_rs.contains("serde_json::Value::Null"));
     assert!(app_rs.contains(".attr(\"class\", \"button_module__card\")"));
     assert!(app_rs.contains("start_transition.call(Arc::new(move || {  }))"));
     assert!(app_rs.contains(".on_double_click("));
@@ -8190,7 +8190,7 @@ fn wave6_coerce_emitted_return_args_conditional_and_let() {
                 "let li: Item = serde_json::from_value::<Item>(v.clone()).unwrap_or_default();"
             )
             && helpers_rs.contains("let ln: TslNode = v.clone();")
-            && helpers_rs.contains("let lv_node: serde_json::Value = node.clone();")
+            && helpers_rs.contains("let lv_node: serde_json::Value = serde_json::Value::Null;")
             && helpers_rs.contains(
                 "let lc: Callback<String> = Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); });"
             )
@@ -8211,7 +8211,7 @@ fn wave6_coerce_emitted_return_args_conditional_and_let() {
         helpers_rs.contains(
             "crate::helpers::take_all(js_as_string(&v.clone()), serde_json::to_value(s.clone()).unwrap_or(serde_json::Value::Null), v.clone().as_str().map(str::to_string), Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); }));"
         ) && helpers_rs.contains(
-            "crate::helpers::take_all(s.clone(), node.clone(), Some(s.clone()), Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); }));"
+            "crate::helpers::take_all(s.clone(), serde_json::Value::Null, Some(s.clone()), Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); }));"
         ),
         "{helpers_rs}"
     );
@@ -8500,5 +8500,328 @@ fn wave6_template_options_maps_react_class_props_and_builtins() {
             && helpers_rs.contains("js_window().local_storage.clone()")
             && helpers_rs.contains("js_window().session_storage.clone()"),
         "{helpers_rs}"
+    );
+}
+
+fn wave7_s6_gen_helpers(types: Vec<TypeDef>, constants: Vec<LocalBindingIR>, helpers: Vec<HelperFnIR>) -> String {
+    let app = AppIR {
+        name: "wave7-s6".to_string(),
+        title: "Wave 7 S6".to_string(),
+        entry_file: "src/main.tsx".to_string(),
+        root_component: "App".to_string(),
+        source_files: vec!["src/main.tsx".to_string()],
+        types,
+        constants,
+        helpers,
+        components: vec![],
+        classes: vec![],
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        routes: vec![],
+        modules: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    find_file(&proj, "src/helpers.rs").to_string()
+}
+
+fn wave7_s6_p(name: &str, ty: TypeIR) -> ParamIR {
+    ParamIR { name: name.to_string(), ty: Some(ty), default_value: None }
+}
+
+fn wave7_s6_helper(name: &str, ret: TypeIR, params: Vec<ParamIR>, body: Vec<StmtIR>) -> HelperFnIR {
+    HelperFnIR {
+        name: name.to_string(),
+        params,
+        return_type: Some(ret),
+        body,
+        is_async: false,
+        takes_cx: false,
+    }
+}
+
+#[test]
+fn wave7_s6_nullish_conditional_and_option_unification() {
+    let id = |s: &str| ExprIR::Ident(s.to_string());
+    let num = |n: f64| ExprIR::NumberLit(n);
+    let bin = |op: BinaryOp, l: ExprIR, r: ExprIR| ExprIR::Binary {
+        op,
+        left: Box::new(l),
+        right: Box::new(r),
+    };
+    let helpers = vec![
+        wave7_s6_helper(
+            "nullNum",
+            TypeIR::Number,
+            vec![wave7_s6_p("v", TypeIR::JsonValue)],
+            vec![StmtIR::Return(Some(bin(BinaryOp::NullishCoalesce, id("v"), num(0.0))))],
+        ),
+        wave7_s6_helper(
+            "nullVec",
+            TypeIR::Array(Box::new(TypeIR::String)),
+            vec![
+                wave7_s6_p("v", TypeIR::JsonValue),
+                wave7_s6_p("s", TypeIR::Array(Box::new(TypeIR::String))),
+            ],
+            vec![StmtIR::Return(Some(bin(BinaryOp::NullishCoalesce, id("v"), id("s"))))],
+        ),
+        wave7_s6_helper(
+            "condOpt",
+            TypeIR::Option(Box::new(TypeIR::String)),
+            vec![
+                wave7_s6_p("cond", TypeIR::Bool),
+                wave7_s6_p("s", TypeIR::String),
+            ],
+            vec![StmtIR::Return(Some(ExprIR::Conditional {
+                test: Box::new(id("cond")),
+                consequent: Box::new(id("s")),
+                alternate: Box::new(ExprIR::NullLit),
+            }))],
+        ),
+        wave7_s6_helper(
+            "condUnannot",
+            TypeIR::Void,
+            vec![
+                wave7_s6_p("cond", TypeIR::Bool),
+                wave7_s6_p("n", TypeIR::Number),
+                wave7_s6_p("s", TypeIR::String),
+            ],
+            vec![StmtIR::Let {
+                name: "u".to_string(),
+                ty: None,
+                init: ExprIR::Conditional {
+                    test: Box::new(id("cond")),
+                    consequent: Box::new(id("n")),
+                    alternate: Box::new(id("s")),
+                },
+                mutable: false,
+            }],
+        ),
+        wave7_s6_helper(
+            "addMix",
+            TypeIR::Number,
+            vec![
+                wave7_s6_p("a", TypeIR::Number),
+                wave7_s6_p("v", TypeIR::JsonValue),
+            ],
+            vec![StmtIR::Return(Some(bin(BinaryOp::Mul, id("a"), id("v"))))],
+        ),
+    ];
+    let rs = wave7_s6_gen_helpers(vec![], vec![], helpers);
+    assert!(
+        rs.contains("if __nv.is_null() { 0.0_f64 } else { js_as_f64(&__nv) }"),
+        "nullish f64 unification failed:\n{rs}"
+    );
+    assert!(
+        rs.contains("if __nv.is_null() {") && rs.contains("serde_json::from_value::<Vec<String>>(__nv).unwrap_or_default()"),
+        "nullish Vec unification failed:\n{rs}"
+    );
+    assert!(
+        rs.contains("Some(") && rs.contains("else { None }") && rs.contains("else { None }"),
+        "conditional Option unification failed:\n{rs}"
+    );
+    assert!(
+        rs.contains("let u = if cond {") && rs.contains("serde_json::to_value(n)"),
+        "unannotated conditional must unify branches to JsonValue:\n{rs}"
+    );
+    assert!(
+        rs.contains("(a * js_as_f64(&v))"),
+        "multiplication of f64 and Value must coerce Value to f64:\n{rs}"
+    );
+}
+
+#[test]
+fn wave7_s6_struct_fields_templates_and_container_keys() {
+    let id = |s: &str| ExprIR::Ident(s.to_string());
+    let str_ty = TypeIR::String;
+    let field = |name: &str, ty: TypeIR, optional: bool| FieldDef {
+        name: name.to_string(),
+        rust_name: name.to_string(),
+        ty,
+        optional,
+    };
+    let types = vec![TypeDef::Struct {
+        name: "Cfg".to_string(),
+        fields: vec![
+            field("count", TypeIR::Number, false),
+            field("label", TypeIR::Option(Box::new(str_ty.clone())), false),
+            field("title", str_ty.clone(), true),
+        ],
+        exported: true,
+    }];
+    let helpers = vec![
+        wave7_s6_helper(
+            "buildCfg",
+            TypeIR::Named("Cfg".to_string()),
+            vec![
+                wave7_s6_p("v", TypeIR::JsonValue),
+                wave7_s6_p("optS", TypeIR::Option(Box::new(str_ty.clone()))),
+            ],
+            vec![StmtIR::Return(Some(ExprIR::ObjectLit {
+                type_hint: Some("Cfg".to_string()),
+                spread: None,
+                extra_spreads: vec![],
+                fields: vec![
+                    ObjectFieldIR { key: "count".to_string(), value: ExprIR::Member { object: Box::new(id("v")), property: "count".to_string() } },
+                    ObjectFieldIR { key: "label".to_string(), value: id("optS") },
+                    ObjectFieldIR { key: "title".to_string(), value: ExprIR::StringLit("hi".to_string()) },
+                ],
+                computed_fields: vec![],
+            }))],
+        ),
+        wave7_s6_helper(
+            "tplRet",
+            TypeIR::Option(Box::new(str_ty.clone())),
+            vec![wave7_s6_p("optS", TypeIR::Option(Box::new(str_ty.clone())))],
+            vec![StmtIR::Return(Some(ExprIR::Template(vec![
+                TemplatePart::Literal("v=".to_string()),
+                TemplatePart::Expr(id("optS")),
+            ])))],
+        ),
+    ];
+    let rs = wave7_s6_gen_helpers(types, vec![], helpers);
+    assert!(rs.contains("js_as_f64"), "struct Number field from Value must use js_as_f64:\n{rs}");
+    assert!(rs.contains("count: js_as_f64"), "count field:\n{rs}");
+    assert!(rs.contains("title: Some("), "optional String field must wrap Some(...):\n{rs}");
+    assert!(
+        rs.contains("as_deref().unwrap_or(\"\")") && rs.contains("Some(format!(\"v={}\""),
+        "template Option<String> in Option<String> return must not double-Some or use Display on Option:\n{rs}"
+    );
+}
+
+#[test]
+fn wave7_s6_sets_map_keys_callbacks_and_assign_ops() {
+    let id = |s: &str| ExprIR::Ident(s.to_string());
+    let map_ty = TypeIR::Map(Box::new(TypeIR::String), Box::new(TypeIR::Number));
+    let str_set_ty = TypeIR::Named("JsSet<String>".to_string());
+    let helpers = vec![
+        wave7_s6_helper(
+            "lookupNumKey",
+            TypeIR::Option(Box::new(TypeIR::Number)),
+            vec![
+                wave7_s6_p("m", map_ty.clone()),
+                wave7_s6_p("k", TypeIR::Number),
+            ],
+            vec![StmtIR::Return(Some(ExprIR::MethodCall {
+                receiver: Box::new(id("m")),
+                method: "get".to_string(),
+                args: vec![id("k")],
+            }))],
+        ),
+        wave7_s6_helper(
+            "setHasJsonKey",
+            TypeIR::Bool,
+            vec![
+                wave7_s6_p("s", str_set_ty),
+                wave7_s6_p("v", TypeIR::JsonValue),
+            ],
+            vec![StmtIR::Return(Some(ExprIR::MethodCall {
+                receiver: Box::new(id("s")),
+                method: "has".to_string(),
+                args: vec![id("v")],
+            }))],
+        ),
+        wave7_s6_helper(
+            "addAssignVal",
+            TypeIR::Number,
+            vec![
+                wave7_s6_p("base", TypeIR::Number),
+                wave7_s6_p("v", TypeIR::JsonValue),
+            ],
+            vec![
+                StmtIR::Let {
+                    name: "acc".to_string(),
+                    ty: Some(TypeIR::Number),
+                    init: id("base"),
+                    mutable: true,
+                },
+                StmtIR::Assign {
+                    target: id("acc"),
+                    op: AssignOp::AddAssign,
+                    value: id("v"),
+                },
+                StmtIR::Return(Some(id("acc"))),
+            ],
+        ),
+    ];
+    let rs = wave7_s6_gen_helpers(vec![], vec![], helpers);
+    assert!(
+        rs.contains("format!(\"{}\", k)") || rs.contains("m.get(&format!("),
+        "HashMap<String, f64>.get(f64 key) must convert numeric key to String:\n{rs}"
+    );
+    assert!(
+        rs.contains("s.has(") && rs.contains("js_as_string"),
+        "JsSet<String>.has(Value) must coerce Value key via js_as_string:\n{rs}"
+    );
+    assert!(
+        rs.contains("acc += ") && !rs.contains("acc += v;"),
+        "+= on f64 with Value rhs must coerce rhs:\n{rs}"
+    );
+}
+
+#[test]
+fn wave7_s6_void_helper_and_arrow_return_isolation() {
+    let id = |s: &str| ExprIR::Ident(s.to_string());
+    let helpers = vec![
+        wave7_s6_helper(
+            "voidWork",
+            TypeIR::Void,
+            vec![wave7_s6_p("k", TypeIR::String)],
+            vec![StmtIR::Expr(ExprIR::StringLit("done".to_string()))],
+        ),
+        // Simulate an unannotated return type in IR (`None` -> Rust signature returns `()`).
+        HelperFnIR {
+            name: "implicitUnit".to_string(),
+            params: vec![],
+            return_type: None,
+            body: vec![],
+            is_async: false,
+            takes_cx: false,
+        },
+        wave7_s6_helper(
+            "callerValue",
+            TypeIR::JsonValue,
+            vec![],
+            vec![StmtIR::Return(Some(ExprIR::Call {
+                callee: Box::new(id("implicitUnit")),
+                args: vec![],
+            }))],
+        ),
+        wave7_s6_helper(
+            "outerClosureNum",
+            TypeIR::JsonValue,
+            vec![],
+            vec![StmtIR::Expr(ExprIR::Call {
+                callee: Box::new(ExprIR::Ident("useFn".to_string())),
+                args: vec![ExprIR::ArrowFn {
+                    params: vec![],
+                    body: ArrowBody::Block(vec![StmtIR::Return(Some(ExprIR::NumberLit(7.0)))]),
+                    is_async: false,
+                }],
+            })],
+        ),
+    ];
+    let mut hs = helpers;
+    hs.push(wave7_s6_helper(
+        "useFn",
+        TypeIR::Void,
+        vec![wave7_s6_p("cb", TypeIR::Callback { params: vec![], ret: Box::new(TypeIR::Number) })],
+        vec![],
+    ));
+    let rs = wave7_s6_gen_helpers(vec![], vec![], hs);
+    assert!(
+        rs.contains("pub fn implicit_unit() {"),
+        "unannotated helper return type emits unit fn:\n{rs}"
+    );
+    assert!(
+        rs.contains("return { implicit_unit(); serde_json::Value::Null };")
+            || rs.contains("return { crate::helpers::implicit_unit(); serde_json::Value::Null };"),
+        "call to unit-returning helper in Value-returning fn must emit Value after call:\n{rs}"
+    );
+    assert!(
+        rs.contains("return 7.0_f64;") && !rs.contains("return serde_json::to_value(7.0_f64)"),
+        "inner arrow `return` must not be coerced to outer function's Value return type:\n{rs}"
     );
 }

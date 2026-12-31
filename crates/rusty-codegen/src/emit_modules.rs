@@ -1039,6 +1039,15 @@ fn emit_single_module(
         type_paths: HashMap::new(),
     };
 
+    // Seed cross-module type aliases so `resolve_alias` can resolve parameter/field alias targets.
+    for m in index.by_source.values() {
+        for td in &m.types {
+            if let TypeDef::Alias { name, target, .. } = td {
+                ctx.type_aliases.entry(name.clone()).or_insert_with(|| target.clone());
+            }
+        }
+    }
+
     // Priority 1: unambiguous globally exported symbols from other modules (qualified paths).
     for (name, sym) in &index.unambiguous_types {
         if sym.module.source_path == module.source_path {
