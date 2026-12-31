@@ -2281,7 +2281,7 @@ impl DepthTexture {
 }
 
 /// Offscreen render target matching `THREE.WebGLRenderTarget`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct WebGLRenderTarget {
     pub id: f64,
     pub width: f64,

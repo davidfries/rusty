@@ -9,7 +9,7 @@
 //! `rusty check` emits `RUSTY_BROWSER_API` warnings for any browser-only API usage.
 
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::ops::{Index, IndexMut};
@@ -292,7 +292,7 @@ impl ArrayBuffer {
 }
 
 /// Binary view over an [`ArrayBuffer`] mirroring JavaScript's `DataView`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DataView {
     buffer: ArrayBuffer,
 }
@@ -619,48 +619,119 @@ fn parse_iso_timestamp_ms(s: &str) -> Option<f64> {
     Some((secs as f64) * 1000.0)
 }
 
-/// Pure-Rust `Set<T>` polyfill supporting `.has()`, `.add()`, `.delete()`, and `.size()`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct JsSet<T: Eq + Hash>(pub HashSet<T>);
+/// JavaScript `Set<T>` polyfill backed by a deduplicating `Vec` and serialized transparently as a JSON array.
+///
+/// Backing with `Vec` avoids `Eq`/`Hash` bounds on the element type (which `f64` and callback handles
+/// do not implement) and supports `.iter()` / iteration / `Extend` / `FromIterator` directly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JsSet<T>(pub Vec<T>);
 
-impl<T: Eq + Hash> JsSet<T> {
-    pub fn new(iter: impl IntoIterator<Item = T>) -> Self {
-        Self(iter.into_iter().collect())
+impl<T> Default for JsSet<T> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
+}
 
+impl<T> JsSet<T> {
     pub fn empty() -> Self {
-        Self(HashSet::new())
-    }
-
-    pub fn has<Q>(&self, val: &Q) -> bool
-    where
-        T: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.0.contains(val)
-    }
-
-    pub fn add(&mut self, val: T) -> bool {
-        self.0.insert(val)
-    }
-
-    pub fn delete<Q>(&mut self, val: &Q) -> bool
-    where
-        T: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.0.remove(val)
+        Self(Vec::new())
     }
 
     pub fn size(&self) -> f64 {
         self.0.len() as f64
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }
 
-    pub fn iter(&self) -> std::collections::hash_set::Iter<'_, T> {
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+
+    pub fn to_vec(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.0.clone()
+    }
+}
+
+impl<T: PartialEq> JsSet<T> {
+    pub fn new(iter: impl IntoIterator<Item = T>) -> Self {
+        let mut out = Self::empty();
+        out.extend(iter);
+        out
+    }
+
+    pub fn has<Q>(&self, val: &Q) -> bool
+    where
+        T: Borrow<Q>,
+        Q: PartialEq + ?Sized,
+    {
+        self.0.iter().any(|item| item.borrow() == val)
+    }
+
+    pub fn add(&mut self, val: T) -> bool {
+        if self.0.contains(&val) {
+            false
+        } else {
+            self.0.push(val);
+            true
+        }
+    }
+
+    pub fn delete<Q>(&mut self, val: &Q) -> bool
+    where
+        T: Borrow<Q>,
+        Q: PartialEq + ?Sized,
+    {
+        if let Some(pos) = self.0.iter().position(|item| item.borrow() == val) {
+            self.0.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<T: PartialEq> FromIterator<T> for JsSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::new(iter)
+    }
+}
+
+impl<T: PartialEq> Extend<T> for JsSet<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for item in iter {
+            self.add(item);
+        }
+    }
+}
+
+impl<T> IntoIterator for JsSet<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a JsSet<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
     }
 }
@@ -712,7 +783,7 @@ fn blob_url_registry() -> &'static Mutex<HashMap<String, Blob>> {
 }
 
 /// In-memory `URL` parser and blob object-URL registry mirroring the Web `URL` API.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct JsUrl {
     pub href: String,
     pub protocol: String,
@@ -733,7 +804,7 @@ impl fmt::Display for JsUrl {
 }
 
 /// Pure-Rust `URLSearchParams` preserving insertion order and duplicate keys.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct URLSearchParams {
     entries: Vec<(String, String)>,
 }
@@ -2059,6 +2130,24 @@ pub struct AbortSignal {
     inner: Arc<Mutex<AbortSignalInner>>,
 }
 
+impl PartialEq for AbortSignal {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || self.aborted() == other.aborted()
+    }
+}
+
+impl Serialize for AbortSignal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
+}
+
+impl<'de> Deserialize<'de> for AbortSignal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self::default())
+    }
+}
+
 impl fmt::Debug for AbortSignal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let inner = self.inner.lock().expect("AbortSignal mutex poisoned");
@@ -2723,7 +2812,7 @@ pub fn js_intl() -> JsIntl {
 // ---------------------------------------------------------------------------
 
 /// Typed DOM `KeyboardEvent` bridge.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct KeyboardEvent {
     pub key: String,
     pub code: String,
@@ -2734,7 +2823,7 @@ pub struct KeyboardEvent {
 }
 
 /// Typed `Promise` chain stub returned by methods like `audio.play()`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct JsPromiseStub;
 
 impl JsPromiseStub {
@@ -3516,6 +3605,12 @@ impl fmt::Debug for JsWorker {
     }
 }
 
+impl PartialEq for JsWorker {
+    fn eq(&self, other: &Self) -> bool {
+        self.script_url == other.script_url && Arc::ptr_eq(&self.terminated, &other.terminated)
+    }
+}
+
 impl JsWorker {
     pub fn new(script_url: impl Into<String>) -> Self {
         Self {
@@ -3541,7 +3636,7 @@ impl JsWorker {
 }
 
 /// Typed `HTMLImageElement` (`Image`) bridge.
-#[derive(Clone, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct HTMLImageElement {
     pub src: String,
     pub width: f64,
@@ -3675,6 +3770,24 @@ pub struct DomEvent {
     pub delta_z: f64,
     pub pointer_id: f64,
     pub pointer_type: String,
+}
+
+impl PartialEq for DomEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+            && self.checked == other.checked
+            && self.key == other.key
+            && self.code == other.code
+            && self.client_x == other.client_x
+            && self.client_y == other.client_y
+            && self.button == other.button
+            && self.buttons == other.buttons
+            && self.shift_key == other.shift_key
+            && self.ctrl_key == other.ctrl_key
+            && self.alt_key == other.alt_key
+            && self.meta_key == other.meta_key
+            && self.pointer_id == other.pointer_id
+    }
 }
 
 impl DomEvent {
@@ -4013,6 +4126,12 @@ pub fn js_import_meta() -> JsImportMeta {
 #[derive(Clone, Default)]
 pub struct JsEventTarget {
     listeners: Arc<Mutex<HashMap<String, Vec<SimpleListener>>>>,
+}
+
+impl PartialEq for JsEventTarget {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.listeners, &other.listeners)
+    }
 }
 
 impl fmt::Debug for JsEventTarget {

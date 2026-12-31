@@ -138,7 +138,7 @@ pub fn js_typeof<T: 'static>(val: &T) -> String {
 }
 
 /// Lightweight JavaScript-compatible error type carrying a message string.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct JsError {
     pub message: String,
 }

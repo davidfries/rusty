@@ -1051,13 +1051,18 @@ fn emits_types_props_and_constants_accurately() {
     assert!(types.contains("#[serde(rename = \"type\", default)]"));
     assert!(types.contains("pub type_: Option<String>,"));
 
-    // Callback props struct must derive Clone only and never Serialize/Deserialize.
+    // Callback-typed fields do not block Clone/Default on structs; callback fields skip serde.
     let props_idx = types
         .find("pub struct TodoItemProps {")
         .expect("TodoItemProps present");
-    let props_header = &types[props_idx.saturating_sub(25)..props_idx];
-    assert!(props_header.contains("#[derive(Clone)]"));
-    assert!(!props_header.contains("Serialize"));
+    let derive_line = types[..props_idx]
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("#[derive("))
+        .expect("derive attribute above TodoItemProps");
+    assert!(derive_line.contains("Clone"), "got {derive_line}");
+    assert!(derive_line.contains("Default"), "got {derive_line}");
+    assert!(types.contains("#[serde(skip)]\n    pub on_toggle: Callback<f64>,"));
     assert!(types.contains("pub on_toggle: Callback<f64>,"));
     // No duplicate emission of TodoItemProps.
     assert_eq!(types.matches("pub struct TodoItemProps").count(), 1);
@@ -6018,12 +6023,25 @@ fn lucide_icons_zustand_tsl_dom_types_and_const_index_assign() {
         "expected DragEvent -> ():\n{main_rs}"
     );
     assert!(
-        main_rs.contains("#[derive(Clone)]\npub struct UiHolder {"),
-        "expected struct with HTMLElement to derive Clone only (no Serialize/Deserialize):\n{main_rs}"
+        main_rs.contains("pub el: HTMLElement,")
+            && main_rs.contains("#[serde(skip)]\n    pub el: HTMLElement,"),
+        "expected HTMLElement field to be skipped for serde:\n{main_rs}"
     );
     assert!(
-        !main_rs.contains("use serde::{Deserialize, Serialize};"),
-        "expected no unused serde import:\n{main_rs}"
+        main_rs.contains("pub struct UiHolder {") && {
+            let idx = main_rs.find("pub struct UiHolder {").unwrap();
+            let derive_line = main_rs[..idx]
+                .lines()
+                .rev()
+                .find(|l| l.starts_with("#[derive("))
+                .unwrap_or("");
+            derive_line.contains("Clone") && derive_line.contains("Default")
+        },
+        "expected struct with HTMLElement to derive Clone and Default:\n{main_rs}"
+    );
+    assert!(
+        main_rs.contains("#[allow(unused_imports)]\nuse serde::{Deserialize, Serialize};"),
+        "expected serde import guarded with allow(unused_imports):\n{main_rs}"
     );
     assert!(
         main_rs.contains("let icon: String = \"Search\".to_string();"),
@@ -6613,9 +6631,16 @@ fn wave4_slice3_event_binding_callbacks_type_paths_mutable_consts_and_expr_fixes
     let main_rs = find_file(&proj, "src/modules/main.rs");
 
     assert!(
-        types_lib_rs.contains("#[derive(Clone)]\npub struct Formatter {")
-            && types_lib_rs.contains("pub fmt: Callback<f64, String>,"),
-        "expected Callback<f64, String> struct deriving Clone:\n{types_lib_rs}"
+        types_lib_rs.contains("#[serde(skip)]\n    pub fmt: Callback<f64, String>,")
+            && {
+                let idx = types_lib_rs.find("pub struct Formatter {").unwrap();
+                types_lib_rs[..idx]
+                    .lines()
+                    .rev()
+                    .find(|l| l.starts_with("#[derive("))
+                    .is_some_and(|l| l.contains("Clone") && l.contains("Default"))
+            },
+        "expected Callback<f64, String> struct deriving Clone/Default with skipped callback serde:\n{types_lib_rs}"
     );
     assert!(
         main_rs.contains("let mut e = DomEvent::default(); e.current_target.select();"),
@@ -8189,8 +8214,12 @@ fn wave6_coerce_emitted_return_args_conditional_and_let() {
             && helpers_rs.contains(
                 "let li: Item = serde_json::from_value::<Item>(v.clone()).unwrap_or_default();"
             )
-            && helpers_rs.contains("let ln: TslNode = v.clone();")
-            && helpers_rs.contains("let lv_node: serde_json::Value = node.clone();")
+            && helpers_rs.contains(
+                "let ln: TslNode = serde_json::from_value::<TslNode>(v.clone()).unwrap_or_default();"
+            )
+            && helpers_rs.contains(
+                "let lv_node: serde_json::Value = serde_json::to_value(node.clone()).unwrap_or(serde_json::Value::Null);"
+            )
             && helpers_rs.contains(
                 "let lc: Callback<String> = Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); });"
             )
@@ -8211,7 +8240,7 @@ fn wave6_coerce_emitted_return_args_conditional_and_let() {
         helpers_rs.contains(
             "crate::helpers::take_all(js_as_string(&v.clone()), serde_json::to_value(s.clone()).unwrap_or(serde_json::Value::Null), v.clone().as_str().map(str::to_string), Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); }));"
         ) && helpers_rs.contains(
-            "crate::helpers::take_all(s.clone(), node.clone(), Some(s.clone()), Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); }));"
+            "crate::helpers::take_all(s.clone(), serde_json::to_value(node.clone()).unwrap_or(serde_json::Value::Null), Some(s.clone()), Callback::new(move |__a0: String| { crate::helpers::on_msg(__a0); }));"
         ),
         "{helpers_rs}"
     );

@@ -13,6 +13,549 @@ use crate::emit_expr::{
 };
 use crate::util::{const_fn_name, escape_rust_string, type_ident, var_ident};
 
+/// Which standard traits a generated struct field or type supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TraitSupport {
+    pub clone: bool,
+    pub debug: bool,
+    pub partial_eq: bool,
+    pub default: bool,
+    pub serialize: bool,
+    pub deserialize: bool,
+}
+
+impl TraitSupport {
+    const ALL: Self = Self {
+        clone: true,
+        debug: true,
+        partial_eq: true,
+        default: true,
+        serialize: true,
+        deserialize: true,
+    };
+    /// Types that are `Clone` and `Debug` only (classes, non-serializable handles).
+    const CLONE_DEBUG: Self = Self {
+        clone: true,
+        debug: true,
+        partial_eq: false,
+        default: false,
+        serialize: false,
+        deserialize: false,
+    };
+    /// Types that are `Clone`, `Debug`, `Default` only.
+    const CLONE_DEBUG_DEFAULT: Self = Self {
+        clone: true,
+        debug: true,
+        partial_eq: false,
+        default: true,
+        serialize: false,
+        deserialize: false,
+    };
+    /// Types that are `Clone`, `Debug`, `PartialEq`, `Default` (no serde).
+    const DATA_NO_SERDE: Self = Self {
+        clone: true,
+        debug: true,
+        partial_eq: true,
+        default: true,
+        serialize: false,
+        deserialize: false,
+    };
+
+    fn and(&mut self, other: Self) {
+        self.clone &= other.clone;
+        self.debug &= other.debug;
+        self.partial_eq &= other.partial_eq;
+        self.default &= other.default;
+        self.serialize &= other.serialize;
+        self.deserialize &= other.deserialize;
+    }
+}
+
+fn field_def_caps(
+    ty: &TypeIR,
+    optional: bool,
+    name: &str,
+    ctx: Option<&CodegenCtx>,
+    callback_types: &HashSet<String>,
+    visiting: &mut Vec<String>,
+) -> TraitSupport {
+    let mut caps = if name == "children" && is_react_node_type(ty) {
+        // Rendered as `Vec<VNode>` by the struct emitters.
+        TraitSupport {
+            clone: true,
+            debug: true,
+            partial_eq: false,
+            default: true,
+            serialize: false,
+            deserialize: false,
+        }
+    } else {
+        type_trait_support(ty, ctx, callback_types, visiting)
+    };
+    if optional || matches!(ty, TypeIR::Option(_)) {
+        caps.default = true;
+    }
+    caps
+}
+
+fn is_react_node_type(ty: &TypeIR) -> bool {
+    match ty {
+        TypeIR::Option(inner) => is_react_node_type(inner),
+        TypeIR::Named(n) => matches!(
+            n.strip_prefix("React.").unwrap_or(n.as_str()),
+            "ReactNode" | "JSX.Element" | "ReactElement"
+        ),
+        _ => false,
+    }
+}
+
+fn resolve_type_alias<'a>(ty: &'a TypeIR, ctx: Option<&'a CodegenCtx>) -> &'a TypeIR {
+    let Some(c) = ctx else { return ty };
+    let mut cur = ty;
+    for _ in 0..16 {
+        if let TypeIR::Named(name) = cur
+            && let Some(target) = c
+                .type_aliases
+                .get(name)
+                .or_else(|| c.type_aliases.get(&type_ident(name)))
+        {
+            cur = target;
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+fn map_key_eq_hash(ty: &TypeIR, ctx: Option<&CodegenCtx>) -> bool {
+    match resolve_type_alias(ty, ctx) {
+        TypeIR::String | TypeIR::Bool | TypeIR::Number | TypeIR::JsonValue | TypeIR::Any => true,
+        TypeIR::Named(n) => {
+            let stripped = n
+                .strip_prefix("React.")
+                .or_else(|| n.strip_prefix("THREE."))
+                .unwrap_or(n.as_str());
+            if let Some(c) = ctx {
+                c.enum_names.contains(n.as_str())
+                    || c.enum_names.contains(stripped)
+                    || c.enum_names.contains(&type_ident(stripped))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn inner_type_ir_from_name(inner: &str) -> TypeIR {
+    let t = inner.trim();
+    if t.contains('<') || t.contains(',') || t.contains(' ') {
+        return TypeIR::JsonValue;
+    }
+    match t {
+        "String" | "string" | "str" => TypeIR::String,
+        "f64" | "f32" | "number" | "Number" => TypeIR::Number,
+        "bool" | "boolean" => TypeIR::Bool,
+        "serde_json::Value" | "Value" | "JsonValue" | "Any" | "any" => TypeIR::JsonValue,
+        other => TypeIR::Named(other.to_string()),
+    }
+}
+
+/// Compute the set of standard traits supported by `ty` when used as a struct field type.
+pub(crate) fn type_trait_support(
+    ty: &TypeIR,
+    ctx: Option<&CodegenCtx>,
+    callback_types: &HashSet<String>,
+    visiting: &mut Vec<String>,
+) -> TraitSupport {
+    let resolved = resolve_type_alias(ty, ctx);
+    match resolved {
+        TypeIR::String
+        | TypeIR::Number
+        | TypeIR::Bool
+        | TypeIR::Void
+        | TypeIR::Null
+        | TypeIR::JsonValue
+        | TypeIR::Any => TraitSupport::ALL,
+        TypeIR::Array(inner) => {
+            let mut c = type_trait_support(inner, ctx, callback_types, visiting);
+            c.default = true;
+            c
+        }
+        TypeIR::Option(inner) => {
+            let mut c = type_trait_support(inner, ctx, callback_types, visiting);
+            c.default = true;
+            c
+        }
+        TypeIR::Tuple(items) => {
+            let mut out = TraitSupport::ALL;
+            for item in items {
+                let c = type_trait_support(item, ctx, callback_types, visiting);
+                out.and(c);
+            }
+            if items.len() > 12 {
+                out.default = false;
+            }
+            if items.len() > 16 {
+                out.serialize = false;
+                out.deserialize = false;
+            }
+            out
+        }
+        TypeIR::Map(k, v) => {
+            let kc = type_trait_support(k, ctx, callback_types, visiting);
+            let vc = type_trait_support(v, ctx, callback_types, visiting);
+            let mut out = TraitSupport::ALL;
+            out.and(kc);
+            out.and(vc);
+            out.default = true;
+            out.partial_eq &= map_key_eq_hash(k, ctx);
+            out
+        }
+        TypeIR::Callback { ret, .. } => {
+            let default = match ret.as_ref() {
+                TypeIR::Void | TypeIR::Null | TypeIR::Any => true,
+                other => type_trait_support(other, ctx, callback_types, visiting).default,
+            };
+            TraitSupport {
+                clone: true,
+                debug: true,
+                partial_eq: true,
+                default,
+                serialize: false,
+                deserialize: false,
+            }
+        }
+        TypeIR::InlineStruct(fields) => {
+            let key = format!("inline:{}", inline_struct_name(fields));
+            if visiting.contains(&key) {
+                return TraitSupport::ALL;
+            }
+            visiting.push(key);
+            let mut field_caps = Vec::with_capacity(fields.len());
+            for f in fields {
+                field_caps.push(field_def_caps(
+                    &f.ty,
+                    f.optional,
+                    &f.name,
+                    ctx,
+                    callback_types,
+                    visiting,
+                ));
+            }
+            visiting.pop();
+            combine_struct_fields_caps(&field_caps)
+        }
+        TypeIR::Named(name) => {
+            type_trait_support_named(name, ctx, callback_types, visiting)
+        }
+    }
+}
+
+fn type_trait_support_named(
+    name: &str,
+    ctx: Option<&CodegenCtx>,
+    callback_types: &HashSet<String>,
+    visiting: &mut Vec<String>,
+) -> TraitSupport {
+    let is_three = name.starts_with("THREE.");
+    let stripped = name
+        .strip_prefix("React.")
+        .or_else(|| name.strip_prefix("THREE."))
+        .unwrap_or(name);
+
+    if !is_three && is_dom_event_type_name(stripped) {
+        return match stripped {
+            "KeyboardEvent" => TraitSupport::ALL,
+            "PointerEvent" | "MouseEvent" | "TouchEvent" | "WheelEvent" | "FocusEvent"
+            | "SyntheticEvent" => {
+                // DomEvent
+                TraitSupport {
+                    serialize: false,
+                    deserialize: false,
+                    ..TraitSupport::DATA_NO_SERDE
+                }
+            }
+            _ => TraitSupport::ALL, // mapped to `()`
+        };
+    }
+
+    let builtin_rust = type_ir_to_rust_impl(&TypeIR::Named(name.to_string()), ctx);
+    if let Some(caps) = builtin_rust_trait_support(&builtin_rust) {
+        return caps;
+    }
+    if let Some(inner) = builtin_rust
+        .strip_prefix("JsSet<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        let inner_ty = inner_type_ir_from_name(inner);
+        let inner_caps = type_trait_support(&inner_ty, ctx, callback_types, visiting);
+        return TraitSupport {
+            clone: inner_caps.clone,
+            debug: inner_caps.debug,
+            partial_eq: inner_caps.partial_eq,
+            default: true,
+            serialize: inner_caps.serialize,
+            deserialize: inner_caps.deserialize,
+        };
+    }
+    if let Some(inner) = builtin_rust
+        .strip_prefix("RefHandle<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        let inner_ty = inner_type_ir_from_name(inner);
+        let inner_default = type_trait_support(&inner_ty, ctx, callback_types, visiting).default;
+        return TraitSupport {
+            clone: true,
+            debug: true,
+            partial_eq: true,
+            default: inner_default,
+            serialize: false,
+            deserialize: false,
+        };
+    }
+    if stripped == "JsSet" {
+        return TraitSupport::ALL; // JsSet<serde_json::Value>
+    }
+
+    if let Some(c) = ctx {
+        if c.enum_names.contains(name)
+            || c.enum_names.contains(stripped)
+            || c.enum_names.contains(&type_ident(stripped))
+        {
+            return TraitSupport::ALL;
+        }
+        if c.class_names.contains(name)
+            || c.class_names.contains(stripped)
+            || c.class_names.contains(&type_ident(stripped))
+        {
+            return TraitSupport {
+                clone: true,
+                debug: false,
+                partial_eq: false,
+                default: false,
+                serialize: false,
+                deserialize: false,
+            };
+        }
+
+        let lookup_keys = [
+            name.to_string(),
+            stripped.to_string(),
+            type_ident(stripped),
+            type_ident(name),
+        ];
+        for key in lookup_keys {
+            if let Some(fields) = c.struct_fields.get(&key) {
+                let vkey = format!("struct:{key}");
+                if visiting.contains(&vkey) {
+                    return TraitSupport::ALL;
+                }
+                visiting.push(vkey);
+                let field_caps: Vec<TraitSupport> = fields
+                    .iter()
+                    .map(|f| {
+                        field_def_caps(
+                            &f.ty,
+                            f.optional,
+                            &f.js_name,
+                            Some(c),
+                            callback_types,
+                            visiting,
+                        )
+                    })
+                    .collect();
+                visiting.pop();
+                return combine_struct_fields_caps(&field_caps);
+            }
+        }
+    }
+
+    if is_non_serializable_type_name(stripped) {
+        return TraitSupport::CLONE_DEBUG;
+    }
+    if callback_types.contains(name)
+        || callback_types.contains(stripped)
+        || callback_types.contains(&type_ident(stripped))
+    {
+        return TraitSupport {
+            clone: true,
+            debug: true,
+            default: false,
+            partial_eq: false,
+            serialize: false,
+            deserialize: false,
+        };
+    }
+
+    // Unknown named types: most generated structs implement Clone and Debug; stay conservative
+    // on Default/PartialEq/serde so we never emit a failing derive on the parent struct.
+    TraitSupport {
+        clone: true,
+        debug: true,
+        default: false,
+        partial_eq: false,
+        serialize: false,
+        deserialize: false,
+    }
+}
+
+/// Exact trait support for built-in runtime Rust type names emitted by `type_ir_to_rust`.
+fn builtin_rust_trait_support(rust_ty: &str) -> Option<TraitSupport> {
+    let c = match rust_ty {
+        "String" | "serde_json::Value" | "()" | "Vec<serde_json::Value>"
+        | "HashMap<String, serde_json::Value>" | "IUniform" | "Promise" | "JsPromiseStub"
+        | "KeyboardEvent" | "JsError" | "JsDate" | "Float32Array" | "Uint8Array" | "Blob"
+        | "File" | "ErrorInfo" | "MediaQueryList" | "URLSearchParams" | "JsUrl" | "AbortSignal"
+        | "NativeStyle" | "WebGLBuffer" | "WebGLFramebuffer" | "WebGLProgram" | "WebGLQuery"
+        | "WebGLRenderbuffer" | "WebGLSampler" | "WebGLShader" | "WebGLSync" | "WebGLTexture"
+        | "WebGLTransformFeedback" | "WebGLUniformLocation" | "WebGLVertexArrayObject"
+        | "ZodError" | "TslNode" | "UniformNode" | "TextureNode" | "Texture3DNode"
+        | "ShaderNodeObject" => TraitSupport::ALL,
+
+        "DomEvent" | "JsWorker" | "HTMLImageElement" | "JsEventTarget" | "ZodIssueCode" => {
+            TraitSupport {
+                serialize: false,
+                deserialize: false,
+                ..TraitSupport::DATA_NO_SERDE
+            }
+        }
+
+        "ArrayBuffer" | "DataView" | "TextDecoder" | "TextEncoder" | "HTMLCanvasElement"
+        | "HTMLElement" | "HTMLAudioElement" | "HTMLInputElement" | "Response" | "Window"
+        | "Path2D" | "AbortController" | "WebSocket" | "ResizeObserver" | "CanvasRenderingContext2D"
+        | "AudioContext" | "AudioBuffer" | "AnalyserNode" | "GainNode" | "MediaStream"
+        | "MediaStreamAudioSourceNode" | "MediaStreamTrack" | "FontFace" | "FontFaceSet"
+        | "JsDocument" | "CSSStyleDeclaration" | "ZustandStore" | "Zod" | "ZodCoerce"
+        | "JsCss" | "JsWebAssembly" | "ThreeDataUtils" | "ThreeNamespace" | "GPU" => {
+            TraitSupport::CLONE_DEBUG_DEFAULT
+        }
+
+        "Vector2" | "Vector3" | "Vector4" | "Euler" | "Quaternion" | "Matrix3" | "Matrix4"
+        | "Box3" | "Sphere" | "Ray" | "Plane" | "Frustum" | "Raycaster" | "ThreeColor"
+        | "Clock" | "BufferGeometry" | "Texture" | "Material" | "Object3D" | "Scene"
+        | "WebGLRenderTarget" | "Camera" | "WebGL2RenderingContext" | "DOMRect" => {
+            TraitSupport::DATA_NO_SERDE
+        }
+
+        "PerspectiveCamera" | "OrthographicCamera" | "BufferAttribute" | "JsRegExp" => {
+            TraitSupport {
+                default: false,
+                ..TraitSupport::DATA_NO_SERDE
+            }
+        }
+
+        "WebGLRenderer" => TraitSupport {
+            partial_eq: false,
+            serialize: false,
+            deserialize: false,
+            ..TraitSupport::DATA_NO_SERDE
+        },
+
+        "ZodSchema" => TraitSupport {
+            partial_eq: false,
+            serialize: true,
+            deserialize: true,
+            default: true,
+            clone: true,
+            debug: true,
+        },
+
+        "ZodIssue" | "ZodSafeParseResult" => TraitSupport {
+            default: false,
+            ..TraitSupport::ALL
+        },
+
+        "VNode" => TraitSupport {
+            clone: true,
+            debug: true,
+            partial_eq: false,
+            default: true,
+            serialize: false,
+            deserialize: false,
+        },
+
+        "IntlDateTimeFormat" | "IntlNumberFormat" | "ZustandSet" | "ZustandGet"
+        | "GPUAdapter" | "GPUDevice" | "GPUQueue" | "GPUBuffer" | "GPUTexture"
+        | "GPUTextureView" | "GPUSampler" | "GPUShaderModule" | "GPUQuerySet"
+        | "GPUBindGroupLayout" | "GPUBindGroup" | "GPUPipelineLayout" | "GPURenderPipeline"
+        | "GPUComputePipeline" | "GPURenderBundle" | "GPURenderBundleEncoder"
+        | "GPUCommandEncoder" | "GPUCommandBuffer" | "GPURenderPassEncoder"
+        | "GPUComputePassEncoder" | "GPUCanvasContext" => TraitSupport::CLONE_DEBUG,
+
+        "GPUBufferUsage" | "GPUTextureUsage" | "GPUShaderStage" | "GPUMapMode"
+        | "GPUColorWrite" | "GpuEngine" => TraitSupport {
+            clone: false,
+            debug: false,
+            partial_eq: false,
+            default: false,
+            serialize: false,
+            deserialize: false,
+        },
+
+        "HashMap<String, ZodSchema>" => TraitSupport {
+            partial_eq: false,
+            serialize: false,
+            deserialize: false,
+            ..TraitSupport::CLONE_DEBUG_DEFAULT
+        },
+
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// Combine per-field raw trait support into the capabilities of a generated struct that
+/// selectively derives traits and uses `#[serde(skip)]` on non-serde fields that implement `Default`.
+pub(crate) fn combine_struct_fields_caps(field_caps: &[TraitSupport]) -> TraitSupport {
+    let mut out = TraitSupport::ALL;
+    let mut can_serde = true;
+    for c in field_caps {
+        out.and(*c);
+        if !(c.serialize && c.deserialize) && !c.default {
+            can_serde = false;
+        }
+    }
+    out.serialize = can_serde;
+    out.deserialize = can_serde;
+    out
+}
+
+/// Return `true` if `ty` can be serialized to JSON (`serde::Serialize`).
+pub(crate) fn type_supports_serialize(ty: &TypeIR, ctx: &CodegenCtx) -> bool {
+    if matches!(resolve_type_alias(ty, Some(ctx)), TypeIR::Void) {
+        return false;
+    }
+    type_trait_support(ty, Some(ctx), &ctx.callback_types, &mut Vec::new()).serialize
+}
+
+/// Return `true` if `ty` supports `serde::Deserialize` and `Default` (for `from_value().unwrap_or_default()`).
+pub(crate) fn type_supports_deserialize_default(ty: &TypeIR, ctx: &CodegenCtx) -> bool {
+    if matches!(resolve_type_alias(ty, Some(ctx)), TypeIR::Void) {
+        return false;
+    }
+    let caps = type_trait_support(ty, Some(ctx), &ctx.callback_types, &mut Vec::new());
+    caps.deserialize && caps.default
+}
+
+/// Return `true` if a struct with these fields derives `Default` (consistent with `emit_struct_def`).
+pub(crate) fn struct_fields_support_default(
+    fields: &[crate::emit_expr::StructFieldInfo],
+    ctx: &CodegenCtx,
+) -> bool {
+    fields.iter().all(|f| {
+        field_def_caps(
+            &f.ty,
+            f.optional,
+            &f.js_name,
+            Some(ctx),
+            &ctx.callback_types,
+            &mut Vec::new(),
+        )
+        .default
+    })
+}
+
 /// Return `true` if a TS type name refers to a React/DOM event type.
 pub(crate) fn is_dom_event_type_name(name: &str) -> bool {
     let stripped = name.strip_prefix("React.").unwrap_or(name);
@@ -1029,6 +1572,36 @@ pub(crate) fn collect_inline_structs_from_module(
     }
 }
 
+/// Resolve a user-declared type that shares its name with a builtin (e.g. `Group`, `Line`, `Clock`,
+/// `Scene`, `Camera`, `Ray`) so user types take precedence over Three.js/DOM builtin type mappings.
+fn user_named_type_override(
+    stripped: &str,
+    name: &str,
+    ctx: Option<&CodegenCtx>,
+) -> Option<String> {
+    let c = ctx?;
+    if c.module_mode {
+        let path = c
+            .type_paths
+            .get(stripped)
+            .or_else(|| c.type_paths.get(name))
+            .or_else(|| c.type_paths.get(&type_ident(stripped)))?;
+        Some(path.clone())
+    } else if c.type_aliases.contains_key(stripped)
+        || c.type_aliases.contains_key(name)
+        || c.enum_names.contains(stripped)
+        || c.enum_names.contains(name)
+        || c.class_names.contains(stripped)
+        || c.class_names.contains(&type_ident(stripped))
+        || (c.struct_fields.contains_key(&type_ident(stripped))
+            && !is_builtin_runtime_type_name(stripped))
+    {
+        Some(type_ident(stripped))
+    } else {
+        None
+    }
+}
+
 /// Convert a [`TypeIR`] into its Rust type syntax without module-level path qualification.
 pub fn type_ir_to_rust(ty: &TypeIR) -> String {
     type_ir_to_rust_impl(ty, None)
@@ -1088,6 +1661,10 @@ fn type_ir_to_rust_impl(ty: &TypeIR, ctx: Option<&CodegenCtx>) -> String {
                     | "SyntheticEvent" => "DomEvent".to_string(),
                     _ => "()".to_string(),
                 }
+            } else if !is_three
+                && let Some(user_ty) = user_named_type_override(stripped, name, ctx)
+            {
+                user_ty
             } else {
                 match stripped {
                     "ReactPointerEvent" => "DomEvent".to_string(),
@@ -1407,6 +1984,7 @@ fn type_ir_to_rust_impl(ty: &TypeIR, ctx: Option<&CodegenCtx>) -> String {
                     {
                         "HTMLElement".to_string()
                     }
+                    "JsSet" => "JsSet<serde_json::Value>".to_string(),
                     other if other.starts_with("JsSet<") => other.to_string(),
                     _ => {
                         if let Some(ctx) = ctx
@@ -1544,18 +2122,6 @@ pub(crate) fn is_non_serializable_type_name(stripped: &str) -> bool {
             | "ReactElement"
             | "WebGL2RenderingContext"
             | "WebGLRenderingContext"
-            | "WebGLBuffer"
-            | "WebGLFramebuffer"
-            | "WebGLProgram"
-            | "WebGLQuery"
-            | "WebGLRenderbuffer"
-            | "WebGLSampler"
-            | "WebGLShader"
-            | "WebGLSync"
-            | "WebGLTexture"
-            | "WebGLTransformFeedback"
-            | "WebGLUniformLocation"
-            | "WebGLVertexArrayObject"
             | "GPU"
             | "GPUAdapter"
             | "GPUBindGroup"
@@ -1648,7 +2214,6 @@ pub(crate) fn is_non_serializable_type_name(stripped: &str) -> bool {
             | "CanvasRenderingContext2D"
             | "Path2D"
             | "AbortController"
-            | "AbortSignal"
             | "ResizeObserver"
             | "AudioContext"
             | "AudioBuffer"
@@ -1665,8 +2230,6 @@ pub(crate) fn is_non_serializable_type_name(stripped: &str) -> bool {
             | "EventTarget"
             | "FontFace"
             | "FontFaceSet"
-            | "Blob"
-            | "File"
             | "ArrayBuffer"
             | "DataView"
             | "TextDecoder"
@@ -1746,7 +2309,6 @@ pub(crate) fn is_non_serializable_type_name(stripped: &str) -> bool {
             | "WheelEvent"
             | "FocusEvent"
             | "SyntheticEvent"
-            | "Promise"
             | "WebSocket"
             | "Window"
             | "JsCss"
@@ -1770,12 +2332,10 @@ pub(crate) fn emit_type_def(
             let rust_type_name = type_ident(name);
             let has_children = props_with_children.contains(&rust_type_name)
                 && !fields.iter().any(|f| f.name == "children");
-            let has_cb =
-                ctx.callback_types.contains(name) || props_with_children.contains(&rust_type_name);
             let code = emit_struct_def(
                 &rust_type_name,
                 fields,
-                has_cb,
+                &ctx.callback_types,
                 has_children,
                 &ctx.boxed_fields,
                 Some(ctx),
@@ -1822,12 +2382,9 @@ pub(crate) fn emit_props_struct(
             optional: p.optional,
         })
         .collect();
-    let has_cb = fields
-        .iter()
-        .any(|f| type_contains_callback(&f.ty, &ctx.callback_types));
     Some((
         props_name.clone(),
-        emit_props_struct_def(&props_name, &fields, has_cb, comp.has_children, ctx),
+        emit_props_struct_def(&props_name, &fields, comp.has_children, ctx),
     ))
 }
 
@@ -1864,21 +2421,20 @@ pub(crate) fn emit_inline_structs_only(
         return "// Shared inline structs (none required for this project).\n".to_string();
     }
     let mut sections = Vec::new();
-    let needs_serde = inline_structs.values().any(|fields| {
-        fields
-            .iter()
-            .all(|f| !type_contains_callback(&f.ty, callback_types))
-    });
-    let mut imports = vec!["use rusty_runtime::prelude::*;".to_string()];
-    if needs_serde {
-        imports.push("use serde::{Deserialize, Serialize};".to_string());
-    }
+    let imports = [
+        "use rusty_runtime::prelude::*;".to_string(),
+        "#[allow(unused_imports)]\nuse serde::{Deserialize, Serialize};".to_string(),
+    ];
     sections.push(imports.join("\n"));
     for (name, fields) in inline_structs {
-        let has_cb = fields
-            .iter()
-            .any(|f| type_contains_callback(&f.ty, callback_types));
-        sections.push(emit_struct_def(name, fields, has_cb, false, boxed_fields, None));
+        sections.push(emit_struct_def(
+            name,
+            fields,
+            callback_types,
+            false,
+            boxed_fields,
+            None,
+        ));
     }
     format!("{}\n", sections.join("\n\n"))
 }
@@ -1891,10 +2447,14 @@ pub(crate) fn emit_inline_struct_def(
     boxed_fields: &HashSet<(String, String)>,
     ctx: &CodegenCtx,
 ) -> String {
-    let has_cb = fields
-        .iter()
-        .any(|f| type_contains_callback(&f.ty, callback_types));
-    emit_struct_def(name, fields, has_cb, false, boxed_fields, Some(ctx))
+    emit_struct_def(
+        name,
+        fields,
+        callback_types,
+        false,
+        boxed_fields,
+        Some(ctx),
+    )
 }
 
 /// Return `true` if `ty` can be referenced directly from `src/types.rs` without importing any
@@ -2237,29 +2797,10 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
     let mut emitted_names: HashSet<String> = HashSet::new();
 
     let inline_structs = collect_inline_structs(app);
-    let mut needs_serde = inline_structs.values().any(|fields| {
-        fields
-            .iter()
-            .all(|f| !type_contains_callback(&f.ty, &ctx.callback_types))
-    });
-    for td in &app.types {
-        match td {
-            TypeDef::Struct { name, .. } => {
-                if !ctx.callback_types.contains(name) {
-                    needs_serde = true;
-                }
-            }
-            TypeDef::Enum { .. } => {
-                needs_serde = true;
-            }
-            TypeDef::Alias { .. } => {}
-        }
-    }
-
-    let mut imports = vec!["use rusty_runtime::prelude::*;".to_string()];
-    if needs_serde {
-        imports.push("use serde::{Deserialize, Serialize};".to_string());
-    }
+    let imports = [
+        "use rusty_runtime::prelude::*;".to_string(),
+        "#[allow(unused_imports)]\nuse serde::{Deserialize, Serialize};".to_string(),
+    ];
     sections.push(imports.join("\n"));
 
     let props_with_children: HashSet<String> = app
@@ -2278,13 +2819,10 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
     // Emit hoisted structs for inline TypeScript object types (`{ a: T, b: U }`).
     for (name, fields) in &inline_structs {
         if emitted_names.insert(name.clone()) {
-            let has_cb = fields
-                .iter()
-                .any(|f| type_contains_callback(&f.ty, &ctx.callback_types));
             sections.push(emit_struct_def(
                 name,
                 fields,
-                has_cb,
+                &ctx.callback_types,
                 false,
                 &ctx.boxed_fields,
                 Some(ctx),
@@ -2686,39 +3224,96 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
 
     impl_lines.push("}".to_string());
     out.push(impl_lines.join("\n"));
+
+    // Provide `Default` for classes whose constructor arguments can all be default-constructed.
+    let ctor_defaults: Option<Vec<&'static str>> = cls
+        .constructor_params
+        .iter()
+        .map(|p| {
+            let ty = p.ty.as_ref().unwrap_or(&TypeIR::Any);
+            if type_trait_support(ty, Some(ctx), &ctx.callback_types, &mut Vec::new()).default {
+                Some("Default::default()")
+            } else {
+                None
+            }
+        })
+        .collect();
+    if let Some(default_args) = ctor_defaults {
+        out.push(format!(
+            "impl Default for {class_name} {{\n    fn default() -> Self {{\n        Self::new({})\n    }}\n}}",
+            default_args.join(", ")
+        ));
+    }
+
     out.join("\n\n")
 }
 
 fn emit_struct_def(
     name: &str,
     fields: &[FieldDef],
-    has_callback: bool,
+    callback_types: &HashSet<String>,
     has_children: bool,
     boxed_fields: &HashSet<(String, String)>,
     ctx: Option<&CodegenCtx>,
 ) -> String {
     let mut lines = Vec::new();
-    if has_callback {
-        lines.push("#[derive(Clone)]".to_string());
-    } else {
-        lines.push(
-            "#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]".to_string(),
-        );
+    let field_caps: Vec<TraitSupport> = fields
+        .iter()
+        .map(|f| {
+            field_def_caps(
+                &f.ty,
+                f.optional,
+                &f.name,
+                ctx,
+                callback_types,
+                &mut Vec::new(),
+            )
+        })
+        .collect();
+    let mut caps = combine_struct_fields_caps(&field_caps);
+    if has_children {
+        // `pub children: Vec<VNode>` implements Clone/Debug/Default but not PartialEq.
+        caps.partial_eq = false;
     }
+    let mut derives = Vec::new();
+    if caps.debug {
+        derives.push("Debug");
+    }
+    if caps.clone {
+        derives.push("Clone");
+    }
+    if caps.partial_eq {
+        derives.push("PartialEq");
+    }
+    if caps.default {
+        derives.push("Default");
+    }
+    if caps.serialize {
+        derives.push("Serialize");
+    }
+    if caps.deserialize {
+        derives.push("Deserialize");
+    }
+    lines.push(format!("#[derive({})]", derives.join(", ")));
     lines.push(format!("pub struct {name} {{"));
-    for field in fields {
+    for (idx, field) in fields.iter().enumerate() {
         let rust_name = if field.rust_name.is_empty() {
             var_ident(&field.name)
         } else {
             sanitize_rust_ident(&field.rust_name)
         };
-        if !has_callback {
+        if caps.serialize {
+            let fc = field_caps[idx];
             let mut attrs = Vec::new();
-            if rust_name != field.name {
-                attrs.push(format!("rename = \"{}\"", escape_rust_string(&field.name)));
-            }
-            if field.optional {
-                attrs.push("default".to_string());
+            if !(fc.serialize && fc.deserialize) {
+                attrs.push("skip".to_string());
+            } else {
+                if rust_name != field.name {
+                    attrs.push(format!("rename = \"{}\"", escape_rust_string(&field.name)));
+                }
+                if field.optional {
+                    attrs.push("default".to_string());
+                }
             }
             if !attrs.is_empty() {
                 lines.push(format!("    #[serde({})]", attrs.join(", ")));
@@ -2759,18 +3354,41 @@ fn emit_struct_def(
 fn emit_props_struct_def(
     name: &str,
     fields: &[FieldDef],
-    has_callback: bool,
     has_children: bool,
     ctx: &CodegenCtx,
 ) -> String {
     let mut lines = Vec::new();
-    if has_callback {
-        lines.push("#[derive(Clone)]".to_string());
-    } else if has_children {
-        lines.push("#[derive(Clone, Default)]".to_string());
-    } else {
-        lines.push("#[derive(Debug, Clone, PartialEq, Default)]".to_string());
+    let field_caps: Vec<TraitSupport> = fields
+        .iter()
+        .map(|f| {
+            field_def_caps(
+                &f.ty,
+                f.optional,
+                &f.name,
+                Some(ctx),
+                &ctx.callback_types,
+                &mut Vec::new(),
+            )
+        })
+        .collect();
+    let mut caps = combine_struct_fields_caps(&field_caps);
+    if has_children {
+        caps.partial_eq = false;
     }
+    let mut derives = Vec::new();
+    if caps.debug {
+        derives.push("Debug");
+    }
+    if caps.clone {
+        derives.push("Clone");
+    }
+    if caps.partial_eq {
+        derives.push("PartialEq");
+    }
+    if caps.default {
+        derives.push("Default");
+    }
+    lines.push(format!("#[derive({})]", derives.join(", ")));
     lines.push(format!("pub struct {name} {{"));
     for field in fields {
         let rust_name = if field.rust_name.is_empty() {
@@ -2803,13 +3421,15 @@ fn emit_props_struct_def(
 fn emit_enum_def(name: &str, variants: &[String]) -> String {
     let mut lines = Vec::new();
     if variants.is_empty() {
-        lines.push("#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]".to_string());
+        lines.push(
+            "#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]".to_string(),
+        );
         lines.push(format!("pub enum {name} {{}}"));
         return lines.join("\n");
     }
 
     lines.push(
-        "#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]".to_string(),
+        "#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]".to_string(),
     );
     lines.push(format!("pub enum {name} {{"));
     for (idx, variant) in variants.iter().enumerate() {
@@ -3534,5 +4154,253 @@ fn scan_view_for_const_mutations(
         | ViewNodeIR::Text(_)
         | ViewNodeIR::Empty
         | ViewNodeIR::Outlet => {}
+    }
+}
+
+#[cfg(test)]
+mod slice5_tests {
+    use super::*;
+    use crate::emit_expr::StructFieldInfo;
+    use rusty_ir::ClassDefIR;
+
+    fn empty_ctx() -> CodegenCtx {
+        CodegenCtx {
+            struct_fields: HashMap::new(),
+            enum_names: HashSet::new(),
+            class_names: HashSet::new(),
+            class_super: HashMap::new(),
+            class_defs: HashMap::<String, ClassDefIR>::new(),
+            type_aliases: HashMap::new(),
+            callback_types: HashSet::new(),
+            boxed_fields: HashSet::new(),
+            external_icon_imports: HashMap::new(),
+            constants: HashMap::new(),
+            mutable_consts: HashMap::new(),
+            helpers: HashMap::new(),
+            helper_sigs: HashMap::new(),
+            class_ctor_params: HashMap::new(),
+            class_method_sigs: HashMap::new(),
+            custom_hooks: HashSet::new(),
+            contexts: HashMap::new(),
+            shaders: HashMap::new(),
+            has_css_rules: false,
+            component_sigs: HashMap::new(),
+            module_mode: true,
+            const_paths: HashMap::new(),
+            helper_paths: HashMap::new(),
+            context_paths: HashMap::new(),
+            component_paths: HashMap::new(),
+            type_paths: HashMap::new(),
+        }
+    }
+
+    fn fld(name: &str, ty: TypeIR) -> FieldDef {
+        FieldDef {
+            name: name.to_string(),
+            rust_name: var_ident(name),
+            ty,
+            optional: false,
+        }
+    }
+
+    fn derive_of(src: &str, struct_name: &str) -> String {
+        let idx = src
+            .find(&format!("pub struct {struct_name} {{"))
+            .unwrap_or_else(|| panic!("missing struct {struct_name} in:\n{src}"));
+        src[..idx]
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("#[derive("))
+            .unwrap_or_else(|| panic!("missing derive above {struct_name} in:\n{src}"))
+            .to_string()
+    }
+
+    #[test]
+    fn plain_jsset_webgl_and_enum_fields_derive_all_traits() {
+        let mut ctx = empty_ctx();
+        ctx.enum_names.insert("Mode".to_string());
+        ctx.callback_types.insert("ShouldNotPoison".to_string());
+        let fields = vec![
+            fld("name", TypeIR::String),
+            fld("count", TypeIR::Number),
+            fld("tags", TypeIR::Named("JsSet<String>".to_string())),
+            fld("nums", TypeIR::Named("JsSet<f64>".to_string())),
+            fld("prog", TypeIR::Named("WebGLProgram".to_string())),
+            fld("tex", TypeIR::Named("WebGLTexture".to_string())),
+            fld("mode", TypeIR::Named("Mode".to_string())),
+        ];
+        let cb_types = ctx.callback_types.clone();
+        let src = emit_struct_def("ShouldNotPoison", &fields, &cb_types, false, &ctx.boxed_fields, Some(&ctx));
+        let d = derive_of(&src, "ShouldNotPoison");
+        for t in ["Debug", "Clone", "PartialEq", "Default", "Serialize", "Deserialize"] {
+            assert!(d.contains(t), "expected {t} in {d}");
+        }
+        assert!(!src.contains("#[serde(skip)]"), "unexpected skip in:\n{src}");
+    }
+
+    #[test]
+    fn callback_fields_skip_serde_while_keeping_clone_debug_partial_eq_and_default() {
+        let ctx = empty_ctx();
+        let fields = vec![
+            fld("label", TypeIR::String),
+            FieldDef {
+                name: "onSelect".to_string(),
+                rust_name: "on_select".to_string(),
+                ty: TypeIR::Callback {
+                    params: vec![TypeIR::Number],
+                    ret: Box::new(TypeIR::Bool),
+                },
+                optional: false,
+            },
+            FieldDef {
+                name: "item".to_string(),
+                rust_name: "item".to_string(),
+                ty: TypeIR::Named("Object3D".to_string()),
+                optional: false,
+            },
+            FieldDef {
+                name: "ref".to_string(),
+                rust_name: "ref_".to_string(),
+                ty: TypeIR::Named("RefObject".to_string()),
+                optional: false,
+            },
+        ];
+        let cb_types: HashSet<String> = ["MyType".to_string()].into_iter().collect();
+        let src = emit_struct_def("MyType", &fields, &cb_types, false, &ctx.boxed_fields, Some(&ctx));
+        let d = derive_of(&src, "MyType");
+        for t in ["Debug", "Clone", "PartialEq", "Default", "Serialize", "Deserialize"] {
+            assert!(d.contains(t), "expected {t} in {d}");
+        }
+        assert_eq!(src.matches("#[serde(skip)]").count(), 3, "expected 3 skipped fields:\n{src}");
+        assert!(src.contains("pub on_select: Callback<f64, bool>"), "field kept in:\n{src}");
+    }
+
+    #[test]
+    fn non_default_non_serde_field_omits_default_and_serde_without_orphan_attrs() {
+        let ctx = empty_ctx();
+        let fields = vec![
+            fld("id", TypeIR::String),
+            FieldDef {
+                name: "make".to_string(),
+                rust_name: "make".to_string(),
+                ty: TypeIR::Callback {
+                    params: vec![],
+                    ret: Box::new(TypeIR::Named("UnknownNonDefault".to_string())),
+                },
+                optional: false,
+            },
+        ];
+        let src = emit_struct_def("Mixed", &fields, &HashSet::new(), false, &ctx.boxed_fields, Some(&ctx));
+        let d = derive_of(&src, "Mixed");
+        assert!(d.contains("Clone") && d.contains("Debug") && d.contains("PartialEq"), "got {d}");
+        assert!(!d.contains("Default"), "should omit Default: {d}");
+        assert!(!d.contains("Serialize") && !d.contains("Deserialize"), "should omit serde: {d}");
+        assert!(!src.contains("#[serde("), "no orphan serde attributes allowed: {src}");
+    }
+
+    #[test]
+    fn optional_non_serializable_field_defaults_to_none_and_is_skipped() {
+        let ctx = empty_ctx();
+        let fields = vec![FieldDef {
+            name: "cb".to_string(),
+            rust_name: "cb".to_string(),
+            ty: TypeIR::Callback {
+                params: vec![],
+                ret: Box::new(TypeIR::Named("UnknownNonDefault".to_string())),
+            },
+            optional: true,
+        }];
+        let src = emit_struct_def("OptCb", &fields, &HashSet::new(), false, &ctx.boxed_fields, Some(&ctx));
+        let d = derive_of(&src, "OptCb");
+        assert!(d.contains("Default"), "optional field makes Default derivable: {d}");
+        assert!(d.contains("Serialize") && d.contains("Deserialize"), "serde skip works on Option: {d}");
+        assert!(src.contains("#[serde(skip)]"), "got:\n{src}");
+    }
+
+    #[test]
+    fn cross_module_type_name_does_not_poison_struct_with_matching_name() {
+        let mut ctx = empty_ctx();
+        // Simulate another module's `Frame` struct having a callback field and polluting
+        // the global callback_types set, while this module's `Frame` fields are pure data.
+        ctx.callback_types.insert("Frame".to_string());
+        let fields = vec![fld("site", TypeIR::String), fld("number", TypeIR::Number)];
+        let src = emit_struct_def("Frame", &fields, &ctx.callback_types, false, &ctx.boxed_fields, Some(&ctx));
+        let d = derive_of(&src, "Frame");
+        assert!(d.contains("Default") && d.contains("Serialize") && d.contains("Deserialize"), "got {d}");
+
+        // And a second struct referencing `Frame` resolves fields via ctx.struct_fields.
+        let mut ctx2 = empty_ctx();
+        ctx2.callback_types.insert("Frame".to_string());
+        ctx2.struct_fields.insert(
+            "Frame".to_string(),
+            vec![StructFieldInfo {
+                js_name: "site".to_string(),
+                rust_name: "site".to_string(),
+                ty: TypeIR::String,
+                optional: false,
+            }],
+        );
+        let holder = vec![fld("frame", TypeIR::Named("Frame".to_string()))];
+        let src2 = emit_struct_def("Holder", &holder, &ctx2.callback_types, false, &ctx2.boxed_fields, Some(&ctx2));
+        let d2 = derive_of(&src2, "Holder");
+        assert!(d2.contains("Default") && d2.contains("Serialize"), "got {d2}");
+    }
+
+    #[test]
+    fn props_structs_with_children_and_callbacks_derive_clone_debug_default() {
+        let ctx = empty_ctx();
+        let fields = vec![FieldDef {
+            name: "onClick".to_string(),
+            rust_name: "on_click".to_string(),
+            ty: TypeIR::Callback {
+                params: vec![],
+                ret: Box::new(TypeIR::Callback {
+                    params: vec![],
+                    ret: Box::new(TypeIR::Void),
+                }),
+            },
+            optional: false,
+        }];
+        let src = emit_props_struct_def("ChildProps", &fields, true, &ctx);
+        let d = derive_of(&src, "ChildProps");
+        assert!(d.contains("Clone") && d.contains("Default") && d.contains("Debug"), "got {d}");
+        assert!(!d.contains("PartialEq"), "Vec<VNode> lacks PartialEq: {d}");
+        assert!(!src.contains("#[serde("), "props structs have no serde attrs:\n{src}");
+    }
+
+    #[test]
+    fn enum_derives_hash_for_map_keys() {
+        let e = emit_enum_def("OverlayParts", &["basemap".to_string(), "weather".to_string()]);
+        assert!(e.contains("Hash"), "got:\n{e}");
+    }
+
+    #[test]
+    fn user_type_named_group_overrides_three_group_builtin_mapping() {
+        let mut ctx = empty_ctx();
+        ctx.type_paths.insert(
+            "Group".to_string(),
+            "crate::modules::lib::groups::Group".to_string(),
+        );
+        ctx.struct_fields.insert(
+            "Group".to_string(),
+            vec![StructFieldInfo {
+                js_name: "label".to_string(),
+                rust_name: "label".to_string(),
+                ty: TypeIR::String,
+                optional: false,
+            }],
+        );
+        let mapped = type_ir_to_rust_in_ctx(&TypeIR::Named("Group".to_string()), &ctx);
+        assert_eq!(mapped, "crate::modules::lib::groups::Group");
+        // Explicit THREE.Group still maps to Three's Object3D.
+        assert_eq!(
+            type_ir_to_rust_in_ctx(&TypeIR::Named("THREE.Group".to_string()), &ctx),
+            "Object3D"
+        );
+        // Field of user Group type derives serde/Clone from user Group fields (String).
+        let fields = vec![fld("items", TypeIR::Array(Box::new(TypeIR::Named("Group".to_string()))))];
+        let src = emit_struct_def("Holder", &fields, &ctx.callback_types, false, &ctx.boxed_fields, Some(&ctx));
+        let d = derive_of(&src, "Holder");
+        assert!(d.contains("Serialize") && d.contains("Deserialize") && d.contains("Default"), "got {d} in:\n{src}");
     }
 }

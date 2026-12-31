@@ -1339,18 +1339,7 @@ fn emit_single_module(
         "use rusty_runtime::prelude::*;".to_string(),
         "#[allow(unused_imports)]\nuse crate::types::*;".to_string(),
     ];
-    let needs_serde = module.types.iter().any(|td| match td {
-        TypeDef::Struct { name, .. } => !ctx.callback_types.contains(name),
-        TypeDef::Enum { .. } => true,
-        TypeDef::Alias { .. } => false,
-    }) || private_inlines.values().any(|fields| {
-        fields
-            .iter()
-            .all(|f| !type_contains_callback(&f.ty, &ctx.callback_types))
-    });
-    if needs_serde {
-        header.push("use serde::{Deserialize, Serialize};".to_string());
-    }
+    header.push("#[allow(unused_imports)]\nuse serde::{Deserialize, Serialize};".to_string());
     if !app.shaders.is_empty() {
         header.push("#[allow(unused_imports)]\nuse crate::shaders::*;".to_string());
     }

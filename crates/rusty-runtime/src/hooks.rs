@@ -118,6 +118,26 @@ impl<T> Clone for RefHandle<T> {
     }
 }
 
+impl<T: Default> Default for RefHandle<T> {
+    fn default() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(T::default())),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for RefHandle<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefHandle(..)")
+    }
+}
+
+impl<T> PartialEq for RefHandle<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
 impl<T: Send + Sync + 'static> RefHandle<T> {
     pub fn new(value: T) -> Self {
         Self {

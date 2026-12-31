@@ -9,8 +9,8 @@ use rusty_ir::{
 use crate::emit_types::{
     collect_callback_types, collect_inline_structs, collect_mutated_consts,
     compute_boxed_recursive_fields, inline_struct_name, is_dom_event_type_name,
-    is_non_serializable_type_name, is_react_component_super, type_contains_callback,
-    type_ir_to_rust_in_ctx,
+    is_react_component_super, struct_fields_support_default, type_ir_to_rust_in_ctx,
+    type_supports_deserialize_default, type_supports_serialize,
 };
 use crate::emit_view::emit_view;
 use crate::util::{
@@ -3212,47 +3212,17 @@ fn emit_binary(
 }
 
 fn is_serde_type(ty: &TypeIR, ctx: &CodegenCtx) -> bool {
-    let resolved = ctx.resolve_alias(ty);
-    if type_contains_callback(resolved, &ctx.callback_types) {
+    type_supports_deserialize_default(ty, ctx)
+}
+
+/// Whether `serde_json::to_value` can be applied to `expr` based on its known type.
+fn expr_supports_serialize(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> bool {
+    if matches!(expr, ExprIR::ArrowFn { .. }) {
         return false;
     }
-    match resolved {
-        TypeIR::Callback { .. } | TypeIR::Void => false,
-        TypeIR::Array(inner) | TypeIR::Option(inner) => is_serde_type(inner, ctx),
-        TypeIR::Tuple(items) => items.iter().all(|t| is_serde_type(t, ctx)),
-        TypeIR::Map(k, v) => is_serde_type(k, ctx) && is_serde_type(v, ctx),
-        TypeIR::InlineStruct(fields) => fields.iter().all(|f| is_serde_type(&f.ty, ctx)),
-        TypeIR::Named(name) => {
-            let stripped = name
-                .strip_prefix("React.")
-                .or_else(|| name.strip_prefix("THREE."))
-                .unwrap_or(name.as_str());
-            !ctx.callback_types.contains(name)
-                && !ctx.class_names.contains(name)
-                && !ctx.class_names.contains(&type_ident(stripped))
-                && !is_non_serializable_type_name(stripped)
-                && !matches!(
-                    stripped,
-                    "ZodSchema"
-                        | "ZustandStore"
-                        | "ZustandSet"
-                        | "ZustandGet"
-                        | "TslNode"
-                        | "UniformNode"
-                        | "TextureNode"
-                        | "Texture3DNode"
-                        | "ShaderNodeObject"
-                        | "JsPromiseStub"
-                        | "Promise"
-                )
-        }
-        TypeIR::String
-        | TypeIR::Number
-        | TypeIR::Bool
-        | TypeIR::Null
-        | TypeIR::JsonValue
-        | TypeIR::Any => true,
-    }
+    infer_expr_type(expr, ctx, scope)
+        .map(|t| type_supports_serialize(&t, ctx))
+        .unwrap_or(true)
 }
 
 fn emit_map_key(key: &ExprIR, k_ty: &TypeIR, ctx: &CodegenCtx, scope: &Scope) -> String {
@@ -3300,9 +3270,11 @@ fn coerce_emitted_to_expected(
         if let Some(ref a) = act
             && !matches!(a, TypeIR::JsonValue | TypeIR::Any | TypeIR::Null)
             && !emitted.starts_with("serde_json::")
-            && is_serde_type(a, ctx)
         {
-            return format!("serde_json::to_value({emitted}).unwrap_or(serde_json::Value::Null)");
+            if type_supports_serialize(a, ctx) {
+                return format!("serde_json::to_value({emitted}).unwrap_or(serde_json::Value::Null)");
+            }
+            return "serde_json::Value::Null".to_string();
         }
         return emitted;
     }
@@ -3673,16 +3645,22 @@ fn emit_array_lit(items: &[SpreadItem], ctx: &CodegenCtx, scope: &Scope) -> Stri
         for item in items {
             match item {
                 SpreadItem::Spread(e) => {
-                    let s_code = emit_expr(e, ctx, scope);
-                    stmts.push(format!(
-                        "if let serde_json::Value::Array(__a) = serde_json::to_value(&{s_code}).unwrap_or(serde_json::Value::Null) {{ __arr.extend(__a); }}"
-                    ));
+                    if expr_supports_serialize(e, ctx, scope) {
+                        let s_code = emit_expr(e, ctx, scope);
+                        stmts.push(format!(
+                            "if let serde_json::Value::Array(__a) = serde_json::to_value(&{s_code}).unwrap_or(serde_json::Value::Null) {{ __arr.extend(__a); }}"
+                        ));
+                    }
                 }
                 SpreadItem::Item(e) => {
-                    let v_code = emit_expr_owned(e, ctx, &elem_scope);
-                    stmts.push(format!(
-                        "__arr.push(serde_json::to_value({v_code}).unwrap_or(serde_json::Value::Null));"
-                    ));
+                    if expr_supports_serialize(e, ctx, scope) {
+                        let v_code = emit_expr_owned(e, ctx, &elem_scope);
+                        stmts.push(format!(
+                            "__arr.push(serde_json::to_value({v_code}).unwrap_or(serde_json::Value::Null));"
+                        ));
+                    } else {
+                        stmts.push("__arr.push(serde_json::Value::Null);".to_string());
+                    }
                 }
             }
         }
@@ -3908,7 +3886,7 @@ fn emit_object_lit(
                 .iter()
                 .any(|f| !provided_keys.contains(&f.rust_name));
             if missing_any {
-                if !ctx.callback_types.contains(&struct_name) {
+                if struct_fields_support_default(all_fields, ctx) {
                     emitted_fields.push(format!("..{rust_struct}::default()"));
                 } else {
                     for f in all_fields {
@@ -3967,24 +3945,39 @@ fn emit_object_lit(
         vec!["let mut __map = serde_json::Map::new();".to_string()]
     };
     for s in spread.into_iter().chain(extra_spreads.iter()) {
-        let s_code = emit_expr(s, ctx, scope);
-        stmts.push(format!(
-            "if let serde_json::Value::Object(__o) = serde_json::to_value(&{s_code}).unwrap_or(serde_json::Value::Null) {{ __map.extend(__o); }}"
-        ));
+        if expr_supports_serialize(s, ctx, scope) {
+            let s_code = emit_expr(s, ctx, scope);
+            stmts.push(format!(
+                "if let serde_json::Value::Object(__o) = serde_json::to_value(&{s_code}).unwrap_or(serde_json::Value::Null) {{ __map.extend(__o); }}"
+            ));
+        }
     }
     for f in fields {
-        let v_code = emit_expr(&f.value, ctx, &json_scope);
-        stmts.push(format!(
-            "__map.insert(\"{}\".to_string(), serde_json::to_value({v_code}).unwrap_or(serde_json::Value::Null));",
-            escape_rust_string(&f.key)
-        ));
+        if expr_supports_serialize(&f.value, ctx, scope) {
+            let v_code = emit_expr(&f.value, ctx, &json_scope);
+            stmts.push(format!(
+                "__map.insert(\"{}\".to_string(), serde_json::to_value({v_code}).unwrap_or(serde_json::Value::Null));",
+                escape_rust_string(&f.key)
+            ));
+        } else {
+            stmts.push(format!(
+                "__map.insert(\"{}\".to_string(), serde_json::Value::Null);",
+                escape_rust_string(&f.key)
+            ));
+        }
     }
     for (k, v) in computed_fields {
         let k_code = emit_expr(k, ctx, scope);
-        let v_code = emit_expr(v, ctx, &json_scope);
-        stmts.push(format!(
-            "__map.insert(format!(\"{{}}\", {k_code}), serde_json::to_value({v_code}).unwrap_or(serde_json::Value::Null));"
-        ));
+        if expr_supports_serialize(v, ctx, scope) {
+            let v_code = emit_expr(v, ctx, &json_scope);
+            stmts.push(format!(
+                "__map.insert(format!(\"{{}}\", {k_code}), serde_json::to_value({v_code}).unwrap_or(serde_json::Value::Null));"
+            ));
+        } else {
+            stmts.push(format!(
+                "__map.insert(format!(\"{{}}\", {k_code}), serde_json::Value::Null);"
+            ));
+        }
     }
     stmts.push("serde_json::Value::Object(__map)".to_string());
     format!("{{ {} }}", stmts.join(" "))
@@ -4182,10 +4175,16 @@ fn emit_spread_json_build(args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) -> V
                 "__args.extend(({}).iter().cloned().map(|__x| serde_json::to_value(__x).unwrap_or(serde_json::Value::Null)));",
                 emit_expr(inner, ctx, scope)
             )),
-            other => lines.push(format!(
-                "__args.push(serde_json::to_value({}).unwrap_or(serde_json::Value::Null));",
-                emit_expr(other, ctx, scope)
-            )),
+            other => {
+                if expr_supports_serialize(other, ctx, scope) {
+                    lines.push(format!(
+                        "__args.push(serde_json::to_value({}).unwrap_or(serde_json::Value::Null));",
+                        emit_expr(other, ctx, scope)
+                    ));
+                } else {
+                    lines.push("__args.push(serde_json::Value::Null);".to_string());
+                }
+            }
         }
     }
     lines
@@ -6706,14 +6705,23 @@ fn emit_method_call(
                             };
                         }
                         "assign" => {
-                            let mut stmts = vec![format!(
-                                "let mut __obj = serde_json::to_value(&{obj}).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));"
-                            )];
+                            let target_ser = args
+                                .first()
+                                .is_none_or(|a| expr_supports_serialize(a, ctx, scope));
+                            let mut stmts = if target_ser {
+                                vec![format!(
+                                    "let mut __obj = serde_json::to_value(&{obj}).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));"
+                                )]
+                            } else {
+                                vec!["let mut __obj = serde_json::Value::Object(serde_json::Map::new());".to_string()]
+                            };
                             for src in args.iter().skip(1) {
-                                let src_code = emit_expr(src, ctx, scope);
-                                stmts.push(format!(
-                                    "if let (Some(__dst), serde_json::Value::Object(__src)) = (__obj.as_object_mut(), serde_json::to_value(&{src_code}).unwrap_or(serde_json::Value::Null)) {{ __dst.extend(__src); }}"
-                                ));
+                                if expr_supports_serialize(src, ctx, scope) {
+                                    let src_code = emit_expr(src, ctx, scope);
+                                    stmts.push(format!(
+                                        "if let (Some(__dst), serde_json::Value::Object(__src)) = (__obj.as_object_mut(), serde_json::to_value(&{src_code}).unwrap_or(serde_json::Value::Null)) {{ __dst.extend(__src); }}"
+                                    ));
+                                }
                             }
                             stmts.push("__obj".to_string());
                             return format!("{{ {} }}", stmts.join(" "));
