@@ -1758,8 +1758,11 @@ fn emit_list(
     let pad = indent(depth);
     let inner_pad = indent(depth + 1);
     let iter_expr = emit_expr(iterable, ctx, scope);
-    let elem_ty = match infer_expr_type(iterable, ctx, scope) {
+    let iter_ty = infer_expr_type(iterable, ctx, scope).map(|t| ctx.resolve_alias(&t).clone());
+    let is_json_list = matches!(iter_ty, Some(TypeIR::JsonValue | TypeIR::Any));
+    let elem_ty = match iter_ty {
         Some(TypeIR::Array(inner)) => Some(*inner),
+        Some(TypeIR::JsonValue | TypeIR::Any) => Some(TypeIR::JsonValue),
         _ => None,
     };
 
@@ -1834,8 +1837,13 @@ fn emit_list(
             emit_view(item_view, ctx, &inner_scope, depth + 2)
         };
 
+    let list_iter_expr = if is_json_list {
+        format!("js_iter(&{iter_expr}).iter()")
+    } else {
+        format!("{iter_expr}.iter()")
+    };
     format!(
-        "{pad}fragment(\n{inner_pad}{iter_expr}.iter().enumerate().map(|({idx_param}, __rusty_item)| {{\n{}\n{body_view}\n{inner_pad}}}).collect::<Vec<VNode>>(),\n{pad})",
+        "{pad}fragment(\n{inner_pad}{list_iter_expr}.enumerate().map(|({idx_param}, __rusty_item)| {{\n{}\n{body_view}\n{inner_pad}}}).collect::<Vec<VNode>>(),\n{pad})",
         setup_lines.join("\n")
     )
 }
