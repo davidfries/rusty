@@ -253,9 +253,9 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         collect_struct_defs(program, &mut global_structs);
     }
 
-    // tsrs Phase 1: resolve type declarations (interfaces, aliases, z.infer shapes) through the
-    // TypeScript checker once per project. Skipped entirely when RUSTY_TSRS=0 or no tsconfig found.
-    let tsrs_enabled = std::env::var("RUSTY_TSRS").as_deref() != Ok("0");
+    // tsrs Phase 1 + Phase 2 are opt-in (`RUSTY_TSRS=1`) until type-declaration hygiene and
+    // per-lookup budgets are tightened enough to match legacy check times on large projects.
+    let tsrs_enabled = std::env::var("RUSTY_TSRS").as_deref() == Ok("1");
     let tsrs_types_enabled = tsrs_enabled && std::env::var("RUSTY_TSRS_TYPES").as_deref() != Ok("0");
     let mut tsrs_index = if tsrs_types_enabled {
         tsrs_types::TsrsTypeIndex::try_open(project_dir)

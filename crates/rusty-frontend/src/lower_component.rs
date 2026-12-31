@@ -163,7 +163,7 @@ pub fn lower_program_with_context<'a>(
     let tsrs_expr = match (&import_ctx.tsrs_project, &import_ctx.tsrs_abs_file) {
         (Some(proj), Some(abs))
             if proj.is_file_in_project(abs)
-                && std::env::var("RUSTY_TSRS").as_deref() != Ok("0") =>
+                && std::env::var("RUSTY_TSRS").as_deref() == Ok("1") =>
         {
             let ctx = crate::tsrs_expr::TsrsExprContext::new(proj.clone(), abs.clone());
             ctx.collect_from_program(program);
