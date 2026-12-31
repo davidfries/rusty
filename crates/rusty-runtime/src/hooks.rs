@@ -163,6 +163,14 @@ impl<T: Send + Sync + 'static> RefHandle<T> {
     }
 }
 
+impl<Arg, Ret> RefHandle<Callback<Arg, Ret>> {
+    /// Generated `refHoldingCallback.call(arg)`: invokes the stored callback.
+    pub fn call(&self, arg: Arg) -> Ret {
+        let cb = self.slot.lock().expect("ref mutex poisoned").clone();
+        (cb.0)(arg)
+    }
+}
+
 impl<T: RefAsMut> RefHandle<T> {
     /// Mutably borrow the payload inside this ref (`as_mut().unwrap()`).
     ///

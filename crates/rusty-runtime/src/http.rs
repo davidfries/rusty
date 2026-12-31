@@ -84,6 +84,17 @@ impl FetchResponse {
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_str(&self.body).context("failed to deserialize response body as JSON")
     }
+
+    /// JS `response.blob()`: wraps the body bytes in a [`crate::js_web::Blob`],
+    /// carrying the `content-type` header when present.
+    pub fn blob(&self) -> crate::js_web::Blob {
+        let mime = self
+            .headers
+            .get("content-type")
+            .cloned()
+            .unwrap_or_default();
+        crate::js_web::Blob::from_bytes(self.array_buffer(), mime)
+    }
 }
 
 /// Perform an HTTP GET request using the shared async `reqwest` client.
