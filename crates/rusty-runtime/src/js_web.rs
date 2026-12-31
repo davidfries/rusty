@@ -619,10 +619,12 @@ fn parse_iso_timestamp_ms(s: &str) -> Option<f64> {
     Some((secs as f64) * 1000.0)
 }
 
-/// JavaScript `Set<T>` polyfill backed by a deduplicating `Vec` and serialized transparently as a JSON array.
+/// JavaScript `Set<T>` polyfill backed by a deduplicating insertion-ordered `Vec`
+/// and serialized transparently as a JSON array.
 ///
-/// Backing with `Vec` avoids `Eq`/`Hash` bounds on the element type (which `f64` and callback handles
-/// do not implement) and supports `.iter()` / iteration / `Extend` / `FromIterator` directly.
+/// Backing with `Vec` avoids `Eq`/`Hash` bounds on the element type (which `f64` and
+/// callback handles do not implement) and supports `.iter()` / iteration / `Extend` /
+/// `FromIterator` directly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JsSet<T>(pub Vec<T>);
@@ -669,16 +671,18 @@ impl<T> JsSet<T> {
 impl<T: PartialEq> JsSet<T> {
     pub fn new(iter: impl IntoIterator<Item = T>) -> Self {
         let mut out = Self::empty();
-        out.extend(iter);
+        for item in iter {
+            out.add(item);
+        }
         out
     }
 
     pub fn has<Q>(&self, val: &Q) -> bool
     where
-        T: Borrow<Q>,
-        Q: PartialEq + ?Sized,
+        Q: ?Sized,
+        T: PartialEq<Q>,
     {
-        self.0.iter().any(|item| item.borrow() == val)
+        self.0.iter().any(|item| item == val)
     }
 
     pub fn add(&mut self, val: T) -> bool {
@@ -692,10 +696,10 @@ impl<T: PartialEq> JsSet<T> {
 
     pub fn delete<Q>(&mut self, val: &Q) -> bool
     where
-        T: Borrow<Q>,
-        Q: PartialEq + ?Sized,
+        Q: ?Sized,
+        T: PartialEq<Q>,
     {
-        if let Some(pos) = self.0.iter().position(|item| item.borrow() == val) {
+        if let Some(pos) = self.0.iter().position(|item| item == val) {
             self.0.remove(pos);
             true
         } else {
@@ -1349,6 +1353,30 @@ pub fn js_as_string(val: &serde_json::Value) -> String {
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Generic JavaScript truthiness coercion for any serializable value (used when static type is unknown).
+pub fn js_to_bool<T: Serialize + ?Sized>(val: &T) -> bool {
+    match serde_json::to_value(val) {
+        Ok(v) => js_value_truthy(&v),
+        Err(_) => true,
+    }
+}
+
+/// Generic nullish (`== null`) check for any serializable value (used when static type is unknown).
+pub fn js_is_nullish<T: Serialize + ?Sized>(val: &T) -> bool {
+    match serde_json::to_value(val) {
+        Ok(v) => v.is_null(),
+        Err(_) => false,
+    }
+}
+
+/// Generic JavaScript numeric coercion for any serializable value (used when static type is unknown).
+pub fn js_to_f64<T: Serialize + ?Sized>(val: &T) -> f64 {
+    match serde_json::to_value(val) {
+        Ok(v) => js_as_f64(&v),
+        Err(_) => f64::NAN,
     }
 }
 

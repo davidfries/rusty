@@ -53,6 +53,29 @@ fn js_date_set_crypto_url_and_helpers_work() {
     assert!(set.delete("b"));
     assert!(!set.has("b"));
 
+    let fset = JsSet::new(vec![1.5_f64, 2.5, 1.5]);
+    assert_eq!(fset.size(), 2.0);
+    assert!(fset.has(&1.5_f64));
+    assert!(!fset.has(&9.0_f64));
+    let mut fset = fset;
+    assert!(fset.add(3.0_f64));
+    assert!(!fset.add(3.0_f64));
+    assert!(fset.delete(&2.5_f64));
+    let mut collected = Vec::new();
+    collected.extend(fset.clone());
+    assert_eq!(collected, vec![1.5, 3.0]);
+    assert_eq!(serde_json::to_value(&fset).unwrap(), serde_json::json!([1.5, 3.0]));
+    let str_set: JsSet<String> = JsSet::default();
+    assert!(str_set.is_empty() && str_set.len() as f64 == 0.0);
+
+    use rusty_runtime::js_web::{js_to_bool, js_to_f64};
+    assert!(js_to_bool(&1.5_f64));
+    assert!(!js_to_bool(&0.0_f64));
+    assert!(!js_to_bool(&None::<String>));
+    assert!(js_to_bool(&Some("x")));
+    assert_eq!(js_to_f64(&"2.5".to_string()), 2.5);
+    assert_eq!(js_to_f64(&Some(4.0_f64)), 4.0);
+
     let uuid = js_crypto().random_uuid();
     assert_eq!(uuid.len(), 36);
     assert_eq!(&uuid[14..15], "4");
