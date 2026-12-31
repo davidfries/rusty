@@ -4,6 +4,7 @@ pub mod lower_jsx;
 pub mod lower_types;
 pub mod parser;
 pub mod scanner;
+pub mod tsrs_expr;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

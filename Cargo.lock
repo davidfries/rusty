@@ -2742,6 +2742,7 @@ dependencies = [
  "oxc_span",
  "rusty-ir",
  "rusty-style",
+ "rusty-tsrs",
  "serde",
  "serde_json",
  "walkdir",

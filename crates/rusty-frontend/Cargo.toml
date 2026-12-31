@@ -8,6 +8,7 @@ description = "React + TypeScript parser and AST-to-IR frontend powered by oxc"
 [dependencies]
 rusty-ir.workspace = true
 rusty-style.workspace = true
+rusty-tsrs = { path = "../rusty-tsrs" }
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_parser.workspace = true
