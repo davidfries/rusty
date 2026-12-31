@@ -7,6 +7,7 @@ members = [
     "crates/rusty-codegen",
     "crates/rusty-runtime",
     "crates/rusty-cli",
+    "crates/rusty-tsrs",
 ]
 
 [workspace.package]
@@ -43,3 +44,10 @@ wgpu = "24"
 glam = "0.29"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+
+# Optimized profile for running Studio-scale tsrs checker queries quickly without full release LTO.
+# Default `cargo test` / `cargo build` still use `dev` and are unaffected.
+[profile.tsrs-opt]
+inherits = "release"
+lto = false
+codegen-units = 16

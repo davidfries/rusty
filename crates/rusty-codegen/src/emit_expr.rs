@@ -9,9 +9,8 @@ use rusty_ir::{
 use crate::emit_types::{
     collect_callback_types, collect_inline_structs, collect_mutated_consts,
     compute_boxed_recursive_fields, inline_struct_name, is_dom_event_type_name,
-    is_non_serializable_type_name, is_react_component_super, struct_fields_support_default,
-    type_contains_callback, type_ir_to_rust_in_ctx, type_supports_deserialize_default,
-    type_supports_serialize,
+    is_react_component_super, struct_fields_support_default, type_ir_to_rust_in_ctx,
+    type_supports_deserialize_default, type_supports_serialize,
 };
 use crate::emit_view::emit_view;
 use crate::util::{
