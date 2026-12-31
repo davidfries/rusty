@@ -15,36 +15,42 @@ pub type WakeupFn = Box<dyn Fn() + Send + Sync + 'static>;
 pub type EffectCleanup = Box<dyn FnOnce() + Send + 'static>;
 
 /// Cloneable thread-safe callback wrapper returned by [`Cx::use_callback`].
-pub struct Callback<Arg = ()>(pub Arc<dyn Fn(Arg) + Send + Sync + 'static>);
+pub struct Callback<Arg = (), Ret = ()>(pub Arc<dyn Fn(Arg) -> Ret + Send + Sync + 'static>);
 
-impl<Arg> Clone for Callback<Arg> {
+impl<Arg, Ret> Clone for Callback<Arg, Ret> {
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))
     }
 }
 
-impl<Arg> PartialEq for Callback<Arg> {
+impl<Arg, Ret> PartialEq for Callback<Arg, Ret> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl<Arg> std::fmt::Debug for Callback<Arg> {
+impl<Arg, Ret> std::fmt::Debug for Callback<Arg, Ret> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Callback(..)")
     }
 }
 
-impl<Arg: 'static> Callback<Arg> {
+impl<Arg: 'static, Ret: Default + 'static> Default for Callback<Arg, Ret> {
+    fn default() -> Self {
+        Self::new(|_| Ret::default())
+    }
+}
+
+impl<Arg: 'static, Ret: 'static> Callback<Arg, Ret> {
     pub fn new<F>(f: F) -> Self
     where
-        F: Fn(Arg) + Send + Sync + 'static,
+        F: Fn(Arg) -> Ret + Send + Sync + 'static,
     {
         Self(Arc::new(f))
     }
 
-    pub fn call(&self, arg: Arg) {
-        (self.0)(arg);
+    pub fn call(&self, arg: Arg) -> Ret {
+        (self.0)(arg)
     }
 }
 
@@ -495,20 +501,22 @@ impl Cx {
         }
     }
 
-    pub fn use_callback<Arg, F>(&mut self, f: F) -> Callback<Arg>
+    pub fn use_callback<Arg, Ret, F>(&mut self, f: F) -> Callback<Arg, Ret>
     where
         Arg: 'static,
-        F: Fn(Arg) + Send + Sync + 'static,
+        Ret: 'static,
+        F: Fn(Arg) -> Ret + Send + Sync + 'static,
     {
         Callback::new(f)
     }
 
     /// Memoize a [`Callback`] across renders, recreating it only when `deps` change.
-    pub fn use_callback_deps<D, Arg, F>(&mut self, deps: D, f: F) -> Callback<Arg>
+    pub fn use_callback_deps<D, Arg, Ret, F>(&mut self, deps: D, f: F) -> Callback<Arg, Ret>
     where
         D: PartialEq + Send + Sync + 'static,
         Arg: 'static,
-        F: Fn(Arg) + Send + Sync + 'static,
+        Ret: 'static,
+        F: Fn(Arg) -> Ret + Send + Sync + 'static,
     {
         self.use_memo(deps, || Callback::new(f))
     }

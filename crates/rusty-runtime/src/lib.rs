@@ -22,6 +22,13 @@ pub mod zustand;
 use anyhow::Result;
 use rusty_style::CssStylesheet;
 
+pub use crate::http::Response;
+pub use crate::js_web::{
+    DomEvent, ErrorInfo, IUniform, JsCss, JsWebAssembly, Promise, ThreeDataUtils, WebSocket,
+    Window, js_as_f64, js_as_string, js_css, js_index_value, js_is_finite, js_iter, js_prop,
+    js_val_len, js_web_assembly,
+};
+
 use crate::hooks::Cx;
 use crate::platform::{DesktopPlatform, Platform};
 use crate::vdom::VNode;
@@ -78,25 +85,27 @@ pub mod prelude {
     };
     pub use crate::headless::HeadlessApp;
     pub use crate::hooks::{Callback, Cx, EffectCleanup, RefHandle, StateSetter};
-    pub use crate::http::{FetchOptions, FetchResponse, fetch, fetch_with, spawn_async};
+    pub use crate::http::{FetchOptions, FetchResponse, Response, fetch, fetch_with, spawn_async};
     pub use crate::js_web::{
         AbortController, AbortSignal, AnalyserNode, ArrayBuffer, AudioBuffer, AudioContext,
         AudioDestinationNode, AudioParam, AudioProcessingEvent, Blob, CSSStyleDeclaration,
-        CanvasGradient, CanvasRenderingContext2D, ChangeEvent, DOMRect, DataView, File,
-        Float32Array, FontFace, FontFaceSet, GainNode, HTMLAudioElement, HTMLCanvasElement,
-        HTMLElement, HTMLImageElement, HTMLInputElement, ImageData, IntlDateTimeFormat,
-        IntlNumberFormat, JsCrypto, JsDate, JsDocument, JsEventTarget, JsImportMeta, JsIntl,
-        JsLocation, JsNavigator, JsPerformance, JsPromiseStub, JsRegExp, JsSet, JsUrl, JsWindow,
-        JsWorker, KeyboardEvent, MediaDevices, MediaQueryList, MediaStream,
-        MediaStreamAudioSourceNode, MediaStreamTrack, Path2D, ResizeObserver, ScriptProcessorNode,
-        TextDecoder, TextEncoder, TextMetrics, ThreeNamespace, URLSearchParams, Uint8Array,
-        add_event_listener, cancel_animation_frame, create_portal, js_array_filled, js_array_len,
-        js_atob, js_btoa, js_char_code_at, js_crypto, js_decode_uri, js_decode_uri_component,
-        js_delete_json_key, js_document, js_encode_uri, js_encode_uri_component,
-        js_get_computed_style, js_import_meta, js_intl, js_lazy, js_location, js_navigator,
-        js_number_to_radix, js_performance, js_promise_all, js_promise_all_settled,
-        js_promise_race, js_queue_microtask, js_require, js_three, js_url, js_value_truthy,
-        js_window, match_media, remove_event_listener, request_animation_frame,
+        CanvasGradient, CanvasRenderingContext2D, ChangeEvent, DOMRect, DataView, DomEvent,
+        ErrorInfo, File, Float32Array, FontFace, FontFaceSet, GainNode, HTMLAudioElement,
+        HTMLCanvasElement, HTMLElement, HTMLImageElement, HTMLInputElement, IUniform, ImageData,
+        IntlDateTimeFormat, IntlNumberFormat, JsCrypto, JsCss, JsDate, JsDocument, JsEventTarget,
+        JsImportMeta, JsIntl, JsLocation, JsNavigator, JsPerformance, JsPromiseStub, JsRegExp,
+        JsSet, JsUrl, JsWebAssembly, JsWindow, JsWorker, KeyboardEvent, MediaDevices,
+        MediaQueryList, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack, Path2D, Promise,
+        ResizeObserver, ScriptProcessorNode, TextDecoder, TextEncoder, TextMetrics, ThreeDataUtils,
+        ThreeNamespace, URLSearchParams, Uint8Array, WebSocket, Window, add_event_listener,
+        cancel_animation_frame, create_portal, js_array_filled, js_array_len, js_as_f64,
+        js_as_string, js_atob, js_btoa, js_char_code_at, js_crypto, js_css, js_decode_uri,
+        js_decode_uri_component, js_delete_json_key, js_document, js_encode_uri,
+        js_encode_uri_component, js_get_computed_style, js_import_meta, js_index_value, js_intl,
+        js_is_finite, js_iter, js_lazy, js_location, js_navigator, js_number_to_radix,
+        js_performance, js_promise_all, js_promise_all_settled, js_promise_race, js_prop,
+        js_queue_microtask, js_require, js_three, js_url, js_val_len, js_value_truthy,
+        js_web_assembly, js_window, match_media, remove_event_listener, request_animation_frame,
         use_sync_external_store, use_sync_external_store_3,
     };
     pub use crate::router::{

@@ -798,7 +798,7 @@ export default function App() {
     assert!(capture_rs.contains("let __try_res: anyhow::Result<f64>"));
     assert!(capture_rs.contains("Ok(__ret) => return __ret"));
     assert!(capture_rs.contains("println!(\"{}\", \"done\".to_string());"));
-    assert!(dsp_rs.contains("pub fn mix_hash(seed: f64) -> Box<dyn FnMut() -> f64>"));
+    assert!(dsp_rs.contains("pub fn mix_hash(seed: f64) -> Callback<(), f64>"));
     assert!(dsp_rs.contains("RefHandle::new("));
     assert!(dsp_rs.contains("let mut out: HashMap<String, f64> = HashMap::new();"));
     assert!(dsp_rs.contains("__sw if __sw == targets.a"));

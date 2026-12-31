@@ -340,6 +340,12 @@ fn emit_lib_rs(app: &AppIR, ctx: &CodegenCtx, opts: &CodegenOptions) -> String {
     let title = escape_rust_string(&app.title);
     let root_call = match ctx.component_sigs.get(&app.root_component) {
         Some(sig) => match &sig.props_struct_name {
+            None if sig.has_props_alias => {
+                format!(
+                    "crate::components::{}(cx, serde_json::Value::Null)",
+                    sig.fn_name
+                )
+            }
             None => format!("crate::components::{}(cx)", sig.fn_name),
             Some(props_name) => {
                 let has_cb = ctx.callback_types.contains(props_name)

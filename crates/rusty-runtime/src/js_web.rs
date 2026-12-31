@@ -1203,6 +1203,95 @@ pub fn js_delete_json_key(val: &mut serde_json::Value, key: &str) -> bool {
         .is_some_and(|map| map.remove(key).is_some())
 }
 
+/// Dynamically index a `serde_json::Value` using any serializable key (string, number, enum, etc.).
+pub fn js_index_value<K: serde::Serialize>(val: &serde_json::Value, key: K) -> serde_json::Value {
+    let key_val = serde_json::to_value(key).unwrap_or(serde_json::Value::Null);
+    match key_val {
+        serde_json::Value::String(s) => val.get(s.as_str()).cloned().unwrap_or(serde_json::Value::Null),
+        serde_json::Value::Number(n) => {
+            if val.is_array() {
+                let idx = n.as_u64().map(|u| u as usize).or_else(|| {
+                    n.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                        .map(|f| f as usize)
+                });
+                idx.and_then(|i| val.get(i))
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                val.get(n.to_string())
+                    .or_else(|| {
+                        n.as_f64()
+                            .filter(|f| f.is_finite() && f.fract() == 0.0)
+                            .and_then(|f| val.get((f as i64).to_string()))
+                    })
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            }
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// Return a slice of elements if `val` is a JSON array, otherwise an empty slice.
+pub fn js_iter(val: &serde_json::Value) -> &[serde_json::Value] {
+    val.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// Return the cloned property value for `key`, or `Value::Null` when absent.
+pub fn js_prop(val: &serde_json::Value, key: &str) -> serde_json::Value {
+    val.get(key).cloned().unwrap_or(serde_json::Value::Null)
+}
+
+/// Convert a JSON value to `f64` using JavaScript `Number(...)` semantics.
+pub fn js_as_f64(val: &serde_json::Value) -> f64 {
+    match val {
+        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        serde_json::Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                0.0
+            } else {
+                trimmed.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        _ => 0.0,
+    }
+}
+
+/// Convert a JSON value to `String` using JavaScript `String(...)` semantics.
+pub fn js_as_string(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Return the length of a JSON array, string (Unicode scalar count), or object as `f64`, or `0.0`.
+pub fn js_val_len(val: &serde_json::Value) -> f64 {
+    match val {
+        serde_json::Value::Array(a) => a.len() as f64,
+        serde_json::Value::String(s) => s.chars().count() as f64,
+        serde_json::Value::Object(m) => m.len() as f64,
+        _ => 0.0,
+    }
+}
+
+/// Mirror JavaScript's `Number.isFinite` / `isFinite` on `f64`.
+pub fn js_is_finite(val: f64) -> bool {
+    val.is_finite()
+}
+
 // ---------------------------------------------------------------------------
 // TextDecoder & TextEncoder
 // ---------------------------------------------------------------------------
@@ -1448,6 +1537,11 @@ impl AbortSignal {
         let signal = Self::new();
         signal.trigger_abort("AbortError".to_string());
         signal
+    }
+
+    /// Alias for [`AbortSignal::abort_signal`] matching `AbortSignal.abort()`.
+    pub fn abort() -> Self {
+        Self::abort_signal()
     }
 
     /// Return a signal that aborts after `ms` milliseconds (`AbortSignal.timeout(ms)`).
@@ -2065,6 +2159,98 @@ impl JsPromiseStub {
     }
 }
 
+impl std::future::Future for JsPromiseStub {
+    type Output = serde_json::Value;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::task::Poll::Ready(serde_json::Value::Null)
+    }
+}
+
+/// Type alias matching TypeScript/Web `Promise`.
+pub type Promise = JsPromiseStub;
+/// Type alias matching TypeScript/Web `Window`.
+pub type Window = JsWindow;
+/// Type alias matching Three.js `IUniform`.
+pub type IUniform = serde_json::Value;
+
+/// Typed Web `WebSocket` bridge stub.
+#[derive(Debug, Clone, Default)]
+pub struct WebSocket {
+    pub url: String,
+    pub ready_state: f64,
+}
+
+impl WebSocket {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ready_state: 0.0,
+        }
+    }
+
+    pub fn send(&self, _data: impl Into<serde_json::Value>) {}
+    pub fn close(&self) {}
+    pub fn add_event_listener<F>(&self, _event: impl Into<String>, _cb: F) {}
+    pub fn remove_event_listener<F>(&self, _event: impl Into<String>, _cb: F) {}
+}
+
+/// Typed `CSS` namespace bridge stub (`CSS.escape`, `CSS.supports`).
+#[derive(Debug, Clone, Default)]
+pub struct JsCss;
+
+impl JsCss {
+    pub fn escape(&self, s: impl Into<String>) -> String {
+        let input = s.into();
+        let mut out = String::with_capacity(input.len());
+        for (i, ch) in input.chars().enumerate() {
+            if ch == '\0' {
+                out.push('\u{FFFD}');
+            } else if ch.is_ascii_control()
+                || (i == 0 && ch.is_ascii_digit())
+                || (i == 1 && input.starts_with('-') && ch.is_ascii_digit())
+            {
+                out.push_str(&format!("\\{:x} ", ch as u32));
+            } else if ch.is_ascii_alphanumeric()
+                || ch == '_'
+                || (ch == '-' && !(i == 0 && input.len() == 1))
+                || !ch.is_ascii()
+            {
+                out.push(ch);
+            } else {
+                out.push('\\');
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    pub fn supports(&self, _prop: impl Into<String>, _val: impl Into<String>) -> bool {
+        true
+    }
+}
+
+pub fn js_css() -> JsCss {
+    JsCss
+}
+
+/// Typed `WebAssembly` namespace bridge stub (`WebAssembly.validate`).
+#[derive(Debug, Clone, Default)]
+pub struct JsWebAssembly;
+
+impl JsWebAssembly {
+    pub fn validate(&self, _bytes: &[u8]) -> bool {
+        false
+    }
+}
+
+pub fn js_web_assembly() -> JsWebAssembly {
+    JsWebAssembly
+}
+
 /// Recorded vector path operation stored inside a [`Path2D`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum PathCommand {
@@ -2250,18 +2436,47 @@ impl ImageData {
 }
 
 /// Typed 2D Canvas rendering context bridge (`CanvasRenderingContext2D`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CanvasRenderingContext2D {
     pub fill_style: String,
     pub stroke_style: String,
     pub font: String,
     pub text_align: String,
+    pub text_baseline: String,
     pub line_width: f64,
     pub line_cap: String,
     pub line_join: String,
+    pub miter_limit: f64,
+    pub global_composite_operation: String,
     pub shadow_color: String,
     pub shadow_blur: f64,
+    pub shadow_offset_x: f64,
+    pub shadow_offset_y: f64,
     pub global_alpha: f64,
+    pub image_smoothing_enabled: bool,
+}
+
+impl Default for CanvasRenderingContext2D {
+    fn default() -> Self {
+        Self {
+            fill_style: String::new(),
+            stroke_style: String::new(),
+            font: String::new(),
+            text_align: "start".to_string(),
+            text_baseline: "alphabetic".to_string(),
+            line_width: 0.0,
+            line_cap: String::new(),
+            line_join: String::new(),
+            miter_limit: 10.0,
+            global_composite_operation: "source-over".to_string(),
+            shadow_color: String::new(),
+            shadow_blur: 0.0,
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            global_alpha: 0.0,
+            image_smoothing_enabled: true,
+        }
+    }
 }
 
 impl CanvasRenderingContext2D {
@@ -2337,6 +2552,8 @@ pub struct HTMLCanvasElement {
     pub height: f64,
     pub client_width: f64,
     pub client_height: f64,
+    pub style: CSSStyleDeclaration,
+    pub dataset: serde_json::Value,
 }
 
 impl Default for HTMLCanvasElement {
@@ -2346,6 +2563,8 @@ impl Default for HTMLCanvasElement {
             height: 220.0,
             client_width: 720.0,
             client_height: 220.0,
+            style: CSSStyleDeclaration::default(),
+            dataset: serde_json::Value::Object(serde_json::Map::new()),
         }
     }
 }
@@ -2800,6 +3019,16 @@ pub struct DOMRect {
 /// Typed `CSSStyleDeclaration` key-value map bridge.
 #[derive(Debug, Clone, Default)]
 pub struct CSSStyleDeclaration {
+    pub width: String,
+    pub height: String,
+    pub left: String,
+    pub top: String,
+    pub right: String,
+    pub bottom: String,
+    pub display: String,
+    pub opacity: String,
+    pub transform: String,
+    pub cursor: String,
     values: Arc<Mutex<HashMap<String, String>>>,
 }
 
@@ -2829,8 +3058,48 @@ impl CSSStyleDeclaration {
     }
 }
 
-/// Typed `HTMLElement` DOM bridge.
+/// React error boundary metadata (`React.ErrorInfo`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ErrorInfo {
+    pub component_stack: Option<String>,
+}
+
+/// Typed DOM event bridge for React/Web event handlers.
 #[derive(Debug, Clone, Default)]
+pub struct DomEvent {
+    pub target: HTMLElement,
+    pub current_target: HTMLElement,
+    pub value: String,
+    pub checked: bool,
+    pub key: String,
+    pub code: String,
+    pub client_x: f64,
+    pub client_y: f64,
+    pub page_x: f64,
+    pub page_y: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub button: f64,
+    pub buttons: f64,
+    pub shift_key: bool,
+    pub ctrl_key: bool,
+    pub alt_key: bool,
+    pub meta_key: bool,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub delta_z: f64,
+    pub pointer_id: f64,
+    pub pointer_type: String,
+}
+
+impl DomEvent {
+    pub fn prevent_default(&self) {}
+    pub fn stop_propagation(&self) {}
+    pub fn stop_immediate_propagation(&self) {}
+}
+
+/// Typed `HTMLElement` DOM bridge.
+#[derive(Debug, Clone)]
 pub struct HTMLElement {
     pub tag_name: String,
     pub id: String,
@@ -2838,6 +3107,8 @@ pub struct HTMLElement {
     pub inner_html: String,
     pub text_content: String,
     pub style: CSSStyleDeclaration,
+    pub dataset: serde_json::Value,
+    pub is_connected: bool,
     pub width: f64,
     pub height: f64,
     pub client_width: f64,
@@ -2848,6 +3119,31 @@ pub struct HTMLElement {
     pub scroll_left: f64,
     pub children: Vec<HTMLElement>,
     attributes: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Default for HTMLElement {
+    fn default() -> Self {
+        Self {
+            tag_name: String::new(),
+            id: String::new(),
+            class_name: String::new(),
+            inner_html: String::new(),
+            text_content: String::new(),
+            style: CSSStyleDeclaration::default(),
+            dataset: serde_json::Value::Object(serde_json::Map::new()),
+            is_connected: false,
+            width: 0.0,
+            height: 0.0,
+            client_width: 0.0,
+            client_height: 0.0,
+            offset_width: 0.0,
+            offset_height: 0.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            children: Vec::new(),
+            attributes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 impl HTMLElement {
@@ -2938,6 +3234,12 @@ impl HTMLElement {
     pub fn focus(&self) {}
     pub fn blur(&self) {}
     pub fn click(&self) {}
+    pub fn select(&self) {}
+
+    pub fn contains(&self, other: &HTMLElement) -> bool {
+        Arc::ptr_eq(&self.attributes, &other.attributes)
+            || self.children.iter().any(|child| child.contains(other))
+    }
 
     pub fn request_fullscreen(&self) -> JsPromiseStub {
         JsPromiseStub
@@ -3197,6 +3499,83 @@ impl MediaQueryList {
     pub fn remove_listener<F>(&self, _cb: F) {}
 }
 
+/// Typed Web `Storage` bridge (`localStorage` / `sessionStorage`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsStorage {
+    session: bool,
+}
+
+impl JsStorage {
+    pub fn local() -> Self {
+        Self { session: false }
+    }
+
+    pub fn session() -> Self {
+        Self { session: true }
+    }
+
+    fn session_store() -> &'static Mutex<HashMap<String, String>> {
+        static STORE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        STORE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn get_item(&self, key: impl AsRef<str>) -> Option<String> {
+        if self.session {
+            Self::session_store()
+                .lock()
+                .expect("session storage mutex poisoned")
+                .get(key.as_ref())
+                .cloned()
+        } else {
+            crate::storage::get_item(key.as_ref())
+        }
+    }
+
+    pub fn set_item(&self, key: impl AsRef<str>, value: impl AsRef<str>) {
+        if self.session {
+            Self::session_store()
+                .lock()
+                .expect("session storage mutex poisoned")
+                .insert(key.as_ref().to_string(), value.as_ref().to_string());
+        } else {
+            crate::storage::set_item(key.as_ref(), value.as_ref());
+        }
+    }
+
+    pub fn remove_item(&self, key: impl AsRef<str>) {
+        if self.session {
+            Self::session_store()
+                .lock()
+                .expect("session storage mutex poisoned")
+                .remove(key.as_ref());
+        } else {
+            crate::storage::remove_item(key.as_ref());
+        }
+    }
+
+    pub fn clear(&self) {
+        if self.session {
+            Self::session_store()
+                .lock()
+                .expect("session storage mutex poisoned")
+                .clear();
+        } else {
+            crate::storage::clear();
+        }
+    }
+
+    pub fn length(&self) -> f64 {
+        if self.session {
+            Self::session_store()
+                .lock()
+                .expect("session storage mutex poisoned")
+                .len() as f64
+        } else {
+            crate::storage::length() as f64
+        }
+    }
+}
+
 /// Typed `window` bridge.
 #[derive(Debug, Clone)]
 pub struct JsWindow {
@@ -3206,6 +3585,8 @@ pub struct JsWindow {
     pub location: JsUrl,
     pub navigator: JsNavigator,
     pub document: JsDocument,
+    pub local_storage: JsStorage,
+    pub session_storage: JsStorage,
 }
 
 impl Default for JsWindow {
@@ -3217,6 +3598,8 @@ impl Default for JsWindow {
             location: JsUrl::parse("http://localhost/"),
             navigator: JsNavigator::default(),
             document: JsDocument::default(),
+            local_storage: JsStorage::local(),
+            session_storage: JsStorage::session(),
         }
     }
 }
@@ -3499,13 +3882,99 @@ pub async fn js_promise_race<T: Default>(items: Vec<T>) -> T {
     items.into_iter().next().unwrap_or_default()
 }
 
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | ((mant >> 13) as u16);
+    }
+
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let mant_with_hidden = mant | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let half_mant = mant_with_hidden >> shift;
+        let rem = mant_with_hidden & ((1u32 << shift) - 1);
+        let midway = 1u32 << (shift - 1);
+        let round_up = rem > midway || (rem == midway && (half_mant & 1) != 0);
+        return sign | (half_mant + u32::from(round_up)) as u16;
+    }
+
+    let half_mant = mant >> 13;
+    let rem = mant & 0x1fff;
+    let round_up = rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0);
+    let rounded = ((half_exp as u32) << 10) + half_mant + u32::from(round_up);
+    sign | (rounded as u16)
+}
+
+fn f16_bits_to_f32(half: u16) -> f32 {
+    let sign = ((half & 0x8000) as u32) << 16;
+    let exp = ((half >> 10) & 0x1f) as u32;
+    let mant = (half & 0x03ff) as u32;
+
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut m = mant;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            let f32_exp = ((e + 127) as u32) << 23;
+            sign | f32_exp | (m << 13)
+        }
+    } else if exp == 0x1f {
+        if mant == 0 {
+            sign | 0x7f80_0000
+        } else {
+            sign | 0x7fc0_0000 | (mant << 13)
+        }
+    } else {
+        let f32_exp = (exp + (127 - 15)) << 23;
+        sign | f32_exp | (mant << 13)
+    };
+
+    f32::from_bits(bits)
+}
+
+/// Pure-Rust `THREE.DataUtils` bridge (IEEE 754 binary16 conversions).
+#[derive(Clone, Debug, Default)]
+pub struct ThreeDataUtils;
+
+impl ThreeDataUtils {
+    pub fn to_half_float(&self, val: f64) -> f64 {
+        f32_to_f16_bits(val as f32) as f64
+    }
+
+    pub fn from_half_float(&self, val: f64) -> f64 {
+        f16_bits_to_f32(val as i64 as u16) as f64
+    }
+}
+
 /// Namespace marker for `import * as THREE from 'three'`.
 #[derive(Clone, Debug, Default)]
-pub struct ThreeNamespace;
+pub struct ThreeNamespace {
+    pub data_utils: ThreeDataUtils,
+}
 
 /// Returns a [`ThreeNamespace`] handle for namespace references to `three`.
 pub fn js_three() -> ThreeNamespace {
-    ThreeNamespace
+    ThreeNamespace::default()
 }
 
 /// Stub bridge for `React.lazy(loader)`.

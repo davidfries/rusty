@@ -3335,6 +3335,7 @@ impl WebGLRenderer {
                 height,
                 client_width: width,
                 client_height: height,
+                ..HTMLCanvasElement::default()
             },
             context: WebGL2RenderingContext::new(width, height),
             pixel_ratio: 1.0,

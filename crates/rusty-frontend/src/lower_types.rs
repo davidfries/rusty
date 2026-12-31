@@ -5,8 +5,9 @@ use oxc_ast::ast::{
     TSSignature, TSType, TSTypeAliasDeclaration, TSTypeName, TSTypeParameterDeclaration,
 };
 use rusty_ir::{
-    ArrowBody, ExprIR, FieldDef, OptionalChainOp, SpreadItem, StmtIR, SwitchCaseIR, TemplatePart,
-    TypeDef, TypeIR, sanitize_rust_ident, to_snake_case,
+    ArrowBody, AttrValue, ExprIR, FieldDef, HookIR, OptionalChainOp, ParamIR, RouteNode,
+    SpreadItem, StmtIR, SwitchCaseIR, TemplatePart, TypeDef, TypeIR, ViewNodeIR,
+    sanitize_rust_ident, to_snake_case,
 };
 
 /// Collect declared TypeScript generic type parameter names (e.g. `<T, K>`).
@@ -290,6 +291,7 @@ pub fn erase_type_params_in_expr(expr: &mut ExprIR, params: &HashSet<&str>) {
                 erase_type_params_in_expr(arg, params);
             }
         }
+        ExprIR::Jsx(view) => erase_type_params_in_view(view, params),
         ExprIR::StringLit(_)
         | ExprIR::NumberLit(_)
         | ExprIR::BoolLit(_)
@@ -299,12 +301,253 @@ pub fn erase_type_params_in_expr(expr: &mut ExprIR, params: &HashSet<&str>) {
         | ExprIR::EventTargetChecked
         | ExprIR::EventKey
         | ExprIR::StopPropagation
-        | ExprIR::Jsx(_)
         | ExprIR::NativeRust(_)
         | ExprIR::RegExpLit { .. }
         | ExprIR::ImportMeta
         | ExprIR::SuperMember(_)
         | ExprIR::Unsupported { .. } => {}
+    }
+}
+
+/// Recursively erase declared TS generic type parameters inside a `ParamIR`.
+pub fn erase_type_params_in_param(param: &mut ParamIR, params: &HashSet<&str>) {
+    if params.is_empty() {
+        return;
+    }
+    if let Some(existing) = param.ty.take() {
+        param.ty = Some(erase_type_params(existing, params));
+    }
+    if let Some(default_val) = &mut param.default_value {
+        erase_type_params_in_expr(default_val, params);
+    }
+}
+
+/// Recursively erase declared TS generic type parameters inside a `HookIR`.
+pub fn erase_type_params_in_hook(hook: &mut HookIR, params: &HashSet<&str>) {
+    if params.is_empty() {
+        return;
+    }
+    match hook {
+        HookIR::UseState {
+            value_type,
+            initial,
+            ..
+        }
+        | HookIR::UseRef {
+            value_type,
+            initial,
+            ..
+        } => {
+            let ty = std::mem::replace(value_type, TypeIR::Any);
+            *value_type = erase_type_params(ty, params);
+            erase_type_params_in_expr(initial, params);
+        }
+        HookIR::UseEffect { body, deps, .. } | HookIR::UseLayoutEffect { body, deps, .. } => {
+            erase_type_params_in_stmts(body, params);
+            if let Some(dep_exprs) = deps {
+                for dep in dep_exprs {
+                    erase_type_params_in_expr(dep, params);
+                }
+            }
+        }
+        HookIR::UseMemo {
+            value_type,
+            body,
+            deps,
+            ..
+        } => {
+            let ty = std::mem::replace(value_type, TypeIR::Any);
+            *value_type = erase_type_params(ty, params);
+            match body {
+                ArrowBody::Expr(e) => erase_type_params_in_expr(e, params),
+                ArrowBody::Block(stmts) => erase_type_params_in_stmts(stmts, params),
+            }
+            for dep in deps {
+                erase_type_params_in_expr(dep, params);
+            }
+        }
+        HookIR::UseCallback {
+            params: cb_params,
+            body,
+            deps,
+            ..
+        } => {
+            for p in cb_params {
+                erase_type_params_in_param(p, params);
+            }
+            erase_type_params_in_stmts(body, params);
+            for dep in deps {
+                erase_type_params_in_expr(dep, params);
+            }
+        }
+        HookIR::UseFrame { body, .. } => {
+            erase_type_params_in_stmts(body, params);
+        }
+        HookIR::UseReducer {
+            reducer,
+            initial,
+            state_type,
+            action_type,
+            ..
+        } => {
+            erase_type_params_in_expr(reducer, params);
+            erase_type_params_in_expr(initial, params);
+            let st = std::mem::replace(state_type, TypeIR::Any);
+            *state_type = erase_type_params(st, params);
+            let at = std::mem::replace(action_type, TypeIR::Any);
+            *action_type = erase_type_params(at, params);
+        }
+        HookIR::UseContext { value_type, .. } => {
+            let ty = std::mem::replace(value_type, TypeIR::Any);
+            *value_type = erase_type_params(ty, params);
+        }
+        HookIR::UseDeferredValue {
+            value, value_type, ..
+        } => {
+            erase_type_params_in_expr(value, params);
+            let ty = std::mem::replace(value_type, TypeIR::Any);
+            *value_type = erase_type_params(ty, params);
+        }
+        HookIR::UseNavigate { .. }
+        | HookIR::UseParams { .. }
+        | HookIR::UseLocation { .. }
+        | HookIR::UseId { .. }
+        | HookIR::UseSearchParams { .. }
+        | HookIR::UseTransition { .. } => {}
+    }
+}
+
+/// Recursively erase declared TS generic type parameters inside a `ViewNodeIR`.
+pub fn erase_type_params_in_view(view: &mut ViewNodeIR, params: &HashSet<&str>) {
+    if params.is_empty() {
+        return;
+    }
+    match view {
+        ViewNodeIR::Element(el) => {
+            if let Some(cls) = &mut el.dynamic_class {
+                erase_type_params_in_expr(cls, params);
+            }
+            for (_, val) in &mut el.dynamic_style {
+                erase_type_params_in_expr(val, params);
+            }
+            if let Some(k) = &mut el.key {
+                erase_type_params_in_expr(k, params);
+            }
+            for (_, attr) in &mut el.attrs {
+                if let AttrValue::Dynamic(expr) = attr {
+                    erase_type_params_in_expr(expr, params);
+                }
+            }
+            for ev in &mut el.events {
+                erase_type_params_in_expr(&mut ev.handler, params);
+            }
+            for child in &mut el.children {
+                erase_type_params_in_view(child, params);
+            }
+        }
+        ViewNodeIR::ExprText(expr) => erase_type_params_in_expr(expr, params),
+        ViewNodeIR::ComponentCall {
+            props,
+            children,
+            key,
+            ..
+        } => {
+            for (_, val) in props {
+                erase_type_params_in_expr(val, params);
+            }
+            for child in children {
+                erase_type_params_in_view(child, params);
+            }
+            if let Some(k) = key {
+                erase_type_params_in_expr(k, params);
+            }
+        }
+        ViewNodeIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            erase_type_params_in_expr(test, params);
+            erase_type_params_in_view(consequent, params);
+            if let Some(alt) = alternate {
+                erase_type_params_in_view(alt, params);
+            }
+        }
+        ViewNodeIR::List {
+            iterable,
+            key_expr,
+            item_stmts,
+            item_view,
+            ..
+        } => {
+            erase_type_params_in_expr(iterable, params);
+            if let Some(k) = key_expr {
+                erase_type_params_in_expr(k, params);
+            }
+            erase_type_params_in_stmts(item_stmts, params);
+            erase_type_params_in_view(item_view, params);
+        }
+        ViewNodeIR::Block { stmts, view: inner } => {
+            erase_type_params_in_stmts(stmts, params);
+            erase_type_params_in_view(inner, params);
+        }
+        ViewNodeIR::Fragment(children) | ViewNodeIR::Router { children } => {
+            for child in children {
+                erase_type_params_in_view(child, params);
+            }
+        }
+        ViewNodeIR::Routes { routes } => {
+            for route in routes {
+                erase_type_params_in_route(route, params);
+            }
+        }
+        ViewNodeIR::Link {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        }
+        | ViewNodeIR::NavLink {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        } => {
+            erase_type_params_in_expr(to, params);
+            if let Some(cls) = dynamic_class {
+                erase_type_params_in_expr(cls, params);
+            }
+            for (_, val) in dynamic_style {
+                erase_type_params_in_expr(val, params);
+            }
+            for child in children {
+                erase_type_params_in_view(child, params);
+            }
+        }
+        ViewNodeIR::ContextProvider {
+            value, children, ..
+        } => {
+            erase_type_params_in_expr(value, params);
+            for child in children {
+                erase_type_params_in_view(child, params);
+            }
+        }
+        ViewNodeIR::Navigate { to, .. } => erase_type_params_in_expr(to, params),
+        ViewNodeIR::Text(_)
+        | ViewNodeIR::Outlet
+        | ViewNodeIR::EscapeHatch { .. }
+        | ViewNodeIR::Canvas3D(_)
+        | ViewNodeIR::WgslCanvas(_)
+        | ViewNodeIR::Empty => {}
+    }
+}
+
+fn erase_type_params_in_route(route: &mut RouteNode, params: &HashSet<&str>) {
+    erase_type_params_in_view(&mut route.element, params);
+    for child in &mut route.children {
+        erase_type_params_in_route(child, params);
     }
 }
 
@@ -477,7 +720,7 @@ pub fn lower_signatures(signatures: &[TSSignature<'_>]) -> Vec<FieldDef> {
                     continue;
                 };
                 let rust_name = sanitize_rust_ident(&to_snake_case(&name));
-                let params = method
+                let mut params: Vec<TypeIR> = method
                     .params
                     .items
                     .iter()
@@ -495,6 +738,9 @@ pub fn lower_signatures(signatures: &[TSSignature<'_>]) -> Vec<FieldDef> {
                         }
                     })
                     .collect();
+                if let Some(rest) = &method.params.rest {
+                    params.push(rest_param_type(&rest.argument));
+                }
                 let ret = method
                     .return_type
                     .as_ref()
@@ -655,7 +901,7 @@ pub fn lower_ts_type(ty: &TSType<'_>) -> TypeIR {
         }
         TSType::TSUnionType(union) => lower_union_type(&union.types),
         TSType::TSFunctionType(func) => {
-            let params = func
+            let mut params: Vec<TypeIR> = func
                 .params
                 .items
                 .iter()
@@ -673,6 +919,9 @@ pub fn lower_ts_type(ty: &TSType<'_>) -> TypeIR {
                     }
                 })
                 .collect();
+            if let Some(rest) = &func.params.rest {
+                params.push(rest_param_type(&rest.argument));
+            }
             let ret = lower_ts_type(&func.return_type.type_annotation);
             TypeIR::Callback {
                 params,
@@ -793,6 +1042,26 @@ pub fn binding_pattern_type(pattern: &oxc_ast::ast::BindingPattern<'_>) -> Optio
         .type_annotation
         .as_ref()
         .map(|ann| lower_ts_type(&ann.type_annotation))
+}
+
+/// Resolve the `TypeIR` for an uninitialized binding (`let x;` / `let x: T;`) so `NullLit` matches.
+pub fn wrap_uninitialized_type(explicit_ty: Option<TypeIR>) -> TypeIR {
+    match explicit_ty {
+        Some(
+            t @ (TypeIR::Option(_) | TypeIR::Any | TypeIR::JsonValue | TypeIR::Null | TypeIR::Void),
+        ) => t,
+        Some(t) => TypeIR::Option(Box::new(t)),
+        None => TypeIR::Any,
+    }
+}
+
+/// Resolve the `TypeIR` for a rest parameter (`...args`), ensuring it is wrapped in `TypeIR::Array`.
+pub fn rest_param_type(pattern: &oxc_ast::ast::BindingPattern<'_>) -> TypeIR {
+    match binding_pattern_type(pattern) {
+        Some(ty @ TypeIR::Array(_)) => ty,
+        Some(ty) => TypeIR::Array(Box::new(ty)),
+        None => TypeIR::Array(Box::new(TypeIR::Any)),
+    }
 }
 
 /// Extract the simple identifier name if `pattern` is a `BindingIdentifier`.
@@ -943,5 +1212,128 @@ pub fn infer_type_from_expr(expr: &ExprIR, type_env: &HashMap<String, TypeIR>) -
         ExprIR::EventTargetChecked => TypeIR::Bool,
         ExprIR::Conditional { consequent, .. } => infer_type_from_expr(consequent, type_env),
         _ => TypeIR::Any,
+    }
+}
+
+/// Infer a function's return type by recursively collecting `StmtIR::Return(Some(expr))`
+/// statements without descending into nested `ArrowFn` definitions.
+pub fn infer_stmts_return_type(
+    stmts: &[StmtIR],
+    type_env: &HashMap<String, TypeIR>,
+) -> Option<TypeIR> {
+    let mut return_types = Vec::new();
+    collect_return_types(stmts, type_env, &mut return_types);
+    if return_types.is_empty() {
+        return None;
+    }
+
+    let has_null = return_types.iter().any(|t| matches!(t, TypeIR::Null));
+    let mut concrete: Option<&TypeIR> = None;
+    for ty in &return_types {
+        match ty {
+            TypeIR::Null => continue,
+            TypeIR::Any => return Some(TypeIR::Any),
+            other => match concrete {
+                None => concrete = Some(other),
+                Some(prev) if prev == other => {}
+                Some(_) => return Some(TypeIR::Any),
+            },
+        }
+    }
+
+    match concrete {
+        None => Some(TypeIR::Any),
+        Some(ty) if has_null => {
+            if matches!(ty, TypeIR::Option(_)) {
+                Some(ty.clone())
+            } else {
+                Some(TypeIR::Option(Box::new(ty.clone())))
+            }
+        }
+        Some(ty) => Some(ty.clone()),
+    }
+}
+
+fn collect_return_types(
+    stmts: &[StmtIR],
+    type_env: &HashMap<String, TypeIR>,
+    out: &mut Vec<TypeIR>,
+) {
+    let mut env = type_env.clone();
+    for stmt in stmts {
+        match stmt {
+            StmtIR::Let { name, ty, init, .. } => {
+                let local_ty = ty
+                    .clone()
+                    .unwrap_or_else(|| infer_type_from_expr(init, &env));
+                env.insert(name.clone(), local_ty);
+            }
+            StmtIR::Return(Some(expr)) => {
+                out.push(infer_type_from_expr(expr, &env));
+            }
+            StmtIR::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                collect_return_types(consequent, &env, out);
+                if let Some(alt) = alternate {
+                    collect_return_types(alt, &env, out);
+                }
+            }
+            StmtIR::While { body, .. } => {
+                collect_return_types(body, &env, out);
+            }
+            StmtIR::For { init, body, .. } => {
+                let mut loop_env = env.clone();
+                if let Some(StmtIR::Let {
+                    name,
+                    ty,
+                    init: init_expr,
+                    ..
+                }) = init.as_deref()
+                {
+                    let local_ty = ty
+                        .clone()
+                        .unwrap_or_else(|| infer_type_from_expr(init_expr, &loop_env));
+                    loop_env.insert(name.clone(), local_ty);
+                }
+                collect_return_types(body, &loop_env, out);
+            }
+            StmtIR::ForOf {
+                binding,
+                iterable,
+                body,
+            } => {
+                let mut loop_env = env.clone();
+                if let TypeIR::Array(inner) = infer_type_from_expr(iterable, &env) {
+                    loop_env.insert(binding.clone(), *inner);
+                }
+                collect_return_types(body, &loop_env, out);
+            }
+            StmtIR::Switch { cases, .. } => {
+                for case in cases {
+                    collect_return_types(&case.body, &env, out);
+                }
+            }
+            StmtIR::TryCatch {
+                try_body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_return_types(try_body, &env, out);
+                collect_return_types(catch_body, &env, out);
+                collect_return_types(finally_body, &env, out);
+            }
+            StmtIR::Assign { .. }
+            | StmtIR::Expr(_)
+            | StmtIR::Return(None)
+            | StmtIR::Throw(_)
+            | StmtIR::Break
+            | StmtIR::Continue
+            | StmtIR::PreventDefault
+            | StmtIR::NativeRust(_) => {}
+        }
     }
 }

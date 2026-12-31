@@ -12,9 +12,9 @@ use crate::emit_expr::{
 };
 use crate::emit_types::{
     collect_inline_structs, collect_inline_structs_from_module, collect_inline_structs_from_type,
-    compute_boxed_recursive_fields, emit_class_def, emit_const_fn, emit_inline_struct_def,
-    emit_inline_structs_only, emit_props_struct, emit_type_def, is_portable_inline_type,
-    type_contains_callback,
+    collect_mutated_consts, compute_boxed_recursive_fields, emit_class_def, emit_const_fn,
+    emit_inline_struct_def, emit_inline_structs_only, emit_props_struct, emit_type_def,
+    is_portable_inline_type, type_contains_callback,
 };
 use crate::util::{
     component_fn_name, const_fn_name, default_props_struct_name, type_ident, var_ident,
@@ -669,6 +669,7 @@ fn build_component_sig(
         props_struct_name,
         props,
         has_children: comp.has_children,
+        has_props_alias: crate::emit_expr::component_has_props_alias(comp),
     }
 }
 
@@ -717,7 +718,7 @@ fn register_class_in_ctx(ctx: &mut CodegenCtx, alias: &str, cls: &ClassDefIR, pa
     }
     ctx.class_defs.insert(alias.to_string(), cls.clone());
     ctx.class_defs.insert(tid.clone(), cls.clone());
-    let infos: Vec<StructFieldInfo> = cls
+    let mut infos: Vec<StructFieldInfo> = cls
         .fields
         .iter()
         .map(|f| StructFieldInfo {
@@ -731,6 +732,19 @@ fn register_class_in_ctx(ctx: &mut CodegenCtx, alias: &str, cls: &ClassDefIR, pa
             optional: matches!(f.ty, TypeIR::Option(_)),
         })
         .collect();
+    if cls
+        .super_class
+        .as_deref()
+        .is_some_and(crate::emit_types::is_react_component_super)
+        && !cls.fields.iter().any(|f| f.name == "props")
+    {
+        infos.push(StructFieldInfo {
+            js_name: "props".to_string(),
+            rust_name: "props".to_string(),
+            ty: TypeIR::JsonValue,
+            optional: false,
+        });
+    }
     ctx.struct_fields.insert(alias.to_string(), infos.clone());
     ctx.struct_fields.insert(tid.clone(), infos);
     ctx.class_ctor_params
@@ -1007,6 +1021,7 @@ fn emit_single_module(
         boxed_fields,
         external_icon_imports: HashMap::new(),
         constants: HashMap::new(),
+        mutable_consts: HashMap::new(),
         helpers: HashMap::new(),
         helper_sigs: HashMap::new(),
         class_ctor_params: HashMap::new(),
@@ -1304,10 +1319,19 @@ fn emit_single_module(
         let props_rust = module_props_struct_info(module, comp).map(|(rn, _)| rn);
         let sig = build_component_sig(comp, module, props_rust.clone());
         let fn_name = sig.fn_name.clone();
+        if let Some(ref pr) = props_rust {
+            ctx.type_paths.insert(pr.clone(), pr.clone());
+        }
         ctx.component_sigs.insert(comp.name.clone(), sig);
         ctx.component_paths
             .insert(comp.name.clone(), (fn_name, props_rust));
     }
+    ctx.mutable_consts = collect_mutated_consts(
+        &module.constants,
+        &module.helpers,
+        &module.components,
+        &module.classes,
+    );
 
     // Emit header + imports + re-exports + module items.
     let mut sections = Vec::new();
@@ -1372,6 +1396,7 @@ fn emit_single_module(
                 fields,
                 &ctx.callback_types,
                 &ctx.boxed_fields,
+                &ctx,
             ));
         }
     }

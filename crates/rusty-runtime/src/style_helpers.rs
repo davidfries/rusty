@@ -1,6 +1,8 @@
 use std::any::TypeId;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use rusty_style::{
     CssStylesheet, NativeStyle, parse_inline_style, resolve_element_style,
     resolve_element_style_with_id,
@@ -136,7 +138,7 @@ pub fn js_typeof<T: 'static>(val: &T) -> String {
 }
 
 /// Lightweight JavaScript-compatible error type carrying a message string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsError {
     pub message: String,
 }

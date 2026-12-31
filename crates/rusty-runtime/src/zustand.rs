@@ -44,6 +44,11 @@ impl ZustandStore {
         }
     }
 
+    pub fn set_state_fn<F: FnOnce(Value) -> Value>(&self, f: F) {
+        let next = f(self.get_state());
+        self.set_state(next);
+    }
+
     pub fn subscribe<F: FnMut(Value) + 'static>(&self, _listener: F) -> Box<dyn FnMut()> {
         Box::new(|| {})
     }
@@ -76,6 +81,17 @@ impl ZustandSet {
     pub fn call(&self, partial: Value) {
         self.store.set_state(partial);
     }
+
+    pub fn update<F: FnOnce(Value) -> Value>(&self, f: F) {
+        let next = f(self.store.get_state());
+        self.store.set_state(next);
+    }
+}
+
+impl Serialize for ZustandSet {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
 }
 
 /// Getter handle passed to Zustand store initializer closures.
@@ -87,6 +103,12 @@ pub struct ZustandGet {
 impl ZustandGet {
     pub fn call(&self) -> Value {
         self.store.get_state()
+    }
+}
+
+impl Serialize for ZustandGet {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
     }
 }
 

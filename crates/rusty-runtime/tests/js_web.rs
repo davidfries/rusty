@@ -821,3 +821,388 @@ fn match_media_global_listeners_three_lazy_and_require_shims() {
     assert_eq!(js_lazy(|| ()), serde_json::Value::Null);
     assert_eq!(js_require("fs"), serde_json::Value::Null);
 }
+
+#[test]
+fn generic_callback_supports_return_values_and_preserves_default_unit() {
+    let unit_cb: Callback<i32> = Callback::new(|_| {});
+    unit_cb.call(5);
+
+    let ret_cb: Callback<f64, f64> = Callback::new(|x| x * 2.5);
+    assert_eq!(ret_cb.call(4.0), 10.0);
+    assert_eq!(ret_cb, ret_cb.clone());
+    assert_eq!(format!("{ret_cb:?}"), "Callback(..)");
+
+    let store = rusty_runtime::hooks::HookStore::new(CssStylesheet::default());
+    let mut cx = store.begin_render();
+    let hook_cb: Callback<i32, String> = cx.use_callback(|n| format!("n={n}"));
+    assert_eq!(hook_cb.call(7), "n=7");
+    let memo_cb: Callback<i32, i32> = cx.use_callback_deps(1i32, |n| n + 10);
+    assert_eq!(memo_cb.call(3), 13);
+}
+
+#[test]
+fn response_fetch_enhancements_and_error_info() {
+    let resp: Response = FetchResponse::new("hello bytes");
+    assert_eq!(resp.status, 200);
+    assert!(resp.ok);
+    assert!(resp.url.is_empty());
+    assert!(resp.headers.is_empty());
+    assert_eq!(resp.text(), "hello bytes");
+    assert_eq!(resp.array_buffer(), b"hello bytes".to_vec());
+
+    let default_resp = FetchResponse::default();
+    assert_eq!(default_resp.status, 0);
+    assert!(!default_resp.ok);
+    assert!(default_resp.body.is_empty());
+
+    let root_resp: rusty_runtime::Response = resp;
+    assert_eq!(root_resp.text(), "hello bytes");
+
+    let info = ErrorInfo {
+        component_stack: Some("at App\n  at Root".to_string()),
+    };
+    let json = serde_json::to_string(&info).expect("serialize ErrorInfo");
+    let parsed: ErrorInfo = serde_json::from_str(&json).expect("deserialize ErrorInfo");
+    assert_eq!(parsed, info);
+    assert_eq!(ErrorInfo::default().component_stack, None);
+    let _root_info: rusty_runtime::ErrorInfo = parsed;
+}
+
+#[test]
+fn dom_event_and_element_additions_work() {
+    let ev = DomEvent {
+        value: "typed".to_string(),
+        checked: true,
+        key: "Enter".to_string(),
+        code: "Enter".to_string(),
+        client_x: 10.0,
+        client_y: 20.0,
+        page_x: 30.0,
+        page_y: 40.0,
+        offset_x: 5.0,
+        offset_y: 6.0,
+        button: 0.0,
+        buttons: 1.0,
+        shift_key: true,
+        ctrl_key: false,
+        alt_key: false,
+        meta_key: true,
+        delta_x: 1.0,
+        delta_y: -2.0,
+        delta_z: 0.0,
+        pointer_id: 7.0,
+        pointer_type: "mouse".to_string(),
+        ..DomEvent::default()
+    };
+    ev.prevent_default();
+    ev.stop_propagation();
+    ev.stop_immediate_propagation();
+    assert_eq!(ev.value, "typed");
+    assert!(ev.checked);
+    assert_eq!(ev.pointer_type, "mouse");
+    let _root_ev: rusty_runtime::DomEvent = ev;
+
+    let mut parent = HTMLElement::new("div");
+    let child = HTMLElement::new("input");
+    let grandchild = HTMLElement::new("span");
+    let unrelated = HTMLElement::new("input");
+    assert!(!parent.is_connected);
+    assert!(parent.dataset.is_object());
+    child.select();
+    child.focus();
+    child.blur();
+    child.click();
+    child.remove();
+
+    let mut child_mut = child.clone();
+    child_mut.append_child(grandchild.clone());
+    parent.append_child(child_mut);
+    assert!(parent.contains(&parent));
+    assert!(parent.contains(&child));
+    assert!(parent.contains(&grandchild));
+    assert!(!parent.contains(&unrelated));
+    assert!(!parent.contains(&parent.clone_node(true)));
+
+    let canvas = HTMLCanvasElement::default();
+    canvas.style.set_property("width", "100%");
+    assert_eq!(canvas.style.get_property_value("width"), "100%");
+    assert!(canvas.dataset.is_object());
+}
+
+#[test]
+fn three_data_utils_half_float_roundtrips() {
+    let three = js_three();
+    let du: ThreeDataUtils = three.data_utils;
+    let _root_du: rusty_runtime::ThreeDataUtils = du.clone();
+
+    assert_eq!(du.to_half_float(0.0), 0x0000 as f64);
+    assert_eq!(du.to_half_float(-0.0), 0x8000 as f64);
+    assert_eq!(du.to_half_float(1.0), 0x3c00 as f64);
+    assert_eq!(du.to_half_float(-1.0), 0xbc00 as f64);
+    assert_eq!(du.to_half_float(0.5), 0x3800 as f64);
+    assert_eq!(du.to_half_float(65504.0), 0x7bff as f64);
+    assert_eq!(du.to_half_float(f64::INFINITY), 0x7c00 as f64);
+    assert_eq!(du.to_half_float(f64::NEG_INFINITY), 0xfc00 as f64);
+    assert_eq!(du.to_half_float(100_000.0), 0x7c00 as f64);
+    assert!(du.from_half_float(du.to_half_float(f64::NAN)).is_nan());
+
+    for val in [0.0, 1.0, -1.0, 0.5, 2.25, 65504.0, 5.960464477539063e-8] {
+        let h = du.to_half_float(val);
+        let back = du.from_half_float(h);
+        assert_eq!(back, val, "half-float roundtrip failed for {val} (h={h})");
+    }
+    assert!(du.from_half_float(0x8000 as f64).is_sign_negative());
+    assert_eq!(du.from_half_float(0x7c00 as f64), f64::INFINITY);
+    assert_eq!(du.from_half_float(0xfc00 as f64), f64::NEG_INFINITY);
+    assert!(du.from_half_float(0x7e00 as f64).is_nan());
+    // Subnormal rounding carry into smallest normal half (0x0400)
+    assert_eq!(
+        du.to_half_float(f32::from_bits(0x387f_ffff) as f64),
+        0x0400 as f64
+    );
+}
+
+#[test]
+fn js_index_value_handles_strings_numbers_and_serializable_enums() {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Field {
+        Name,
+        Count,
+    }
+
+    let obj = serde_json::json!({ "name": "studio", "count": 3, "1": "one" });
+    assert_eq!(js_index_value(&obj, "name"), serde_json::json!("studio"));
+    assert_eq!(
+        js_index_value(&obj, String::from("name")),
+        serde_json::json!("studio")
+    );
+    assert_eq!(js_index_value(&obj, Field::Name), serde_json::json!("studio"));
+    assert_eq!(js_index_value(&obj, Field::Count), serde_json::json!(3));
+    assert_eq!(js_index_value(&obj, 1usize), serde_json::json!("one"));
+    assert_eq!(js_index_value(&obj, 1.0_f64), serde_json::json!("one"));
+    assert_eq!(
+        js_index_value(&obj, serde_json::json!("name")),
+        serde_json::json!("studio")
+    );
+    assert_eq!(js_index_value(&obj, "missing"), serde_json::Value::Null);
+    assert_eq!(js_index_value(&obj, true), serde_json::Value::Null);
+
+    let arr = serde_json::json!(["a", "b", "c"]);
+    assert_eq!(js_index_value(&arr, 0usize), serde_json::json!("a"));
+    assert_eq!(js_index_value(&arr, 2.0_f64), serde_json::json!("c"));
+    assert_eq!(js_index_value(&arr, 1.5_f64), serde_json::Value::Null);
+    assert_eq!(js_index_value(&arr, -1.0_f64), serde_json::Value::Null);
+    assert_eq!(js_index_value(&arr, f64::NAN), serde_json::Value::Null);
+    assert_eq!(js_index_value(&arr, 9usize), serde_json::Value::Null);
+    assert_eq!(
+        rusty_runtime::js_index_value(&arr, 1usize),
+        serde_json::json!("b")
+    );
+}
+
+#[test]
+fn wave5_runtime_helpers_traits_and_shims() {
+    // Callback::default()
+    let unit_cb: Callback<i32> = Callback::default();
+    unit_cb.call(123);
+    let num_cb: Callback<String, f64> = Callback::default();
+    assert_eq!(num_cb.call("ignored".to_string()), 0.0);
+
+    // JsError Serialize / Deserialize roundtrip
+    let err = JsError {
+        message: "boom".to_string(),
+    };
+    let err_json = serde_json::to_string(&err).expect("serialize JsError");
+    let err_back: JsError = serde_json::from_str(&err_json).expect("deserialize JsError");
+    assert_eq!(err_back, err);
+
+    // ZustandSet::update, ZustandStore::set_state_fn, and Serialize for ZustandSet / ZustandGet
+    let store = zustand_create_2(|set: ZustandSet, get: ZustandGet| {
+        assert_eq!(
+            serde_json::to_value(&set).expect("serialize ZustandSet"),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            serde_json::to_value(&get).expect("serialize ZustandGet"),
+            serde_json::Value::Null
+        );
+        set.call(serde_json::json!({ "count": 1 }));
+        set.update(|prev| {
+            let n = prev["count"].as_i64().unwrap_or(0);
+            serde_json::json!({ "count": n + 4 })
+        });
+        serde_json::json!({ "patch": set, "read": get })
+    });
+    assert_eq!(store.get_state()["count"], serde_json::json!(5));
+    assert_eq!(store.get_state()["patch"], serde_json::Value::Null);
+    assert_eq!(store.get_state()["read"], serde_json::Value::Null);
+    store.set_state_fn(|prev| {
+        let n = prev["count"].as_i64().unwrap_or(0);
+        serde_json::json!({ "count": n * 2 })
+    });
+    assert_eq!(store.get_state()["count"], serde_json::json!(10));
+
+    // serde_json::Value helpers
+    let arr = serde_json::json!([10, 20]);
+    assert_eq!(
+        js_iter(&arr),
+        &[serde_json::json!(10), serde_json::json!(20)]
+    );
+    assert!(js_iter(&serde_json::json!({ "a": 1 })).is_empty());
+
+    let obj = serde_json::json!({ "x": 42 });
+    assert_eq!(js_prop(&obj, "x"), serde_json::json!(42));
+    assert_eq!(js_prop(&obj, "missing"), serde_json::Value::Null);
+    assert_eq!(js_prop(&arr, "x"), serde_json::Value::Null);
+
+    assert_eq!(js_as_f64(&serde_json::json!(3.5)), 3.5);
+    assert_eq!(js_as_f64(&serde_json::json!(true)), 1.0);
+    assert_eq!(js_as_f64(&serde_json::json!(false)), 0.0);
+    assert_eq!(js_as_f64(&serde_json::json!("  42.25 ")), 42.25);
+    assert_eq!(js_as_f64(&serde_json::json!("")), 0.0);
+    assert_eq!(js_as_f64(&serde_json::json!("   ")), 0.0);
+    assert!(js_as_f64(&serde_json::json!("nope")).is_nan());
+    assert_eq!(js_as_f64(&serde_json::Value::Null), 0.0);
+
+    assert!(js_is_finite(0.0));
+    assert!(js_is_finite(-12.5));
+    assert!(!js_is_finite(f64::NAN));
+    assert!(!js_is_finite(f64::INFINITY));
+    assert!(!js_is_finite(f64::NEG_INFINITY));
+
+    // Web/JS type shims and crate-root re-exports
+    let _p: Promise = rusty_runtime::Promise::default();
+    let _w: Window = rusty_runtime::Window::default();
+    assert_eq!(_w.inner_width, 1100.0);
+    assert_eq!(_w.inner_height, 760.0);
+    let _u: IUniform = serde_json::json!({ "value": 1.0 });
+    let _root_u: rusty_runtime::IUniform = _u;
+
+    let ws = WebSocket::new("wss://example.com/ws");
+    assert_eq!(ws.url, "wss://example.com/ws");
+    assert_eq!(ws.ready_state, 0.0);
+    ws.send(serde_json::json!({ "hi": true }));
+    ws.add_event_listener("open", || {});
+    ws.remove_event_listener("open", || {});
+    ws.close();
+    let _root_ws: rusty_runtime::WebSocket = ws;
+
+    let css: JsCss = js_css();
+    assert_eq!(css.escape("foo.bar"), r"foo\.bar");
+    assert_eq!(css.escape("1abc"), r"\31 abc");
+    assert_eq!(css.escape("-2x"), r"-\32 x");
+    assert_eq!(css.escape("-"), r"\-");
+    assert_eq!(css.escape("a\0b"), "a\u{FFFD}b");
+    assert!(css.supports("display", "grid"));
+    let _root_css: rusty_runtime::JsCss = rusty_runtime::js_css();
+
+    let wasm: JsWebAssembly = js_web_assembly();
+    assert!(!wasm.validate(&[0x00, 0x61, 0x73, 0x6d]));
+    let _root_wasm: rusty_runtime::JsWebAssembly = rusty_runtime::js_web_assembly();
+
+    let _root_iter = rusty_runtime::js_iter(&arr);
+    assert_eq!(rusty_runtime::js_prop(&obj, "x"), serde_json::json!(42));
+    assert_eq!(rusty_runtime::js_as_f64(&serde_json::json!(7)), 7.0);
+    assert!(rusty_runtime::js_is_finite(1.0));
+
+    // AbortSignal::abort()
+    let aborted = AbortSignal::abort();
+    assert!(aborted.aborted());
+    assert_eq!(aborted.reason().as_deref(), Some("AbortError"));
+
+    // CSSStyleDeclaration explicit fields
+    let mut style = CSSStyleDeclaration::default();
+    style.width = "100px".into();
+    style.height = "50px".into();
+    style.left = "1px".into();
+    style.top = "2px".into();
+    style.right = "3px".into();
+    style.bottom = "4px".into();
+    style.display = "flex".into();
+    style.opacity = "0.5".into();
+    style.transform = "scale(1)".into();
+    style.cursor = "pointer".into();
+    assert_eq!(style.width, "100px");
+    assert_eq!(style.height, "50px");
+    assert_eq!(style.cursor, "pointer");
+}
+
+#[test]
+fn wave6_runtime_helpers_promise_future_canvas_and_window_storage() {
+    // js_as_string (prelude & crate root)
+    assert_eq!(js_as_string(&serde_json::json!("hello")), "hello");
+    assert_eq!(js_as_string(&serde_json::Value::Null), "");
+    assert_eq!(js_as_string(&serde_json::json!(true)), "true");
+    assert_eq!(js_as_string(&serde_json::json!(false)), "false");
+    assert_eq!(js_as_string(&serde_json::json!(42)), "42");
+    assert_eq!(js_as_string(&serde_json::json!(3.5)), "3.5");
+    assert_eq!(
+        rusty_runtime::js_as_string(&serde_json::json!([1, 2])),
+        "[1,2]"
+    );
+
+    // js_val_len (prelude & crate root)
+    assert_eq!(js_val_len(&serde_json::json!([10, 20, 30])), 3.0);
+    assert_eq!(js_val_len(&serde_json::json!("héllo")), 5.0);
+    assert_eq!(js_val_len(&serde_json::json!({ "a": 1, "b": 2 })), 2.0);
+    assert_eq!(rusty_runtime::js_val_len(&serde_json::json!(123)), 0.0);
+    assert_eq!(js_val_len(&serde_json::json!(true)), 0.0);
+    assert_eq!(js_val_len(&serde_json::Value::Null), 0.0);
+
+    // Future impl for JsPromiseStub
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let resolved = rt.block_on(JsPromiseStub);
+    assert_eq!(resolved, serde_json::Value::Null);
+
+    // CanvasRenderingContext2D defaults and new fields
+    let mut ctx = CanvasRenderingContext2D::default();
+    assert_eq!(ctx.text_baseline, "alphabetic");
+    assert_eq!(ctx.text_align, "start");
+    assert_eq!(ctx.miter_limit, 10.0);
+    assert_eq!(ctx.global_composite_operation, "source-over");
+    assert_eq!(ctx.shadow_offset_x, 0.0);
+    assert_eq!(ctx.shadow_offset_y, 0.0);
+    assert!(ctx.image_smoothing_enabled);
+    ctx.text_baseline = "middle".to_string();
+    ctx.miter_limit = 4.0;
+    ctx.global_composite_operation = "multiply".to_string();
+    ctx.shadow_offset_x = 2.0;
+    ctx.shadow_offset_y = -3.0;
+    ctx.image_smoothing_enabled = false;
+    assert_eq!(ctx.text_baseline, "middle");
+    assert_eq!(ctx.miter_limit, 4.0);
+    assert_eq!(ctx.global_composite_operation, "multiply");
+    assert_eq!(ctx.shadow_offset_x, 2.0);
+    assert_eq!(ctx.shadow_offset_y, -3.0);
+    assert!(!ctx.image_smoothing_enabled);
+
+    // JsWindow.local_storage and JsWindow.session_storage are independent
+    let win = js_window();
+    win.local_storage.clear();
+    win.session_storage.clear();
+    assert_eq!(win.local_storage.length(), 0.0);
+    assert_eq!(win.session_storage.length(), 0.0);
+
+    win.local_storage.set_item("theme", "dark");
+    assert_eq!(win.local_storage.get_item("theme").as_deref(), Some("dark"));
+    assert_eq!(
+        rusty_runtime::storage::get_item("theme").as_deref(),
+        Some("dark")
+    );
+    assert_eq!(win.session_storage.get_item("theme"), None);
+
+    win.session_storage.set_item("draft", "hello");
+    assert_eq!(
+        win.session_storage.get_item("draft").as_deref(),
+        Some("hello")
+    );
+    assert_eq!(win.local_storage.get_item("draft"), None);
+    assert_eq!(win.local_storage.length(), 1.0);
+    assert_eq!(win.session_storage.length(), 1.0);
+
+    win.local_storage.remove_item("theme");
+    assert_eq!(win.local_storage.get_item("theme"), None);
+    win.session_storage.clear();
+    assert_eq!(win.session_storage.length(), 0.0);
+}

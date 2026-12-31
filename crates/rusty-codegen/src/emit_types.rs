@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_ir::{
-    AppIR, ArrowBody, AttrValue, ClassDefIR, ComponentIR, ExprIR, FieldDef, GeometryIR, HookIR,
-    LocalBindingIR, MaterialIR, OptionalChainOp, ParamIR, RouteNode, SceneNodeIR, SpreadItem,
-    StmtIR, TemplatePart, TypeDef, TypeIR, Vec3IR, ViewNodeIR, sanitize_rust_ident, to_pascal_case,
+    AppIR, ArrowBody, AttrValue, ClassDefIR, ComponentIR, ExprIR, FieldDef, GeometryIR, HelperFnIR,
+    HookIR, LocalBindingIR, MaterialIR, OptionalChainOp, ParamIR, RouteNode, SceneNodeIR,
+    SpreadItem, StmtIR, TemplatePart, TypeDef, TypeIR, Vec3IR, ViewNodeIR, sanitize_rust_ident,
+    to_pascal_case,
 };
 
 use crate::emit_expr::{
@@ -1028,32 +1029,51 @@ pub(crate) fn collect_inline_structs_from_module(
     }
 }
 
-/// Convert a [`TypeIR`] into its Rust type syntax.
+/// Convert a [`TypeIR`] into its Rust type syntax without module-level path qualification.
 pub fn type_ir_to_rust(ty: &TypeIR) -> String {
+    type_ir_to_rust_impl(ty, None)
+}
+
+/// Convert a [`TypeIR`] into its Rust type syntax, qualifying types via `ctx.type_paths` in module mode.
+pub fn type_ir_to_rust_in_ctx(ty: &TypeIR, ctx: &CodegenCtx) -> String {
+    type_ir_to_rust_impl(ty, Some(ctx))
+}
+
+fn type_ir_to_rust_impl(ty: &TypeIR, ctx: Option<&CodegenCtx>) -> String {
     match ty {
         TypeIR::String => "String".to_string(),
         TypeIR::Number => "f64".to_string(),
         TypeIR::Bool => "bool".to_string(),
         TypeIR::Void | TypeIR::Null => "()".to_string(),
-        TypeIR::Array(inner) => format!("Vec<{}>", type_ir_to_rust(inner)),
+        TypeIR::Array(inner) => format!("Vec<{}>", type_ir_to_rust_impl(inner, ctx)),
         TypeIR::Tuple(items) => {
             if items.is_empty() {
                 "()".to_string()
             } else if items.len() == 1 {
-                format!("({},)", type_ir_to_rust(&items[0]))
+                format!("({},)", type_ir_to_rust_impl(&items[0], ctx))
             } else {
                 format!(
                     "({})",
                     items
                         .iter()
-                        .map(type_ir_to_rust)
+                        .map(|t| type_ir_to_rust_impl(t, ctx))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
             }
         }
-        TypeIR::Option(inner) => format!("Option<{}>", type_ir_to_rust(inner)),
-        TypeIR::Map(k, v) => format!("HashMap<{}, {}>", type_ir_to_rust(k), type_ir_to_rust(v)),
+        TypeIR::Option(inner) => format!("Option<{}>", type_ir_to_rust_impl(inner, ctx)),
+        TypeIR::Map(k, v) => {
+            let k_r = ctx
+                .map(|c| c.resolve_alias(k))
+                .unwrap_or_else(|| k.as_ref());
+            let k_rust = match k_r {
+                TypeIR::Number => "i64".to_string(),
+                TypeIR::Any | TypeIR::JsonValue => "String".to_string(),
+                _ => type_ir_to_rust_impl(k, ctx),
+            };
+            format!("HashMap<{k_rust}, {}>", type_ir_to_rust_impl(v, ctx))
+        }
         TypeIR::InlineStruct(fields) => inline_struct_name(fields),
         TypeIR::Named(name) => {
             let is_three = name.starts_with("THREE.");
@@ -1062,13 +1082,19 @@ pub fn type_ir_to_rust(ty: &TypeIR) -> String {
                 .or_else(|| name.strip_prefix("THREE."))
                 .unwrap_or(name.as_str());
             if !is_three && is_dom_event_type_name(stripped) {
-                if stripped == "KeyboardEvent" {
-                    "KeyboardEvent".to_string()
-                } else {
-                    "()".to_string()
+                match stripped {
+                    "KeyboardEvent" => "KeyboardEvent".to_string(),
+                    "PointerEvent" | "MouseEvent" | "TouchEvent" | "WheelEvent" | "FocusEvent"
+                    | "SyntheticEvent" => "DomEvent".to_string(),
+                    _ => "()".to_string(),
                 }
             } else {
                 match stripped {
+                    "ReactPointerEvent" => "DomEvent".to_string(),
+                    "Promise" => "Promise".to_string(),
+                    "WebSocket" => "WebSocket".to_string(),
+                    "IUniform" => "IUniform".to_string(),
+                    "Window" => "Window".to_string(),
                     "ReactNode" | "JSX.Element" | "ReactElement" => "VNode".to_string(),
                     "CSSProperties" => "NativeStyle".to_string(),
                     "JsError" | "Error" | "TypeError" | "RangeError" | "ReferenceError"
@@ -1097,6 +1123,9 @@ pub fn type_ir_to_rust(ty: &TypeIR) -> String {
                     "HTMLCanvasElement" => "HTMLCanvasElement".to_string(),
                     "HTMLAudioElement" => "HTMLAudioElement".to_string(),
                     "HTMLInputElement" => "HTMLInputElement".to_string(),
+                    "Response" => "Response".to_string(),
+                    "ErrorInfo" => "ErrorInfo".to_string(),
+                    "DomEvent" => "DomEvent".to_string(),
                     "Document" | "JsDocument" => "JsDocument".to_string(),
                     "DOMRect" => "DOMRect".to_string(),
                     "CSSStyleDeclaration" => "CSSStyleDeclaration".to_string(),
@@ -1379,44 +1408,59 @@ pub fn type_ir_to_rust(ty: &TypeIR) -> String {
                         "HTMLElement".to_string()
                     }
                     other if other.starts_with("JsSet<") => other.to_string(),
-                    _ => type_ident(stripped),
+                    _ => {
+                        if let Some(ctx) = ctx
+                            && ctx.module_mode
+                            && let Some(path) = ctx
+                                .type_paths
+                                .get(stripped)
+                                .or_else(|| ctx.type_paths.get(name))
+                                .or_else(|| ctx.type_paths.get(&type_ident(stripped)))
+                        {
+                            path.clone()
+                        } else {
+                            type_ident(stripped)
+                        }
+                    }
                 }
             }
         }
         TypeIR::Callback { params, ret } => {
-            if !matches!(ret.as_ref(), TypeIR::Void | TypeIR::Null | TypeIR::Any) {
-                let p_list = params
-                    .iter()
-                    .map(type_ir_to_rust)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("Box<dyn FnMut({p_list}) -> {}>", type_ir_to_rust(ret))
-            } else if params.is_empty() {
-                "Callback<()>".to_string()
+            let arg_ty = if params.is_empty() {
+                "()".to_string()
             } else if params.len() == 1 {
-                format!("Callback<{}>", type_ir_to_rust(&params[0]))
+                type_ir_to_rust_impl(&params[0], ctx)
             } else {
                 let tuple = params
                     .iter()
-                    .map(type_ir_to_rust)
+                    .map(|p| type_ir_to_rust_impl(p, ctx))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("Callback<({tuple})>")
+                format!("({tuple})")
+            };
+            if !matches!(ret.as_ref(), TypeIR::Void | TypeIR::Null | TypeIR::Any) {
+                format!("Callback<{arg_ty}, {}>", type_ir_to_rust_impl(ret, ctx))
+            } else {
+                format!("Callback<{arg_ty}>")
             }
         }
         TypeIR::JsonValue | TypeIR::Any => "serde_json::Value".to_string(),
     }
 }
 
-/// Convert a struct field or prop type to Rust, wrapping `optional` fields in `Option<T>`.
-pub fn field_type_to_rust(ty: &TypeIR, optional: bool) -> String {
+/// Convert a struct field or prop type to Rust, qualifying user types via `ctx.type_paths`.
+pub fn field_type_to_rust_in_ctx(ty: &TypeIR, optional: bool, ctx: &CodegenCtx) -> String {
+    field_type_to_rust_opt(ty, optional, Some(ctx))
+}
+
+fn field_type_to_rust_opt(ty: &TypeIR, optional: bool, ctx: Option<&CodegenCtx>) -> String {
     if optional {
         match ty {
-            TypeIR::Option(_) => type_ir_to_rust(ty),
-            _ => format!("Option<{}>", type_ir_to_rust(ty)),
+            TypeIR::Option(_) => type_ir_to_rust_impl(ty, ctx),
+            _ => format!("Option<{}>", type_ir_to_rust_impl(ty, ctx)),
         }
     } else {
-        type_ir_to_rust(ty)
+        type_ir_to_rust_impl(ty, ctx)
     }
 }
 
@@ -1487,7 +1531,7 @@ pub(crate) fn collect_callback_types_from_defs(types: &[TypeDef]) -> HashSet<Str
     set
 }
 
-fn is_non_serializable_type_name(stripped: &str) -> bool {
+pub(crate) fn is_non_serializable_type_name(stripped: &str) -> bool {
     if (stripped.starts_with("HTML") || stripped.starts_with("SVG"))
         && stripped.ends_with("Element")
     {
@@ -1692,6 +1736,26 @@ fn is_non_serializable_type_name(stripped: &str) -> bool {
             | "ForwardedRef"
             | "LegacyRef"
             | "Ref"
+            | "Response"
+            | "FetchResponse"
+            | "DomEvent"
+            | "ReactPointerEvent"
+            | "PointerEvent"
+            | "MouseEvent"
+            | "TouchEvent"
+            | "WheelEvent"
+            | "FocusEvent"
+            | "SyntheticEvent"
+            | "Promise"
+            | "WebSocket"
+            | "Window"
+            | "JsCss"
+            | "JsWebAssembly"
+            | "ThreeDataUtils"
+            | "ThreeNamespace"
+            | "ZustandStore"
+            | "ZustandSet"
+            | "ZustandGet"
     )
 }
 
@@ -1714,6 +1778,7 @@ pub(crate) fn emit_type_def(
                 has_cb,
                 has_children,
                 &ctx.boxed_fields,
+                Some(ctx),
             );
             (rust_type_name, code)
         }
@@ -1724,7 +1789,10 @@ pub(crate) fn emit_type_def(
         }
         TypeDef::Alias { name, target, .. } => {
             let rust_type_name = type_ident(name);
-            let code = format!("pub type {rust_type_name} = {};", type_ir_to_rust(target));
+            let code = format!(
+                "pub type {rust_type_name} = {};",
+                type_ir_to_rust_in_ctx(target, ctx)
+            );
             (rust_type_name, code)
         }
     }
@@ -1759,11 +1827,12 @@ pub(crate) fn emit_props_struct(
         .any(|f| type_contains_callback(&f.ty, &ctx.callback_types));
     Some((
         props_name.clone(),
-        emit_props_struct_def(&props_name, &fields, has_cb, comp.has_children),
+        emit_props_struct_def(&props_name, &fields, has_cb, comp.has_children, ctx),
     ))
 }
 
-/// Emit a module-level constant as a helper function (`pub fn const_<name>() -> T`).
+/// Emit a module-level constant as a helper function (`pub fn const_<name>() -> T`),
+/// or as a `thread_local!` `RefCell` + getter + setter when mutated anywhere in the module.
 pub(crate) fn emit_const_fn(binding: &LocalBindingIR, ctx: &CodegenCtx) -> String {
     let fn_name = const_fn_name(&binding.name);
     let inferred_ty = binding
@@ -1772,11 +1841,17 @@ pub(crate) fn emit_const_fn(binding: &LocalBindingIR, ctx: &CodegenCtx) -> Strin
         .or_else(|| infer_const_type(&binding.init, ctx))
         .or_else(|| crate::emit_expr::infer_expr_type(&binding.init, ctx, &Scope::new()))
         .unwrap_or(TypeIR::JsonValue);
-    let ret_ty = type_ir_to_rust(&inferred_ty);
+    let ret_ty = type_ir_to_rust_in_ctx(&inferred_ty, ctx);
     let mut scope = Scope::new();
     scope.expected_type = Some(inferred_ty);
     let body = emit_expr(&binding.init, ctx, &scope);
-    format!("pub fn {fn_name}() -> {ret_ty} {{\n    {body}\n}}")
+    if let Some(cell_name) = ctx.mutable_consts.get(&binding.name) {
+        format!(
+            "thread_local! {{\n    static {cell_name}: std::cell::RefCell<{ret_ty}> = std::cell::RefCell::new({body});\n}}\n\npub fn {fn_name}() -> {ret_ty} {{\n    {cell_name}.with(|__c| __c.borrow().clone())\n}}\n\npub fn set_{fn_name}(__val: {ret_ty}) {{\n    {cell_name}.with(|__c| *__c.borrow_mut() = __val);\n}}"
+        )
+    } else {
+        format!("pub fn {fn_name}() -> {ret_ty} {{\n    {body}\n}}")
+    }
 }
 
 /// Emit a minimal `src/types.rs` for module mode containing only shared content-hashed `Inline*` structs.
@@ -1803,7 +1878,7 @@ pub(crate) fn emit_inline_structs_only(
         let has_cb = fields
             .iter()
             .any(|f| type_contains_callback(&f.ty, callback_types));
-        sections.push(emit_struct_def(name, fields, has_cb, false, boxed_fields));
+        sections.push(emit_struct_def(name, fields, has_cb, false, boxed_fields, None));
     }
     format!("{}\n", sections.join("\n\n"))
 }
@@ -1814,11 +1889,12 @@ pub(crate) fn emit_inline_struct_def(
     fields: &[FieldDef],
     callback_types: &HashSet<String>,
     boxed_fields: &HashSet<(String, String)>,
+    ctx: &CodegenCtx,
 ) -> String {
     let has_cb = fields
         .iter()
         .any(|f| type_contains_callback(&f.ty, callback_types));
-    emit_struct_def(name, fields, has_cb, false, boxed_fields)
+    emit_struct_def(name, fields, has_cb, false, boxed_fields, Some(ctx))
 }
 
 /// Return `true` if `ty` can be referenced directly from `src/types.rs` without importing any
@@ -1955,6 +2031,21 @@ fn is_builtin_runtime_type_name(stripped: &str) -> bool {
             | "UseBoundStore"
             | "StoreApi"
             | "StateCreator"
+            | "ZustandStore"
+            | "ZustandSet"
+            | "ZustandGet"
+            | "Response"
+            | "FetchResponse"
+            | "ErrorInfo"
+            | "DomEvent"
+            | "Promise"
+            | "WebSocket"
+            | "IUniform"
+            | "Window"
+            | "JsCss"
+            | "JsWebAssembly"
+            | "ThreeDataUtils"
+            | "ThreeNamespace"
             | "WebGPURenderer"
             | "QuadMesh"
             | "UniformNode"
@@ -2196,6 +2287,7 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
                 has_cb,
                 false,
                 &ctx.boxed_fields,
+                Some(ctx),
             ));
         }
     }
@@ -2291,10 +2383,19 @@ fn is_known_runtime_base_class(name: &str) -> bool {
     )
 }
 
+pub(crate) fn is_react_component_super(super_class: &str) -> bool {
+    super_class == "Component"
+        || super_class == "PureComponent"
+        || super_class.ends_with(".Component")
+        || super_class.ends_with(".PureComponent")
+}
+
 pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
     let class_name = type_ident(&cls.name);
     let inner_name = format!("{class_name}Inner");
     let mut out = Vec::new();
+    let needs_react_props = cls.super_class.as_deref().is_some_and(is_react_component_super)
+        && !cls.fields.iter().any(|f| f.name == "props");
 
     let mut inner_lines = vec![
         "#[derive(Clone)]".to_string(),
@@ -2306,9 +2407,12 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
         {
             ctx.rust_type_path(parent_name)
         } else {
-            type_ir_to_rust(&TypeIR::Named(parent_name.clone()))
+            type_ir_to_rust_in_ctx(&TypeIR::Named(parent_name.clone()), ctx)
         };
         inner_lines.push(format!("    pub(crate) base: {parent_rust},"));
+    }
+    if needs_react_props {
+        inner_lines.push("    pub(crate) props: serde_json::Value,".to_string());
     }
     for f in &cls.fields {
         let fname = if f.rust_name.is_empty() {
@@ -2318,7 +2422,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
         };
         inner_lines.push(format!(
             "    pub(crate) {fname}: {},",
-            type_ir_to_rust(&f.ty)
+            type_ir_to_rust_in_ctx(&f.ty, ctx)
         ));
     }
     inner_lines.push("}".to_string());
@@ -2349,7 +2453,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
                     is_fetch_response: false,
                 },
             );
-            format!("{rp}: {}", type_ir_to_rust(ty))
+            format!("{rp}: {}", type_ir_to_rust_in_ctx(ty, ctx))
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -2386,6 +2490,9 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
             "Default::default()".to_string()
         };
         init_fields.push(format!("            base: {base_init},"));
+    }
+    if needs_react_props {
+        init_fields.push("            props: serde_json::Value::Null,".to_string());
     }
 
     let mut hoisted_ctor_fields: HashSet<String> = HashSet::new();
@@ -2491,7 +2598,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
                         is_fetch_response: false,
                     },
                 );
-                format!("{rp}: {}", type_ir_to_rust(ty))
+                format!("{rp}: {}", type_ir_to_rust_in_ctx(ty, ctx))
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -2504,7 +2611,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
             .return_type
             .as_ref()
             .filter(|t| !matches!(t, TypeIR::Void))
-            .map(|t| format!(" -> {}", type_ir_to_rust(t)))
+            .map(|t| format!(" -> {}", type_ir_to_rust_in_ctx(t, ctx)))
             .unwrap_or_default();
         let async_kw = if m.is_async { "async " } else { "" };
         let mutables = find_reassigned_locals(&m.body);
@@ -2546,7 +2653,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
                     .map(|p| {
                         let rp = var_ident(&p.name);
                         let ty = p.ty.as_ref().unwrap_or(&TypeIR::Any);
-                        format!("{rp}: {}", type_ir_to_rust(ty))
+                        format!("{rp}: {}", type_ir_to_rust_in_ctx(ty, ctx))
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -2565,7 +2672,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
                     .return_type
                     .as_ref()
                     .filter(|t| !matches!(t, TypeIR::Void))
-                    .map(|t| format!(" -> {}", type_ir_to_rust(t)))
+                    .map(|t| format!(" -> {}", type_ir_to_rust_in_ctx(t, ctx)))
                     .unwrap_or_default();
                 let async_kw = if m.is_async { "async " } else { "" };
                 let await_suffix = if m.is_async { ".await" } else { "" };
@@ -2588,6 +2695,7 @@ fn emit_struct_def(
     has_callback: bool,
     has_children: bool,
     boxed_fields: &HashSet<(String, String)>,
+    ctx: Option<&CodegenCtx>,
 ) -> String {
     let mut lines = Vec::new();
     if has_callback {
@@ -2629,15 +2737,15 @@ fn emit_struct_def(
         } else if boxed_fields.contains(&(name.to_string(), rust_name.clone())) {
             if field.optional || matches!(&field.ty, TypeIR::Option(_)) {
                 let inner = match &field.ty {
-                    TypeIR::Option(inner) => type_ir_to_rust(inner),
-                    other => type_ir_to_rust(other),
+                    TypeIR::Option(inner) => type_ir_to_rust_impl(inner, ctx),
+                    other => type_ir_to_rust_impl(other, ctx),
                 };
                 format!("Option<Box<{inner}>>")
             } else {
-                format!("Box<{}>", type_ir_to_rust(&field.ty))
+                format!("Box<{}>", type_ir_to_rust_impl(&field.ty, ctx))
             }
         } else {
-            field_type_to_rust(&field.ty, field.optional)
+            field_type_to_rust_opt(&field.ty, field.optional, ctx)
         };
         lines.push(format!("    pub {rust_name}: {field_ty},"));
     }
@@ -2653,6 +2761,7 @@ fn emit_props_struct_def(
     fields: &[FieldDef],
     has_callback: bool,
     has_children: bool,
+    ctx: &CodegenCtx,
 ) -> String {
     let mut lines = Vec::new();
     if has_callback {
@@ -2680,7 +2789,7 @@ fn emit_props_struct_def(
             ) {
             "Vec<VNode>".to_string()
         } else {
-            field_type_to_rust(&field.ty, field.optional)
+            field_type_to_rust_in_ctx(&field.ty, field.optional, ctx)
         };
         lines.push(format!("    pub {rust_name}: {field_ty},"));
     }
@@ -2750,6 +2859,10 @@ fn infer_const_type(expr: &ExprIR, ctx: &CodegenCtx) -> Option<TypeIR> {
         ExprIR::New { callee, .. } => match callee.as_ref() {
             ExprIR::Ident(name) => match name.as_str() {
                 "Set" => Some(TypeIR::Named("JsSet<String>".to_string())),
+                "Map" | "WeakMap" => Some(TypeIR::Map(
+                    Box::new(TypeIR::String),
+                    Box::new(TypeIR::Any),
+                )),
                 "Date" => Some(TypeIR::Named("JsDate".to_string())),
                 "RegExp" => Some(TypeIR::Named("JsRegExp".to_string())),
                 "Float32Array" | "Float64Array" => Some(TypeIR::Named("Float32Array".to_string())),
@@ -2776,7 +2889,650 @@ fn infer_const_type(expr: &ExprIR, ctx: &CodegenCtx) -> Option<TypeIR> {
             }
             _ => None,
         },
+        ExprIR::Call { callee, .. }
+            if matches!(callee.as_ref(), ExprIR::Ident(n) if n == "create")
+                && !ctx.helpers.contains_key("create") =>
+        {
+            Some(TypeIR::Named("ZustandStore".to_string()))
+        }
         ExprIR::Ident(name) => ctx.constants.get(name).and_then(|(_, ty)| ty.clone()),
         _ => None,
+    }
+}
+
+/// Scan local module items for any assignment, update, or delete mutating a local constant.
+/// Returns a map from both the JS name and `var_ident(name)` to the `thread_local!` static name.
+pub(crate) fn collect_mutated_consts(
+    constants: &[LocalBindingIR],
+    helpers: &[HelperFnIR],
+    components: &[ComponentIR],
+    classes: &[ClassDefIR],
+) -> HashMap<String, String> {
+    let const_names: HashSet<&str> = constants.iter().map(|c| c.name.as_str()).collect();
+    if const_names.is_empty() {
+        return HashMap::new();
+    }
+    let mut mutated: HashSet<String> = HashSet::new();
+
+    for c in constants {
+        scan_expr_for_const_mutations(&c.init, &const_names, &HashSet::new(), &mut mutated);
+    }
+    for h in helpers {
+        let mut shadowed: HashSet<String> = h.params.iter().map(|p| p.name.clone()).collect();
+        scan_stmts_for_const_mutations(&h.body, &const_names, &mut shadowed, &mut mutated);
+    }
+    for comp in components {
+        let mut shadowed: HashSet<String> = comp.props.iter().map(|p| p.name.clone()).collect();
+        for hook in &comp.hooks {
+            match hook {
+                HookIR::UseState {
+                    state_var,
+                    setter_var,
+                    initial,
+                    ..
+                } => {
+                    scan_expr_for_const_mutations(initial, &const_names, &shadowed, &mut mutated);
+                    shadowed.insert(state_var.clone());
+                    shadowed.insert(setter_var.clone());
+                }
+                HookIR::UseRef {
+                    var_name, initial, ..
+                } => {
+                    scan_expr_for_const_mutations(initial, &const_names, &shadowed, &mut mutated);
+                    shadowed.insert(var_name.clone());
+                }
+                HookIR::UseMemo {
+                    var_name,
+                    body,
+                    deps,
+                    ..
+                } => {
+                    for d in deps {
+                        scan_expr_for_const_mutations(d, &const_names, &shadowed, &mut mutated);
+                    }
+                    scan_arrow_body_for_const_mutations(body, &[], &const_names, &shadowed, &mut mutated);
+                    shadowed.insert(var_name.clone());
+                }
+                HookIR::UseCallback {
+                    var_name,
+                    params,
+                    body,
+                    deps,
+                } => {
+                    for d in deps {
+                        scan_expr_for_const_mutations(d, &const_names, &shadowed, &mut mutated);
+                    }
+                    let mut inner = shadowed.clone();
+                    for p in params {
+                        inner.insert(p.name.clone());
+                    }
+                    scan_stmts_for_const_mutations(body, &const_names, &mut inner, &mut mutated);
+                    shadowed.insert(var_name.clone());
+                }
+                HookIR::UseEffect { body, deps, .. }
+                | HookIR::UseLayoutEffect { body, deps, .. } => {
+                    if let Some(d) = deps {
+                        for e in d {
+                            scan_expr_for_const_mutations(e, &const_names, &shadowed, &mut mutated);
+                        }
+                    }
+                    let mut inner = shadowed.clone();
+                    scan_stmts_for_const_mutations(body, &const_names, &mut inner, &mut mutated);
+                }
+                HookIR::UseFrame {
+                    delta_var,
+                    elapsed_var,
+                    body,
+                } => {
+                    let mut inner = shadowed.clone();
+                    inner.insert(delta_var.clone());
+                    if let Some(ev) = elapsed_var {
+                        inner.insert(ev.clone());
+                    }
+                    scan_stmts_for_const_mutations(body, &const_names, &mut inner, &mut mutated);
+                }
+                HookIR::UseReducer {
+                    state_var,
+                    dispatch_var,
+                    reducer,
+                    initial,
+                    ..
+                } => {
+                    scan_expr_for_const_mutations(reducer, &const_names, &shadowed, &mut mutated);
+                    scan_expr_for_const_mutations(initial, &const_names, &shadowed, &mut mutated);
+                    shadowed.insert(state_var.clone());
+                    shadowed.insert(dispatch_var.clone());
+                }
+                HookIR::UseNavigate { var_name }
+                | HookIR::UseParams { var_name }
+                | HookIR::UseLocation { var_name }
+                | HookIR::UseContext { var_name, .. }
+                | HookIR::UseId { var_name } => {
+                    shadowed.insert(var_name.clone());
+                }
+                HookIR::UseSearchParams {
+                    params_var,
+                    setter_var,
+                } => {
+                    shadowed.insert(params_var.clone());
+                    if let Some(sv) = setter_var {
+                        shadowed.insert(sv.clone());
+                    }
+                }
+                HookIR::UseTransition {
+                    is_pending_var,
+                    start_var,
+                } => {
+                    shadowed.insert(is_pending_var.clone());
+                    shadowed.insert(start_var.clone());
+                }
+                HookIR::UseDeferredValue {
+                    var_name, value, ..
+                } => {
+                    scan_expr_for_const_mutations(value, &const_names, &shadowed, &mut mutated);
+                    shadowed.insert(var_name.clone());
+                }
+            }
+        }
+        for local in &comp.locals {
+            scan_expr_for_const_mutations(&local.init, &const_names, &shadowed, &mut mutated);
+            shadowed.insert(local.name.clone());
+        }
+        for handler in &comp.handlers {
+            let mut inner = shadowed.clone();
+            for p in &handler.params {
+                inner.insert(p.name.clone());
+            }
+            scan_stmts_for_const_mutations(&handler.body, &const_names, &mut inner, &mut mutated);
+            shadowed.insert(handler.name.clone());
+        }
+        scan_view_for_const_mutations(&comp.body, &const_names, &shadowed, &mut mutated);
+    }
+    for cls in classes {
+        for f in &cls.fields {
+            if let Some(init) = &f.initial {
+                scan_expr_for_const_mutations(init, &const_names, &HashSet::new(), &mut mutated);
+            }
+        }
+        let mut ctor_shadowed: HashSet<String> = cls
+            .constructor_params
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        scan_stmts_for_const_mutations(
+            &cls.constructor_body,
+            &const_names,
+            &mut ctor_shadowed,
+            &mut mutated,
+        );
+        for m in &cls.methods {
+            let mut inner: HashSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+            scan_stmts_for_const_mutations(&m.body, &const_names, &mut inner, &mut mutated);
+        }
+    }
+
+    let mut cells = HashMap::new();
+    for c in constants {
+        if mutated.contains(&c.name) {
+            let base = const_fn_name(&c.name);
+            let upper = base.strip_prefix("r#").unwrap_or(&base).to_ascii_uppercase();
+            let cell_name = format!("CELL_{upper}");
+            cells.insert(c.name.clone(), cell_name.clone());
+            cells.insert(var_ident(&c.name), cell_name);
+        }
+    }
+    cells
+}
+
+fn root_ident_of_expr(expr: &ExprIR) -> Option<&str> {
+    match expr {
+        ExprIR::Ident(name) => Some(name.as_str()),
+        ExprIR::Member { object, .. }
+        | ExprIR::Index { object, .. }
+        | ExprIR::OptionalChain { object, .. } => root_ident_of_expr(object),
+        _ => None,
+    }
+}
+
+fn record_mutated_target(
+    target: &ExprIR,
+    const_names: &HashSet<&str>,
+    shadowed: &HashSet<String>,
+    mutated: &mut HashSet<String>,
+) {
+    if let Some(root) = root_ident_of_expr(target)
+        && const_names.contains(root)
+        && !shadowed.contains(root)
+    {
+        mutated.insert(root.to_string());
+    }
+}
+
+fn scan_stmts_for_const_mutations(
+    stmts: &[StmtIR],
+    const_names: &HashSet<&str>,
+    shadowed: &mut HashSet<String>,
+    mutated: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            StmtIR::Let { name, init, .. } => {
+                scan_expr_for_const_mutations(init, const_names, shadowed, mutated);
+                shadowed.insert(name.clone());
+            }
+            StmtIR::Assign { target, value, .. } => {
+                record_mutated_target(target, const_names, shadowed, mutated);
+                scan_expr_for_const_mutations(target, const_names, shadowed, mutated);
+                scan_expr_for_const_mutations(value, const_names, shadowed, mutated);
+            }
+            StmtIR::Expr(e) | StmtIR::Return(Some(e)) | StmtIR::Throw(e) => {
+                scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+            }
+            StmtIR::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                scan_expr_for_const_mutations(test, const_names, shadowed, mutated);
+                let mut cons_shadow = shadowed.clone();
+                scan_stmts_for_const_mutations(consequent, const_names, &mut cons_shadow, mutated);
+                if let Some(alt) = alternate {
+                    let mut alt_shadow = shadowed.clone();
+                    scan_stmts_for_const_mutations(alt, const_names, &mut alt_shadow, mutated);
+                }
+            }
+            StmtIR::While { test, body } => {
+                scan_expr_for_const_mutations(test, const_names, shadowed, mutated);
+                let mut inner = shadowed.clone();
+                scan_stmts_for_const_mutations(body, const_names, &mut inner, mutated);
+            }
+            StmtIR::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                let mut inner = shadowed.clone();
+                if let Some(init_s) = init {
+                    scan_stmts_for_const_mutations(
+                        std::slice::from_ref(init_s.as_ref()),
+                        const_names,
+                        &mut inner,
+                        mutated,
+                    );
+                }
+                if let Some(t) = test {
+                    scan_expr_for_const_mutations(t, const_names, &inner, mutated);
+                }
+                if let Some(u) = update {
+                    scan_stmts_for_const_mutations(
+                        std::slice::from_ref(u.as_ref()),
+                        const_names,
+                        &mut inner,
+                        mutated,
+                    );
+                }
+                scan_stmts_for_const_mutations(body, const_names, &mut inner, mutated);
+            }
+            StmtIR::ForOf {
+                binding,
+                iterable,
+                body,
+            } => {
+                scan_expr_for_const_mutations(iterable, const_names, shadowed, mutated);
+                let mut inner = shadowed.clone();
+                inner.insert(binding.clone());
+                scan_stmts_for_const_mutations(body, const_names, &mut inner, mutated);
+            }
+            StmtIR::Switch { discriminant, cases } => {
+                scan_expr_for_const_mutations(discriminant, const_names, shadowed, mutated);
+                for case in cases {
+                    if let Some(t) = &case.test {
+                        scan_expr_for_const_mutations(t, const_names, shadowed, mutated);
+                    }
+                    let mut inner = shadowed.clone();
+                    scan_stmts_for_const_mutations(&case.body, const_names, &mut inner, mutated);
+                }
+            }
+            StmtIR::TryCatch {
+                try_body,
+                catch_param,
+                catch_body,
+                finally_body,
+            } => {
+                let mut try_shadow = shadowed.clone();
+                scan_stmts_for_const_mutations(try_body, const_names, &mut try_shadow, mutated);
+                let mut catch_shadow = shadowed.clone();
+                if let Some(cp) = catch_param {
+                    catch_shadow.insert(cp.clone());
+                }
+                scan_stmts_for_const_mutations(catch_body, const_names, &mut catch_shadow, mutated);
+                let mut fin_shadow = shadowed.clone();
+                scan_stmts_for_const_mutations(finally_body, const_names, &mut fin_shadow, mutated);
+            }
+            StmtIR::Return(None)
+            | StmtIR::Break
+            | StmtIR::Continue
+            | StmtIR::PreventDefault
+            | StmtIR::NativeRust(_) => {}
+        }
+    }
+}
+
+fn scan_arrow_body_for_const_mutations(
+    body: &ArrowBody,
+    params: &[ParamIR],
+    const_names: &HashSet<&str>,
+    shadowed: &HashSet<String>,
+    mutated: &mut HashSet<String>,
+) {
+    let mut inner = shadowed.clone();
+    for p in params {
+        inner.insert(p.name.clone());
+    }
+    match body {
+        ArrowBody::Expr(e) => scan_expr_for_const_mutations(e, const_names, &inner, mutated),
+        ArrowBody::Block(stmts) => {
+            scan_stmts_for_const_mutations(stmts, const_names, &mut inner, mutated);
+        }
+    }
+}
+
+fn scan_expr_for_const_mutations(
+    expr: &ExprIR,
+    const_names: &HashSet<&str>,
+    shadowed: &HashSet<String>,
+    mutated: &mut HashSet<String>,
+) {
+    match expr {
+        ExprIR::Assign { target, value, .. } => {
+            record_mutated_target(target, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(target, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(value, const_names, shadowed, mutated);
+        }
+        ExprIR::Update { target, .. } => {
+            record_mutated_target(target, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(target, const_names, shadowed, mutated);
+        }
+        ExprIR::Delete(inner) => {
+            record_mutated_target(inner, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(inner, const_names, shadowed, mutated);
+        }
+        ExprIR::Member { object, .. }
+        | ExprIR::Unary {
+            operand: object, ..
+        }
+        | ExprIR::Spread(object)
+        | ExprIR::InstanceOf { expr: object, .. }
+        | ExprIR::Await(object) => {
+            scan_expr_for_const_mutations(object, const_names, shadowed, mutated);
+        }
+        ExprIR::Index { object, index } => {
+            scan_expr_for_const_mutations(object, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(index, const_names, shadowed, mutated);
+        }
+        ExprIR::Binary { left, right, .. } => {
+            scan_expr_for_const_mutations(left, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(right, const_names, shadowed, mutated);
+        }
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            scan_expr_for_const_mutations(test, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(consequent, const_names, shadowed, mutated);
+            scan_expr_for_const_mutations(alternate, const_names, shadowed, mutated);
+        }
+        ExprIR::Template(parts) => {
+            for p in parts {
+                if let TemplatePart::Expr(e) = p {
+                    scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+                }
+            }
+        }
+        ExprIR::ArrayLit(items) => {
+            for item in items {
+                match item {
+                    SpreadItem::Item(e) | SpreadItem::Spread(e) => {
+                        scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+                    }
+                }
+            }
+        }
+        ExprIR::ObjectLit {
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } => {
+            if let Some(s) = spread {
+                scan_expr_for_const_mutations(s, const_names, shadowed, mutated);
+            }
+            for s in extra_spreads {
+                scan_expr_for_const_mutations(s, const_names, shadowed, mutated);
+            }
+            for f in fields {
+                scan_expr_for_const_mutations(&f.value, const_names, shadowed, mutated);
+            }
+            for (k, v) in computed_fields {
+                scan_expr_for_const_mutations(k, const_names, shadowed, mutated);
+                scan_expr_for_const_mutations(v, const_names, shadowed, mutated);
+            }
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            scan_expr_for_const_mutations(callee, const_names, shadowed, mutated);
+            for a in args {
+                scan_expr_for_const_mutations(a, const_names, shadowed, mutated);
+            }
+        }
+        ExprIR::SuperCall(args) => {
+            for a in args {
+                scan_expr_for_const_mutations(a, const_names, shadowed, mutated);
+            }
+        }
+        ExprIR::MethodCall { receiver, args, .. } => {
+            scan_expr_for_const_mutations(receiver, const_names, shadowed, mutated);
+            for a in args {
+                scan_expr_for_const_mutations(a, const_names, shadowed, mutated);
+            }
+        }
+        ExprIR::ArrowFn { params, body, .. } => {
+            scan_arrow_body_for_const_mutations(body, params, const_names, shadowed, mutated);
+        }
+        ExprIR::Fetch {
+            url, headers, body, ..
+        } => {
+            scan_expr_for_const_mutations(url, const_names, shadowed, mutated);
+            if let Some(h) = headers {
+                scan_expr_for_const_mutations(h, const_names, shadowed, mutated);
+            }
+            if let Some(b) = body {
+                scan_expr_for_const_mutations(b, const_names, shadowed, mutated);
+            }
+        }
+        ExprIR::OptionalChain { object, op } => {
+            scan_expr_for_const_mutations(object, const_names, shadowed, mutated);
+            match op {
+                OptionalChainOp::Member(_) => {}
+                OptionalChainOp::Index(i) => {
+                    scan_expr_for_const_mutations(i, const_names, shadowed, mutated);
+                }
+                OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                    for a in args {
+                        scan_expr_for_const_mutations(a, const_names, shadowed, mutated);
+                    }
+                }
+            }
+        }
+        ExprIR::Jsx(view) => {
+            scan_view_for_const_mutations(view, const_names, shadowed, mutated);
+        }
+        ExprIR::StringLit(_)
+        | ExprIR::NumberLit(_)
+        | ExprIR::BoolLit(_)
+        | ExprIR::NullLit
+        | ExprIR::Ident(_)
+        | ExprIR::EventTargetValue
+        | ExprIR::EventTargetChecked
+        | ExprIR::EventKey
+        | ExprIR::StopPropagation
+        | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
+        | ExprIR::Unsupported { .. } => {}
+    }
+}
+
+fn scan_route_for_const_mutations(
+    route: &RouteNode,
+    const_names: &HashSet<&str>,
+    shadowed: &HashSet<String>,
+    mutated: &mut HashSet<String>,
+) {
+    scan_view_for_const_mutations(&route.element, const_names, shadowed, mutated);
+    for child in &route.children {
+        scan_route_for_const_mutations(child, const_names, shadowed, mutated);
+    }
+}
+
+fn scan_view_for_const_mutations(
+    view: &ViewNodeIR,
+    const_names: &HashSet<&str>,
+    shadowed: &HashSet<String>,
+    mutated: &mut HashSet<String>,
+) {
+    match view {
+        ViewNodeIR::Element(el) => {
+            if let Some(k) = &el.key {
+                scan_expr_for_const_mutations(k, const_names, shadowed, mutated);
+            }
+            for (_, val) in &el.attrs {
+                if let AttrValue::Dynamic(e) = val {
+                    scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+                }
+            }
+            for ev in &el.events {
+                scan_expr_for_const_mutations(&ev.handler, const_names, shadowed, mutated);
+            }
+            if let Some(dc) = &el.dynamic_class {
+                scan_expr_for_const_mutations(dc, const_names, shadowed, mutated);
+            }
+            for (_, e) in &el.dynamic_style {
+                scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+            }
+            for c in &el.children {
+                scan_view_for_const_mutations(c, const_names, shadowed, mutated);
+            }
+        }
+        ViewNodeIR::ExprText(e) => {
+            scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+        }
+        ViewNodeIR::ComponentCall {
+            props,
+            children,
+            key,
+            ..
+        } => {
+            for (_, e) in props {
+                scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+            }
+            if let Some(k) = key {
+                scan_expr_for_const_mutations(k, const_names, shadowed, mutated);
+            }
+            for c in children {
+                scan_view_for_const_mutations(c, const_names, shadowed, mutated);
+            }
+        }
+        ViewNodeIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            scan_expr_for_const_mutations(test, const_names, shadowed, mutated);
+            scan_view_for_const_mutations(consequent, const_names, shadowed, mutated);
+            if let Some(alt) = alternate {
+                scan_view_for_const_mutations(alt, const_names, shadowed, mutated);
+            }
+        }
+        ViewNodeIR::List {
+            iterable,
+            item_var,
+            index_var,
+            key_expr,
+            item_stmts,
+            item_view,
+        } => {
+            scan_expr_for_const_mutations(iterable, const_names, shadowed, mutated);
+            let mut inner = shadowed.clone();
+            inner.insert(item_var.clone());
+            if let Some(idx) = index_var {
+                inner.insert(idx.clone());
+            }
+            if let Some(k) = key_expr {
+                scan_expr_for_const_mutations(k, const_names, &inner, mutated);
+            }
+            scan_stmts_for_const_mutations(item_stmts, const_names, &mut inner, mutated);
+            scan_view_for_const_mutations(item_view, const_names, &inner, mutated);
+        }
+        ViewNodeIR::Block { stmts, view } => {
+            let mut inner = shadowed.clone();
+            scan_stmts_for_const_mutations(stmts, const_names, &mut inner, mutated);
+            scan_view_for_const_mutations(view, const_names, &inner, mutated);
+        }
+        ViewNodeIR::Fragment(children) | ViewNodeIR::Router { children } => {
+            for c in children {
+                scan_view_for_const_mutations(c, const_names, shadowed, mutated);
+            }
+        }
+        ViewNodeIR::Routes { routes } => {
+            for r in routes {
+                scan_route_for_const_mutations(r, const_names, shadowed, mutated);
+            }
+        }
+        ViewNodeIR::Link {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        }
+        | ViewNodeIR::NavLink {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        } => {
+            scan_expr_for_const_mutations(to, const_names, shadowed, mutated);
+            if let Some(dc) = dynamic_class {
+                scan_expr_for_const_mutations(dc, const_names, shadowed, mutated);
+            }
+            for (_, e) in dynamic_style {
+                scan_expr_for_const_mutations(e, const_names, shadowed, mutated);
+            }
+            for c in children {
+                scan_view_for_const_mutations(c, const_names, shadowed, mutated);
+            }
+        }
+        ViewNodeIR::ContextProvider {
+            value, children, ..
+        } => {
+            scan_expr_for_const_mutations(value, const_names, shadowed, mutated);
+            for c in children {
+                scan_view_for_const_mutations(c, const_names, shadowed, mutated);
+            }
+        }
+        ViewNodeIR::Navigate { to, .. } => {
+            scan_expr_for_const_mutations(to, const_names, shadowed, mutated);
+        }
+        ViewNodeIR::Canvas3D(_)
+        | ViewNodeIR::WgslCanvas(_)
+        | ViewNodeIR::EscapeHatch { .. }
+        | ViewNodeIR::Text(_)
+        | ViewNodeIR::Empty
+        | ViewNodeIR::Outlet => {}
     }
 }

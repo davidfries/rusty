@@ -2568,3 +2568,618 @@ export function orders() {
         StmtIR::Let { name, ty: None, .. } if name == "nested"
     ));
 }
+
+#[test]
+fn preserves_uninitialized_let_declarations_at_all_scopes() {
+    let source = r#"
+let timerId: number;
+let untypedGlobal;
+let maybeGlobal: string | null;
+let jsonGlobal: object;
+let voidGlobal: void;
+let nullGlobal: null;
+
+export function run() {
+  let count: number;
+  let scratch;
+  let existingOpt: string | undefined;
+  return count;
+}
+
+export function Panel() {
+  let label: string;
+  let raw;
+  return <div>{label}{raw}</div>;
+}
+"#;
+
+    let module = parse_source_file("src/uninit.tsx", source, &CssStylesheet::default()).unwrap();
+
+    let find_const = |name: &str| module.constants.iter().find(|c| c.name == name).unwrap();
+    assert_eq!(
+        find_const("timerId").ty,
+        Some(TypeIR::Option(Box::new(TypeIR::Number)))
+    );
+    assert_eq!(find_const("timerId").init, ExprIR::NullLit);
+    assert_eq!(find_const("untypedGlobal").ty, Some(TypeIR::Any));
+    assert_eq!(find_const("untypedGlobal").init, ExprIR::NullLit);
+    assert_eq!(
+        find_const("maybeGlobal").ty,
+        Some(TypeIR::Option(Box::new(TypeIR::String)))
+    );
+    assert_eq!(find_const("jsonGlobal").ty, Some(TypeIR::JsonValue));
+    assert_eq!(find_const("voidGlobal").ty, Some(TypeIR::Void));
+    assert_eq!(find_const("nullGlobal").ty, Some(TypeIR::Null));
+
+    let run = module.helpers.iter().find(|h| h.name == "run").unwrap();
+    assert!(matches!(
+        &run.body[0],
+        StmtIR::Let {
+            name,
+            ty: Some(TypeIR::Option(inner)),
+            init: ExprIR::NullLit,
+            mutable: true,
+        } if name == "count" && **inner == TypeIR::Number
+    ));
+    assert!(matches!(
+        &run.body[1],
+        StmtIR::Let {
+            name,
+            ty: Some(TypeIR::Any),
+            init: ExprIR::NullLit,
+            mutable: true,
+        } if name == "scratch"
+    ));
+    assert!(matches!(
+        &run.body[2],
+        StmtIR::Let {
+            name,
+            ty: Some(TypeIR::Option(inner)),
+            init: ExprIR::NullLit,
+            mutable: true,
+        } if name == "existingOpt" && **inner == TypeIR::String
+    ));
+
+    let panel = module
+        .components
+        .iter()
+        .find(|c| c.name == "Panel")
+        .unwrap();
+    assert_eq!(panel.locals.len(), 2);
+    assert_eq!(panel.locals[0].name, "label");
+    assert_eq!(
+        panel.locals[0].ty,
+        Some(TypeIR::Option(Box::new(TypeIR::String)))
+    );
+    assert_eq!(panel.locals[0].init, ExprIR::NullLit);
+    assert_eq!(panel.locals[1].name, "raw");
+    assert_eq!(panel.locals[1].ty, Some(TypeIR::Any));
+    assert_eq!(panel.locals[1].init, ExprIR::NullLit);
+    assert_eq!(
+        panel.body_order,
+        vec![ComponentBodyItem::Local(0), ComponentBodyItem::Local(1)]
+    );
+}
+
+#[test]
+fn lowers_rest_parameters_in_functions_arrows_methods_components_and_types() {
+    let source = r#"
+export interface Logger {
+  log(level: string, ...args: string[]): void;
+}
+
+export type Variadic = (first: number, ...rest: boolean[]) => void;
+
+export function sum(a: number, ...nums: number[]): number {
+  return a;
+}
+
+export const untypedRest = (...items) => items;
+export const nonArrayRest = (...pair: [string, number]) => pair;
+
+export class Emitter {
+  emit(event: string, ...payload: string[]) {
+    return event;
+  }
+}
+
+export function Card() {
+  const onNotify = (msg: string, ...extra) => {
+    console.log(msg, extra);
+  };
+  function format(tag: string, ...parts: string[]) {
+    return tag;
+  }
+  return <div />;
+}
+"#;
+
+    let module = parse_source_file("src/rest.tsx", source, &CssStylesheet::default()).unwrap();
+
+    match &module.types[0] {
+        TypeDef::Struct { fields, .. } => {
+            assert_eq!(
+                fields[0].ty,
+                TypeIR::Callback {
+                    params: vec![TypeIR::String, TypeIR::Array(Box::new(TypeIR::String))],
+                    ret: Box::new(TypeIR::Void),
+                }
+            );
+        }
+        other => panic!("expected Logger struct, got {other:?}"),
+    }
+    assert_eq!(
+        module.types[1],
+        TypeDef::Alias {
+            name: "Variadic".to_string(),
+            target: TypeIR::Callback {
+                params: vec![TypeIR::Number, TypeIR::Array(Box::new(TypeIR::Bool))],
+                ret: Box::new(TypeIR::Void),
+            },
+            exported: true,
+        }
+    );
+
+    let sum = module.helpers.iter().find(|h| h.name == "sum").unwrap();
+    assert_eq!(sum.params.len(), 2);
+    assert_eq!(sum.params[1].name, "nums");
+    assert_eq!(
+        sum.params[1].ty,
+        Some(TypeIR::Array(Box::new(TypeIR::Number)))
+    );
+
+    let untyped = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "untypedRest")
+        .unwrap();
+    assert_eq!(untyped.params.len(), 1);
+    assert_eq!(untyped.params[0].name, "items");
+    assert_eq!(
+        untyped.params[0].ty,
+        Some(TypeIR::Array(Box::new(TypeIR::Any)))
+    );
+
+    let non_arr = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "nonArrayRest")
+        .unwrap();
+    assert_eq!(
+        non_arr.params[0].ty,
+        Some(TypeIR::Array(Box::new(TypeIR::Tuple(vec![
+            TypeIR::String,
+            TypeIR::Number
+        ]))))
+    );
+
+    let emit_method = &module.classes[0].methods[0];
+    assert_eq!(emit_method.params.len(), 2);
+    assert_eq!(emit_method.params[1].name, "payload");
+    assert_eq!(
+        emit_method.params[1].ty,
+        Some(TypeIR::Array(Box::new(TypeIR::String)))
+    );
+
+    let card = &module.components[0];
+    let on_notify = card.handlers.iter().find(|h| h.name == "onNotify").unwrap();
+    assert_eq!(on_notify.params.len(), 2);
+    assert_eq!(on_notify.params[1].name, "extra");
+    assert_eq!(
+        on_notify.params[1].ty,
+        Some(TypeIR::Array(Box::new(TypeIR::Any)))
+    );
+
+    let format_fn = card.handlers.iter().find(|h| h.name == "format").unwrap();
+    assert_eq!(format_fn.params.len(), 2);
+    assert_eq!(format_fn.params[1].name, "parts");
+    assert_eq!(
+        format_fn.params[1].ty,
+        Some(TypeIR::Array(Box::new(TypeIR::String)))
+    );
+}
+
+#[test]
+fn erases_generic_type_params_on_interfaces_aliases_classes_and_components() {
+    let source = r#"
+export interface ChoiceRowProps<T> {
+  choices: [T, string, string][];
+  value: T;
+  onChange: (v: T) => void;
+}
+
+export type Boxed<T> = { item: T; other: OtherType };
+export type Maybe<T> = T | null;
+
+export function ChoiceRow<T>({ choices, value, onChange }: ChoiceRowProps<T>) {
+  const [selected, setSelected] = useState<T>(value);
+  const copy: T = value;
+  const pick = (v: T): T => v;
+  return <div>{selected}{copy}</div>;
+}
+
+export const InlineGeneric = <T,>({ item }: { item: T }) => {
+  const ref = useRef<T>(item);
+  return <span data-v={item}>{item}</span>;
+};
+"#;
+
+    let module = parse_source_file("src/generics.tsx", source, &CssStylesheet::default()).unwrap();
+
+    match &module.types[0] {
+        TypeDef::Struct { name, fields, .. } => {
+            assert_eq!(name, "ChoiceRowProps");
+            assert_eq!(
+                fields[0].ty,
+                TypeIR::Array(Box::new(TypeIR::Tuple(vec![
+                    TypeIR::JsonValue,
+                    TypeIR::String,
+                    TypeIR::String,
+                ])))
+            );
+            assert_eq!(fields[1].ty, TypeIR::JsonValue);
+            assert_eq!(
+                fields[2].ty,
+                TypeIR::Callback {
+                    params: vec![TypeIR::JsonValue],
+                    ret: Box::new(TypeIR::Void),
+                }
+            );
+        }
+        other => panic!("expected ChoiceRowProps struct, got {other:?}"),
+    }
+
+    match &module.types[1] {
+        TypeDef::Struct { name, fields, .. } => {
+            assert_eq!(name, "Boxed");
+            assert_eq!(fields[0].ty, TypeIR::JsonValue);
+            assert_eq!(fields[1].ty, TypeIR::Named("OtherType".to_string()));
+        }
+        other => panic!("expected Boxed struct, got {other:?}"),
+    }
+
+    assert_eq!(
+        module.types[2],
+        TypeDef::Alias {
+            name: "Maybe".to_string(),
+            target: TypeIR::Option(Box::new(TypeIR::JsonValue)),
+            exported: true,
+        }
+    );
+
+    let choice_row = module
+        .components
+        .iter()
+        .find(|c| c.name == "ChoiceRow")
+        .unwrap();
+    assert_eq!(choice_row.props[1].ty, TypeIR::JsonValue);
+    assert!(matches!(
+        &choice_row.hooks[0],
+        HookIR::UseState {
+            value_type: TypeIR::JsonValue,
+            ..
+        }
+    ));
+    assert_eq!(choice_row.locals[0].ty, Some(TypeIR::JsonValue));
+    let pick = choice_row
+        .handlers
+        .iter()
+        .find(|h| h.name == "pick")
+        .unwrap();
+    assert_eq!(pick.params[0].ty, Some(TypeIR::JsonValue));
+    assert_eq!(pick.return_type, Some(TypeIR::JsonValue));
+
+    let inline_gen = module
+        .components
+        .iter()
+        .find(|c| c.name == "InlineGeneric")
+        .unwrap();
+    assert_eq!(inline_gen.props[0].ty, TypeIR::JsonValue);
+    assert!(matches!(
+        &inline_gen.hooks[0],
+        HookIR::UseRef {
+            value_type: TypeIR::JsonValue,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn infers_return_types_for_unannotated_helpers_and_class_methods() {
+    let source = r#"
+const BASE_TITLE = "Studio";
+
+export function pick(flag: boolean) {
+  if (flag) {
+    return "a";
+  }
+  return "b";
+}
+
+export function maybeNum(flag: boolean) {
+  if (flag) {
+    return 1;
+  }
+  return null;
+}
+
+export function mixed(flag: boolean) {
+  if (flag) {
+    return 1;
+  }
+  return "x";
+}
+
+export function withLocal(x: number) {
+  const doubled = x * 2;
+  return doubled;
+}
+
+export function fromConst() {
+  return BASE_TITLE;
+}
+
+export function withInnerArrowOnly() {
+  const inner = () => {
+    return 42;
+  };
+  inner();
+}
+
+export function withSwitch(k: string) {
+  switch (k) {
+    case "a":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function withTry() {
+  try {
+    return "ok";
+  } catch {
+    return "err";
+  }
+}
+
+export function withForOf(items: string[]) {
+  for (const item of items) {
+    return item;
+  }
+  return null;
+}
+
+export async function asyncLabel() {
+  return "hi";
+}
+
+export const arrowInc = (x: number) => x + 1;
+export const fnExprMaybe = function (flag: boolean) {
+  if (flag) {
+    return "hi";
+  }
+  return null;
+};
+
+export class Calc {
+  constructor(x: number) {
+    const _v = x;
+  }
+  double(n: number) {
+    return n * 2;
+  }
+  maybeTag = (ok: boolean) => {
+    if (ok) {
+      return "ok";
+    }
+    return null;
+  };
+}
+"#;
+
+    let module = parse_source_file("src/infer.ts", source, &CssStylesheet::default()).unwrap();
+    let ret = |name: &str| {
+        module
+            .helpers
+            .iter()
+            .find(|h| h.name == name)
+            .unwrap()
+            .return_type
+            .clone()
+    };
+
+    assert_eq!(ret("pick"), Some(TypeIR::String));
+    assert_eq!(
+        ret("maybeNum"),
+        Some(TypeIR::Option(Box::new(TypeIR::Number)))
+    );
+    assert_eq!(ret("mixed"), Some(TypeIR::Any));
+    assert_eq!(ret("withLocal"), Some(TypeIR::Number));
+    assert_eq!(ret("fromConst"), Some(TypeIR::String));
+    assert_eq!(ret("withInnerArrowOnly"), None);
+    assert_eq!(ret("withSwitch"), Some(TypeIR::Bool));
+    assert_eq!(ret("withTry"), Some(TypeIR::String));
+    assert_eq!(
+        ret("withForOf"),
+        Some(TypeIR::Option(Box::new(TypeIR::String)))
+    );
+    let async_fn = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "asyncLabel")
+        .unwrap();
+    assert!(async_fn.is_async);
+    assert_eq!(async_fn.return_type, Some(TypeIR::String));
+    assert_eq!(ret("arrowInc"), Some(TypeIR::Number));
+    assert_eq!(
+        ret("fnExprMaybe"),
+        Some(TypeIR::Option(Box::new(TypeIR::String)))
+    );
+
+    let calc = &module.classes[0];
+    let double = calc.methods.iter().find(|m| m.name == "double").unwrap();
+    assert_eq!(double.return_type, Some(TypeIR::Number));
+    let maybe_tag = calc.methods.iter().find(|m| m.name == "maybeTag").unwrap();
+    assert_eq!(
+        maybe_tag.return_type,
+        Some(TypeIR::Option(Box::new(TypeIR::String)))
+    );
+}
+
+#[test]
+fn recognizes_and_unwraps_create_portal_components() {
+    let source = r#"
+export function Modal({ label }: { label: string }) {
+  return createPortal(<div>{label}</div>, document.body);
+}
+
+export const Overlay = () => ReactDOM.createPortal(<span>hi</span>, document.body);
+
+export function Toast({ show }: { show: boolean }) {
+  return show ? createPortal(<p>msg</p>, document.body) : null;
+}
+
+export function NotAComponent(x: string) {
+  return createPortal(x, document.body);
+}
+"#;
+
+    let module = parse_source_file("src/portal.tsx", source, &CssStylesheet::default()).unwrap();
+    assert_eq!(module.components.len(), 3);
+    assert!(module.helpers.iter().any(|h| h.name == "NotAComponent"));
+
+    let modal = module
+        .components
+        .iter()
+        .find(|c| c.name == "Modal")
+        .unwrap();
+    assert!(matches!(&modal.body, ViewNodeIR::Element(el) if el.tag == "div"));
+
+    let overlay = module
+        .components
+        .iter()
+        .find(|c| c.name == "Overlay")
+        .unwrap();
+    assert!(matches!(&overlay.body, ViewNodeIR::Element(el) if el.tag == "span"));
+
+    let toast = module
+        .components
+        .iter()
+        .find(|c| c.name == "Toast")
+        .unwrap();
+    assert!(matches!(
+        &toast.body,
+        ViewNodeIR::Conditional {
+            consequent,
+            alternate: Some(alt),
+            ..
+        } if matches!(consequent.as_ref(), ViewNodeIR::Element(el) if el.tag == "p")
+            && matches!(alt.as_ref(), ViewNodeIR::Empty)
+    ));
+}
+
+#[test]
+fn desugars_returned_use_memo_and_use_callback_in_custom_hooks() {
+    let source = r#"
+export function useComputed(x: number) {
+  return useMemo(() => x * 2, [x]);
+}
+
+export const useAction = (x: number) => {
+  return useCallback(() => {
+    console.log(x);
+  }, [x]);
+};
+
+export const useExprMemo = (x: number) => useMemo(() => x + 1, [x]);
+"#;
+
+    let module = parse_source_file("src/hooks.ts", source, &CssStylesheet::default()).unwrap();
+
+    let use_computed = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "useComputed")
+        .unwrap();
+    assert!(use_computed.takes_cx);
+    assert_eq!(use_computed.return_type, Some(TypeIR::Number));
+    assert!(matches!(
+        &use_computed.body[0],
+        StmtIR::Let {
+            name,
+            ty: Some(TypeIR::Number),
+            init: ExprIR::Call { callee, .. },
+            mutable: false,
+        } if name == "__rusty_hook_0"
+            && matches!(callee.as_ref(), ExprIR::Ident(id) if id == "__rusty_hook_use_memo")
+    ));
+    assert_eq!(
+        use_computed.body[1],
+        StmtIR::Return(Some(ExprIR::Ident("__rusty_hook_0".to_string())))
+    );
+
+    let use_action = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "useAction")
+        .unwrap();
+    assert!(use_action.takes_cx);
+    assert!(matches!(
+        &use_action.body[0],
+        StmtIR::Let {
+            name,
+            ty: None,
+            init: ExprIR::Call { callee, .. },
+            mutable: false,
+        } if name == "__rusty_hook_0"
+            && matches!(callee.as_ref(), ExprIR::Ident(id) if id == "__rusty_hook_use_callback")
+    ));
+    assert_eq!(
+        use_action.body[1],
+        StmtIR::Return(Some(ExprIR::Ident("__rusty_hook_0".to_string())))
+    );
+
+    let use_expr_memo = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "useExprMemo")
+        .unwrap();
+    assert!(use_expr_memo.takes_cx);
+    assert_eq!(use_expr_memo.return_type, Some(TypeIR::Number));
+    assert!(matches!(
+        &use_expr_memo.body[0],
+        StmtIR::Let {
+            name,
+            init: ExprIR::Call { callee, .. },
+            ..
+        } if name == "__rusty_hook_0"
+            && matches!(callee.as_ref(), ExprIR::Ident(id) if id == "__rusty_hook_use_memo")
+    ));
+}
+
+#[test]
+fn resolves_frontend_src_alias_in_monorepo_layout() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("rusty_frontend_alias_{nanos}"));
+    fs::create_dir_all(root.join("frontend/src")).unwrap();
+    fs::write(root.join("frontend/src/data.json"), r#"{"ok": true}"#).unwrap();
+    fs::write(
+        root.join("frontend/src/App.tsx"),
+        r#"
+import data from "@/data.json";
+export function App() {
+  return <div>{data.ok}</div>;
+}
+"#,
+    )
+    .unwrap();
+
+    let app = parse_project(&root).unwrap();
+    let _ = fs::remove_dir_all(&root);
+
+    assert!(app.constants.iter().any(|c| c.name == "data"));
+}

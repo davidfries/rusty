@@ -15,7 +15,7 @@ use rusty_ir::{
 use crate::lower_types::{
     binding_ident_name, binding_pattern_type, collect_ts_type_params, erase_type_params,
     erase_type_params_in_expr, erase_type_params_in_stmts, is_ts_const_type, lower_ts_type,
-    property_key_name,
+    property_key_name, rest_param_type, wrap_uninitialized_type,
 };
 use crate::parser::SourceFile;
 
@@ -99,7 +99,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 {
                     let tp = collect_ts_type_params(func.type_parameters.as_deref());
                     let (mut params, mut lowered) =
-                        self.lower_formal_params_desugared(&func.params.items);
+                        self.lower_formal_params_desugared(&func.params);
                     let prev_keydown = if params
                         .iter()
                         .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
@@ -427,7 +427,10 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     }
                     self.lower_expr_with_hint(expr, type_hint.as_deref())
                 }
-                None => ExprIR::NullLit,
+                None => {
+                    ty = Some(wrap_uninitialized_type(ty));
+                    ExprIR::NullLit
+                }
             };
 
             out.push(StmtIR::Let {
@@ -555,7 +558,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         let unwrapped = unwrap_expr(expr);
         match unwrapped {
             Expression::ArrowFunctionExpression(arrow) => {
-                let params = lower_formal_params(&arrow.params.items);
+                let params = lower_formal_params(&arrow.params);
                 let body = if arrow.expression
                     && let Some(Statement::ExpressionStatement(stmt)) =
                         arrow.body.statements.first()
@@ -571,7 +574,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::FunctionExpression(func) => {
-                let params = lower_formal_params(&func.params.items);
+                let params = lower_formal_params(&func.params);
                 let body = func
                     .body
                     .as_ref()
@@ -886,7 +889,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             Expression::ArrowFunctionExpression(arrow) => {
                 let tp = collect_ts_type_params(arrow.type_parameters.as_deref());
                 let (mut params, param_desugars) =
-                    self.lower_formal_params_desugared(&arrow.params.items);
+                    self.lower_formal_params_desugared(&arrow.params);
                 let prev_keydown = if params
                     .iter()
                     .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
@@ -935,8 +938,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             }
             Expression::FunctionExpression(func) => {
                 let tp = collect_ts_type_params(func.type_parameters.as_deref());
-                let (mut params, param_desugars) =
-                    self.lower_formal_params_desugared(&func.params.items);
+                let (mut params, param_desugars) = self.lower_formal_params_desugared(&func.params);
                 let prev_keydown = if params
                     .iter()
                     .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
@@ -1297,14 +1299,15 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         }
     }
 
-    /// Lower formal parameters with default values and destructured parameter desugaring.
+    /// Lower formal parameters with default values, rest parameters, and destructured parameter desugaring.
     pub fn lower_formal_params_desugared(
         &mut self,
-        params: &[oxc_ast::ast::FormalParameter<'a>],
+        params: &oxc_ast::ast::FormalParameters<'a>,
     ) -> (Vec<ParamIR>, Vec<StmtIR>) {
-        let mut out_params = Vec::with_capacity(params.len());
+        let mut out_params =
+            Vec::with_capacity(params.items.len() + usize::from(params.rest.is_some()));
         let mut desugars = Vec::new();
-        for (idx, param) in params.iter().enumerate() {
+        for (idx, param) in params.items.iter().enumerate() {
             match &param.pattern.kind {
                 BindingPatternKind::BindingIdentifier(id) => {
                     let mut ty = binding_pattern_type(&param.pattern);
@@ -1368,6 +1371,29 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                         default_value: None,
                     });
                 }
+            }
+        }
+        if let Some(rest_el) = &params.rest {
+            let ty = Some(rest_param_type(&rest_el.argument));
+            if let Some(name) = binding_ident_name(&rest_el.argument) {
+                out_params.push(ParamIR {
+                    name,
+                    ty,
+                    default_value: None,
+                });
+            } else {
+                let tmp = format!("arg{}", params.items.len());
+                self.desugar_binding_pattern(
+                    &rest_el.argument,
+                    &ExprIR::Ident(tmp.clone()),
+                    false,
+                    &mut desugars,
+                );
+                out_params.push(ParamIR {
+                    name: tmp,
+                    ty,
+                    default_value: None,
+                });
             }
         }
         (out_params, desugars)
@@ -1486,9 +1512,10 @@ fn named_type_hint(ty: &TypeIR) -> Option<String> {
     }
 }
 
-/// Lower formal parameters from a function or arrow expression into `ParamIR` values.
-pub fn lower_formal_params(params: &[oxc_ast::ast::FormalParameter<'_>]) -> Vec<ParamIR> {
-    params
+/// Lower formal parameters (including rest parameters) from a function or arrow expression into `ParamIR` values.
+pub fn lower_formal_params(params: &oxc_ast::ast::FormalParameters<'_>) -> Vec<ParamIR> {
+    let mut out: Vec<ParamIR> = params
+        .items
         .iter()
         .enumerate()
         .map(|(idx, param)| match &param.pattern.kind {
@@ -1531,7 +1558,18 @@ pub fn lower_formal_params(params: &[oxc_ast::ast::FormalParameter<'_>]) -> Vec<
                 default_value: None,
             },
         })
-        .collect()
+        .collect();
+    if let Some(rest_el) = &params.rest {
+        let name = binding_ident_name(&rest_el.argument)
+            .unwrap_or_else(|| format!("arg{}", params.items.len()));
+        let ty = Some(rest_param_type(&rest_el.argument));
+        out.push(ParamIR {
+            name,
+            ty,
+            default_value: None,
+        });
+    }
+    out
 }
 
 fn literal_default_expr(expr: &Expression<'_>) -> Option<ExprIR> {

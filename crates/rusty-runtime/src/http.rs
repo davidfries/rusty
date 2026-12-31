@@ -50,7 +50,7 @@ impl Default for FetchOptions {
 }
 
 /// Response returned by [`fetch`] and [`fetch_with`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FetchResponse {
     pub status: u16,
     pub ok: bool,
@@ -59,9 +59,26 @@ pub struct FetchResponse {
     pub body: String,
 }
 
+/// Web `Response` alias matching [`FetchResponse`].
+pub type Response = FetchResponse;
+
 impl FetchResponse {
+    pub fn new(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            ok: true,
+            url: String::new(),
+            headers: HashMap::new(),
+            body: body.into(),
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.body
+    }
+
+    pub fn array_buffer(&self) -> Vec<u8> {
+        self.body.as_bytes().to_vec()
     }
 
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {

@@ -1046,20 +1046,14 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
                 let rp = var_ident(&p.name);
                 bound.insert(p.name.clone());
                 bound.insert(rp.clone());
-                let body_free = match body {
-                    ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &HashSet::new()),
-                    ArrowBody::Block(stmts) => {
-                        collect_free_vars_stmts(stmts, ctx, scope, &HashSet::new())
-                    }
-                };
-                if body_free.contains(&p.name) || body_free.contains(&rp) {
-                    event_preamble = format!("let {rp} = serde_json::Value::Null; ");
+                if arrow_body_mentions_ident(body, &p.name) {
+                    event_preamble = format!("let mut {rp} = DomEvent::default(); ");
                     inner_scope.insert(
                         p.name.clone(),
                         BindingInfo {
                             rust_name: rp,
                             kind: VarKind::LambdaParam,
-                            ty: Some(TypeIR::JsonValue),
+                            ty: Some(TypeIR::Named("DomEvent".to_string())),
                             is_fetch_response: false,
                         },
                     );
@@ -1154,6 +1148,457 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
 
     let _ = depth;
     format!(".{builder_method}({closure})")
+}
+
+fn arrow_body_mentions_ident(body: &ArrowBody, target: &str) -> bool {
+    let target_rust = var_ident(target);
+    match body {
+        ArrowBody::Expr(e) => expr_mentions_ident(e, target, &target_rust, &HashSet::new()),
+        ArrowBody::Block(stmts) => {
+            stmts_mention_ident(stmts, target, &target_rust, &mut HashSet::new())
+        }
+    }
+}
+
+fn expr_mentions_ident(
+    expr: &ExprIR,
+    target: &str,
+    target_rust: &str,
+    shadowed: &HashSet<String>,
+) -> bool {
+    match expr {
+        ExprIR::Ident(name) => {
+            (name == target || var_ident(name) == target_rust)
+                && !shadowed.contains(name)
+                && !shadowed.contains(&var_ident(name))
+        }
+        ExprIR::Member { object, .. }
+        | ExprIR::Unary {
+            operand: object, ..
+        }
+        | ExprIR::Spread(object)
+        | ExprIR::InstanceOf { expr: object, .. }
+        | ExprIR::Await(object)
+        | ExprIR::Delete(object)
+        | ExprIR::Update { target: object, .. } => {
+            expr_mentions_ident(object, target, target_rust, shadowed)
+        }
+        ExprIR::Index { object, index } => {
+            expr_mentions_ident(object, target, target_rust, shadowed)
+                || expr_mentions_ident(index, target, target_rust, shadowed)
+        }
+        ExprIR::Binary { left, right, .. } => {
+            expr_mentions_ident(left, target, target_rust, shadowed)
+                || expr_mentions_ident(right, target, target_rust, shadowed)
+        }
+        ExprIR::Assign {
+            target: lhs, value, ..
+        } => {
+            expr_mentions_ident(lhs, target, target_rust, shadowed)
+                || expr_mentions_ident(value, target, target_rust, shadowed)
+        }
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_mentions_ident(test, target, target_rust, shadowed)
+                || expr_mentions_ident(consequent, target, target_rust, shadowed)
+                || expr_mentions_ident(alternate, target, target_rust, shadowed)
+        }
+        ExprIR::Template(parts) => parts.iter().any(|p| {
+            matches!(p, rusty_ir::TemplatePart::Expr(e) if expr_mentions_ident(e, target, target_rust, shadowed))
+        }),
+        ExprIR::ArrayLit(items) => items.iter().any(|item| match item {
+            rusty_ir::SpreadItem::Item(e) | rusty_ir::SpreadItem::Spread(e) => {
+                expr_mentions_ident(e, target, target_rust, shadowed)
+            }
+        }),
+        ExprIR::ObjectLit {
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } => {
+            spread
+                .as_deref()
+                .is_some_and(|s| expr_mentions_ident(s, target, target_rust, shadowed))
+                || extra_spreads
+                    .iter()
+                    .any(|s| expr_mentions_ident(s, target, target_rust, shadowed))
+                || fields
+                    .iter()
+                    .any(|f| expr_mentions_ident(&f.value, target, target_rust, shadowed))
+                || computed_fields.iter().any(|(k, v)| {
+                    expr_mentions_ident(k, target, target_rust, shadowed)
+                        || expr_mentions_ident(v, target, target_rust, shadowed)
+                })
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            expr_mentions_ident(callee, target, target_rust, shadowed)
+                || args
+                    .iter()
+                    .any(|a| expr_mentions_ident(a, target, target_rust, shadowed))
+        }
+        ExprIR::SuperCall(args) => args
+            .iter()
+            .any(|a| expr_mentions_ident(a, target, target_rust, shadowed)),
+        ExprIR::MethodCall { receiver, args, .. } => {
+            expr_mentions_ident(receiver, target, target_rust, shadowed)
+                || args
+                    .iter()
+                    .any(|a| expr_mentions_ident(a, target, target_rust, shadowed))
+        }
+        ExprIR::OptionalChain { object, op } => {
+            expr_mentions_ident(object, target, target_rust, shadowed)
+                || match op {
+                    rusty_ir::OptionalChainOp::Member(_) => false,
+                    rusty_ir::OptionalChainOp::Index(i) => {
+                        expr_mentions_ident(i, target, target_rust, shadowed)
+                    }
+                    rusty_ir::OptionalChainOp::Call(args)
+                    | rusty_ir::OptionalChainOp::MethodCall { args, .. } => args
+                        .iter()
+                        .any(|a| expr_mentions_ident(a, target, target_rust, shadowed)),
+                }
+        }
+        ExprIR::ArrowFn { params, body, .. } => {
+            let mut inner = shadowed.clone();
+            for p in params {
+                inner.insert(p.name.clone());
+                inner.insert(var_ident(&p.name));
+            }
+            match body {
+                ArrowBody::Expr(e) => expr_mentions_ident(e, target, target_rust, &inner),
+                ArrowBody::Block(stmts) => stmts_mention_ident(stmts, target, target_rust, &mut inner),
+            }
+        }
+        ExprIR::Fetch {
+            url, headers, body, ..
+        } => {
+            expr_mentions_ident(url, target, target_rust, shadowed)
+                || headers
+                    .as_deref()
+                    .is_some_and(|h| expr_mentions_ident(h, target, target_rust, shadowed))
+                || body
+                    .as_deref()
+                    .is_some_and(|b| expr_mentions_ident(b, target, target_rust, shadowed))
+        }
+        ExprIR::Jsx(view) => view_mentions_ident(view, target, target_rust, shadowed),
+        ExprIR::StringLit(_)
+        | ExprIR::NumberLit(_)
+        | ExprIR::BoolLit(_)
+        | ExprIR::NullLit
+        | ExprIR::EventTargetValue
+        | ExprIR::EventTargetChecked
+        | ExprIR::EventKey
+        | ExprIR::StopPropagation
+        | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
+        | ExprIR::Unsupported { .. } => false,
+    }
+}
+
+fn stmts_mention_ident(
+    stmts: &[rusty_ir::StmtIR],
+    target: &str,
+    target_rust: &str,
+    shadowed: &mut HashSet<String>,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            rusty_ir::StmtIR::Let { name, init, .. } => {
+                if expr_mentions_ident(init, target, target_rust, shadowed) {
+                    return true;
+                }
+                shadowed.insert(name.clone());
+                shadowed.insert(var_ident(name));
+            }
+            rusty_ir::StmtIR::Assign {
+                target: lhs, value, ..
+            } => {
+                if expr_mentions_ident(lhs, target, target_rust, shadowed)
+                    || expr_mentions_ident(value, target, target_rust, shadowed)
+                {
+                    return true;
+                }
+            }
+            rusty_ir::StmtIR::Expr(e)
+            | rusty_ir::StmtIR::Return(Some(e))
+            | rusty_ir::StmtIR::Throw(e) => {
+                if expr_mentions_ident(e, target, target_rust, shadowed) {
+                    return true;
+                }
+            }
+            rusty_ir::StmtIR::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                if expr_mentions_ident(test, target, target_rust, shadowed) {
+                    return true;
+                }
+                let mut cons_shadow = shadowed.clone();
+                if stmts_mention_ident(consequent, target, target_rust, &mut cons_shadow) {
+                    return true;
+                }
+                if let Some(alt) = alternate {
+                    let mut alt_shadow = shadowed.clone();
+                    if stmts_mention_ident(alt, target, target_rust, &mut alt_shadow) {
+                        return true;
+                    }
+                }
+            }
+            rusty_ir::StmtIR::While { test, body } => {
+                if expr_mentions_ident(test, target, target_rust, shadowed) {
+                    return true;
+                }
+                let mut inner = shadowed.clone();
+                if stmts_mention_ident(body, target, target_rust, &mut inner) {
+                    return true;
+                }
+            }
+            rusty_ir::StmtIR::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                let mut inner = shadowed.clone();
+                if let Some(init_s) = init
+                    && stmts_mention_ident(
+                        std::slice::from_ref(init_s.as_ref()),
+                        target,
+                        target_rust,
+                        &mut inner,
+                    )
+                {
+                    return true;
+                }
+                if let Some(t) = test
+                    && expr_mentions_ident(t, target, target_rust, &inner)
+                {
+                    return true;
+                }
+                if let Some(u) = update
+                    && stmts_mention_ident(
+                        std::slice::from_ref(u.as_ref()),
+                        target,
+                        target_rust,
+                        &mut inner,
+                    )
+                {
+                    return true;
+                }
+                if stmts_mention_ident(body, target, target_rust, &mut inner) {
+                    return true;
+                }
+            }
+            rusty_ir::StmtIR::ForOf {
+                binding,
+                iterable,
+                body,
+            } => {
+                if expr_mentions_ident(iterable, target, target_rust, shadowed) {
+                    return true;
+                }
+                let mut inner = shadowed.clone();
+                inner.insert(binding.clone());
+                inner.insert(var_ident(binding));
+                if stmts_mention_ident(body, target, target_rust, &mut inner) {
+                    return true;
+                }
+            }
+            rusty_ir::StmtIR::Switch { discriminant, cases } => {
+                if expr_mentions_ident(discriminant, target, target_rust, shadowed) {
+                    return true;
+                }
+                for case in cases {
+                    if let Some(t) = &case.test
+                        && expr_mentions_ident(t, target, target_rust, shadowed)
+                    {
+                        return true;
+                    }
+                    let mut inner = shadowed.clone();
+                    if stmts_mention_ident(&case.body, target, target_rust, &mut inner) {
+                        return true;
+                    }
+                }
+            }
+            rusty_ir::StmtIR::TryCatch {
+                try_body,
+                catch_param,
+                catch_body,
+                finally_body,
+            } => {
+                let mut try_shadow = shadowed.clone();
+                if stmts_mention_ident(try_body, target, target_rust, &mut try_shadow) {
+                    return true;
+                }
+                let mut catch_shadow = shadowed.clone();
+                if let Some(cp) = catch_param {
+                    catch_shadow.insert(cp.clone());
+                    catch_shadow.insert(var_ident(cp));
+                }
+                if stmts_mention_ident(catch_body, target, target_rust, &mut catch_shadow) {
+                    return true;
+                }
+                let mut fin_shadow = shadowed.clone();
+                if stmts_mention_ident(finally_body, target, target_rust, &mut fin_shadow) {
+                    return true;
+                }
+            }
+            rusty_ir::StmtIR::Return(None)
+            | rusty_ir::StmtIR::Break
+            | rusty_ir::StmtIR::Continue
+            | rusty_ir::StmtIR::PreventDefault
+            | rusty_ir::StmtIR::NativeRust(_) => {}
+        }
+    }
+    false
+}
+
+fn view_mentions_ident(
+    view: &ViewNodeIR,
+    target: &str,
+    target_rust: &str,
+    shadowed: &HashSet<String>,
+) -> bool {
+    match view {
+        ViewNodeIR::Element(el) => {
+            el.key
+                .as_ref()
+                .is_some_and(|k| expr_mentions_ident(k, target, target_rust, shadowed))
+                || el.attrs.iter().any(|(_, v)| {
+                    matches!(v, AttrValue::Dynamic(e) if expr_mentions_ident(e, target, target_rust, shadowed))
+                })
+                || el
+                    .events
+                    .iter()
+                    .any(|ev| expr_mentions_ident(&ev.handler, target, target_rust, shadowed))
+                || el
+                    .dynamic_class
+                    .as_ref()
+                    .is_some_and(|dc| expr_mentions_ident(dc, target, target_rust, shadowed))
+                || el
+                    .dynamic_style
+                    .iter()
+                    .any(|(_, e)| expr_mentions_ident(e, target, target_rust, shadowed))
+                || el
+                    .children
+                    .iter()
+                    .any(|c| view_mentions_ident(c, target, target_rust, shadowed))
+        }
+        ViewNodeIR::ExprText(e) => expr_mentions_ident(e, target, target_rust, shadowed),
+        ViewNodeIR::ComponentCall {
+            props,
+            children,
+            key,
+            ..
+        } => {
+            props
+                .iter()
+                .any(|(_, e)| expr_mentions_ident(e, target, target_rust, shadowed))
+                || key
+                    .as_ref()
+                    .is_some_and(|k| expr_mentions_ident(k, target, target_rust, shadowed))
+                || children
+                    .iter()
+                    .any(|c| view_mentions_ident(c, target, target_rust, shadowed))
+        }
+        ViewNodeIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_mentions_ident(test, target, target_rust, shadowed)
+                || view_mentions_ident(consequent, target, target_rust, shadowed)
+                || alternate
+                    .as_deref()
+                    .is_some_and(|a| view_mentions_ident(a, target, target_rust, shadowed))
+        }
+        ViewNodeIR::List {
+            iterable,
+            item_var,
+            index_var,
+            key_expr,
+            item_stmts,
+            item_view,
+        } => {
+            if expr_mentions_ident(iterable, target, target_rust, shadowed) {
+                return true;
+            }
+            let mut inner = shadowed.clone();
+            inner.insert(item_var.clone());
+            inner.insert(var_ident(item_var));
+            if let Some(idx) = index_var {
+                inner.insert(idx.clone());
+                inner.insert(var_ident(idx));
+            }
+            key_expr
+                .as_ref()
+                .is_some_and(|k| expr_mentions_ident(k, target, target_rust, &inner))
+                || stmts_mention_ident(item_stmts, target, target_rust, &mut inner)
+                || view_mentions_ident(item_view, target, target_rust, &inner)
+        }
+        ViewNodeIR::Block { stmts, view } => {
+            let mut inner = shadowed.clone();
+            stmts_mention_ident(stmts, target, target_rust, &mut inner)
+                || view_mentions_ident(view, target, target_rust, &inner)
+        }
+        ViewNodeIR::Fragment(children) | ViewNodeIR::Router { children } => children
+            .iter()
+            .any(|c| view_mentions_ident(c, target, target_rust, shadowed)),
+        ViewNodeIR::Routes { routes } => routes.iter().any(|r| {
+            view_mentions_ident(&r.element, target, target_rust, shadowed)
+                || r.children
+                    .iter()
+                    .any(|c| view_mentions_ident(&c.element, target, target_rust, shadowed))
+        }),
+        ViewNodeIR::Link {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        }
+        | ViewNodeIR::NavLink {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        } => {
+            expr_mentions_ident(to, target, target_rust, shadowed)
+                || dynamic_class
+                    .as_ref()
+                    .is_some_and(|dc| expr_mentions_ident(dc, target, target_rust, shadowed))
+                || dynamic_style
+                    .iter()
+                    .any(|(_, e)| expr_mentions_ident(e, target, target_rust, shadowed))
+                || children
+                    .iter()
+                    .any(|c| view_mentions_ident(c, target, target_rust, shadowed))
+        }
+        ViewNodeIR::ContextProvider {
+            value, children, ..
+        } => {
+            expr_mentions_ident(value, target, target_rust, shadowed)
+                || children
+                    .iter()
+                    .any(|c| view_mentions_ident(c, target, target_rust, shadowed))
+        }
+        ViewNodeIR::Navigate { to, .. } => expr_mentions_ident(to, target, target_rust, shadowed),
+        ViewNodeIR::Canvas3D(_)
+        | ViewNodeIR::WgslCanvas(_)
+        | ViewNodeIR::EscapeHatch { .. }
+        | ViewNodeIR::Text(_)
+        | ViewNodeIR::Empty
+        | ViewNodeIR::Outlet => false,
+    }
 }
 
 fn arrow_body_uses_event_target(body: &ArrowBody, param_name: &str) -> bool {
@@ -1472,6 +1917,34 @@ fn emit_component_call(
                 emitted_fields.join(", ")
             )
         }
+    } else if sig.has_props_alias {
+        if props.is_empty() {
+            format!("{fn_path}(cx, serde_json::Value::Null)")
+        } else {
+            let mut stmts = vec![format!(
+                "let mut __map = serde_json::Map::with_capacity({});",
+                props.len()
+            )];
+            for (k, v) in props {
+                let val_expr = if matches!(v, ExprIR::Jsx(_) | ExprIR::ArrowFn { .. }) {
+                    "serde_json::Value::Null".to_string()
+                } else {
+                    format!(
+                        "serde_json::to_value({}).unwrap_or(serde_json::Value::Null)",
+                        emit_expr_owned(v, ctx, scope)
+                    )
+                };
+                stmts.push(format!(
+                    "__map.insert(\"{}\".to_string(), {val_expr});",
+                    escape_rust_string(k)
+                ));
+            }
+            stmts.push("serde_json::Value::Object(__map)".to_string());
+            format!(
+                "{{ let __props = {{ {} }}; {fn_path}(cx, __props) }}",
+                stmts.join(" ")
+            )
+        }
     } else {
         format!("{fn_path}(cx)")
     };
@@ -1514,10 +1987,11 @@ fn emit_prop_value(
 }
 
 fn emit_callback_prop_value(expr: &ExprIR, ty: &TypeIR, ctx: &CodegenCtx, scope: &Scope) -> String {
-    let expected_params = match ty {
-        TypeIR::Callback { params, .. } => params,
+    let (expected_params, expected_ret) = match ty {
+        TypeIR::Callback { params, ret } => (params, ret.as_ref()),
         _ => return emit_expr_owned(expr, ctx, scope),
     };
+    let returns_value = !matches!(expected_ret, TypeIR::Void | TypeIR::Null | TypeIR::Any);
 
     match expr {
         ExprIR::Ident(name) => {
@@ -1596,7 +2070,12 @@ fn emit_callback_prop_value(expr: &ExprIR, ty: &TypeIR, ctx: &CodegenCtx, scope:
                 ArrowBody::Block(stmts) => collect_free_vars_stmts(stmts, ctx, scope, &bound),
             };
             let clones = clone_preamble(&free, scope);
+            if returns_value {
+                inner_scope.return_type = Some(expected_ret.clone());
+                inner_scope.expected_type = Some(expected_ret.clone());
+            }
             let body_code = match body {
+                ArrowBody::Expr(e) if returns_value => emit_expr_owned(e, ctx, &inner_scope),
                 ArrowBody::Expr(e) => format!("{};", emit_expr(e, ctx, &inner_scope)),
                 ArrowBody::Block(stmts) => {
                     let mutables = find_reassigned_locals(stmts);

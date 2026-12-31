@@ -145,7 +145,11 @@ impl<'a, 'b> JsxLowerer<'a, 'b> {
                 }
             }
             Expression::CallExpression(call) => {
-                if let Some(list_node) = self.try_lower_map_call(call) {
+                if is_create_portal_call(call)
+                    && let Some(first) = call.arguments.first().and_then(|a| a.as_expression())
+                {
+                    self.lower_view_expr(first)
+                } else if let Some(list_node) = self.try_lower_map_call(call) {
                     list_node
                 } else if let Some(block_node) = self.try_lower_jsx_iife(call) {
                     block_node
@@ -2405,6 +2409,14 @@ fn decode_html_entities(input: &str) -> String {
     out
 }
 
+fn is_create_portal_call(call: &oxc_ast::ast::CallExpression<'_>) -> bool {
+    match unwrap_expr(&call.callee) {
+        Expression::Identifier(id) => id.name == "createPortal",
+        Expression::StaticMemberExpression(member) => member.property.name == "createPortal",
+        _ => false,
+    }
+}
+
 /// Return `true` if `expr` contains a JSX element or fragment at its view position.
 pub fn expr_contains_jsx(expr: &Expression<'_>) -> bool {
     match unwrap_expr(expr) {
@@ -2415,6 +2427,11 @@ pub fn expr_contains_jsx(expr: &Expression<'_>) -> bool {
         Expression::LogicalExpression(log) => {
             expr_contains_jsx(&log.left) || expr_contains_jsx(&log.right)
         }
+        Expression::CallExpression(call) if is_create_portal_call(call) => call
+            .arguments
+            .first()
+            .and_then(|a| a.as_expression())
+            .is_some_and(expr_contains_jsx),
         _ => false,
     }
 }
