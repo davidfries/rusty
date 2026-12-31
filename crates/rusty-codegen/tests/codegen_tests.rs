@@ -2305,7 +2305,7 @@ fn emits_js_builtins_and_string_array_methods() {
     assert!(rs.contains("s.replacen(\"l\", \"L\", 1)"));
     assert!(rs.contains("s.replace(\"l\", \"L\")"));
     assert!(rs.contains("s.find(\"w\").map(|i| i as f64).unwrap_or(-1.0_f64)"));
-    assert!(rs.contains("arr.iter().position(|__item| __item == &\"a\".to_string())"));
+    assert!(rs.contains("arr.iter().position(|__item| __item.as_str() == \"a\")"));
     assert!(
         rs.contains("arr.iter().position(|__x| { let x = (*__x).clone(); (x.as_str() == \"a\") })")
     );
@@ -8852,5 +8852,456 @@ fn wave7_s6_void_helper_and_arrow_return_isolation() {
     assert!(
         rs.contains("return 7.0_f64;") && !rs.contains("return serde_json::to_value(7.0_f64)"),
         "inner arrow `return` must not be coerced to outer function's Value return type:\n{rs}"
+    );
+}
+
+fn w7s4_id(name: &str) -> ExprIR {
+    ExprIR::Ident(name.to_string())
+}
+
+fn w7s4_mc(recv: ExprIR, method: &str, args: Vec<ExprIR>) -> ExprIR {
+    ExprIR::MethodCall {
+        receiver: Box::new(recv),
+        method: method.to_string(),
+        args,
+    }
+}
+
+fn w7s4_arrow1(param: &str, body: ExprIR) -> ExprIR {
+    ExprIR::ArrowFn {
+        params: vec![ParamIR {
+            name: param.to_string(),
+            ty: None,
+            default_value: None,
+        }],
+        body: ArrowBody::Expr(Box::new(body)),
+        is_async: false,
+    }
+}
+
+fn w7s4_app(helpers: Vec<HelperFnIR>, classes: Vec<ClassDefIR>) -> AppIR {
+    AppIR {
+        name: "w7s4".to_string(),
+        title: "w7s4".to_string(),
+        entry_file: "src/main.tsx".to_string(),
+        root_component: "App".to_string(),
+        source_files: vec![],
+        types: vec![],
+        classes,
+        constants: vec![],
+        helpers,
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        components: vec![],
+        routes: vec![],
+        modules: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    }
+}
+
+#[test]
+fn wave7_slice4_hashmap_methods_and_iterator_results() {
+    let items_member = ExprIR::Member {
+        object: Box::new(w7s4_id("this")),
+        property: "items".to_string(),
+    };
+
+    let methods = vec![ClassMethodIR {
+        name: "touch".to_string(),
+        params: vec![ParamIR {
+            name: "key".to_string(),
+            ty: Some(TypeIR::String),
+            default_value: None,
+        }],
+        return_type: None,
+        is_async: false,
+        body: vec![
+            StmtIR::Expr(w7s4_mc(items_member.clone(), "delete", vec![w7s4_id("key")])),
+            StmtIR::Expr(w7s4_mc(items_member.clone(), "has", vec![w7s4_id("key")])),
+            StmtIR::Expr(w7s4_mc(
+                items_member.clone(),
+                "set",
+                vec![w7s4_id("key"), ExprIR::StringLit("val".to_string())],
+            )),
+            StmtIR::Let {
+                name: "first_key".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(w7s4_mc(w7s4_mc(items_member.clone(), "keys", vec![]), "next", vec![])),
+                    property: "value".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "first_pair".to_string(),
+                ty: None,
+                init: ExprIR::Member {
+                    object: Box::new(w7s4_mc(w7s4_mc(items_member.clone(), "entries", vec![]), "next", vec![])),
+                    property: "value".to_string(),
+                },
+                mutable: false,
+            },
+            StmtIR::Expr(w7s4_mc(
+                items_member.clone(),
+                "delete",
+                vec![ExprIR::Member {
+                    object: Box::new(w7s4_mc(
+                        w7s4_mc(items_member.clone(), "keys", vec![]),
+                        "next",
+                        vec![],
+                    )),
+                    property: "value".to_string(),
+                }],
+            )),
+        ],
+    }];
+
+    let cls = ClassDefIR {
+        name: "Cache".to_string(),
+        super_class: None,
+        fields: vec![ClassFieldIR {
+            name: "items".to_string(),
+            rust_name: "items".to_string(),
+            ty: TypeIR::Named("Map".to_string()),
+            initial: None,
+        }],
+        constructor_params: vec![],
+        constructor_body: vec![],
+        methods,
+        exported: true,
+    };
+
+    // Typed Map<String, f64> param: set/get/delete/has.
+    let num_map_helper = HelperFnIR {
+        name: "typedMapOps".to_string(),
+        params: vec![
+            ParamIR {
+                name: "m".to_string(),
+                ty: Some(TypeIR::Map(
+                    Box::new(TypeIR::String),
+                    Box::new(TypeIR::Number),
+                )),
+                default_value: None,
+            },
+            ParamIR {
+                name: "k".to_string(),
+                ty: Some(TypeIR::String),
+                default_value: None,
+            },
+        ],
+        return_type: None,
+        is_async: false,
+        takes_cx: false,
+        body: vec![
+            StmtIR::Expr(w7s4_mc(
+                w7s4_id("m"),
+                "set",
+                vec![w7s4_id("k"), ExprIR::NumberLit(42.0)],
+            )),
+            StmtIR::Expr(w7s4_mc(w7s4_id("m"), "delete", vec![w7s4_id("k")])),
+            StmtIR::Expr(w7s4_mc(w7s4_id("m"), "has", vec![w7s4_id("k")])),
+            StmtIR::ForOf {
+                binding: "v".to_string(),
+                iterable: w7s4_mc(w7s4_id("m"), "values", vec![]),
+                body: vec![],
+            },
+        ],
+    };
+
+    let proj = generate_project(&w7s4_app(vec![num_map_helper], vec![cls]), &CodegenOptions::default())
+        .expect("generate project");
+    let types_rs = find_file(&proj, "src/types.rs");
+    let helpers_rs = find_file(&proj, "src/helpers.rs");
+
+    assert!(types_rs.contains("pub(crate) items: HashMap<String, serde_json::Value>,"), "{types_rs}");
+    assert!(
+        types_rs.contains(".remove(&key.clone())")
+            && types_rs.contains(".contains_key(&key.clone())")
+            && types_rs.contains("if let Some(__dk) = __del_key.as_ref()")
+            && !types_rs.contains(".delete(key.clone())"),
+        "class HashMap method lowering:\n{types_rs}"
+    );
+    assert!(
+        !types_rs.contains(".next().value"),
+        "next().value should be lowered to iterator Option access:\n{types_rs}"
+    );
+    assert!(
+        helpers_rs.contains("m.insert(k.clone(), 42.0_f64);")
+            && helpers_rs.contains("m.remove(&k.clone())")
+            && helpers_rs.contains("m.contains_key(&k.clone())")
+            && !helpers_rs.contains(".values().iter()"),
+        "typed HashMap methods and values() ForOf:\n{helpers_rs}"
+    );
+}
+
+#[test]
+fn wave7_slice4_value_iteration_spread_and_methods() {
+    let v = w7s4_id("v");
+    let helper = HelperFnIR {
+        name: "valueOps".to_string(),
+        params: vec![
+            ParamIR {
+                name: "v".to_string(),
+                ty: Some(TypeIR::JsonValue),
+                default_value: None,
+            },
+            ParamIR {
+                name: "target".to_string(),
+                ty: Some(TypeIR::Array(Box::new(TypeIR::Number))),
+                default_value: None,
+            },
+        ],
+        return_type: None,
+        is_async: false,
+        takes_cx: false,
+        body: vec![
+            StmtIR::Expr(w7s4_mc(
+                v.clone(),
+                "map",
+                vec![w7s4_arrow1("x", ExprIR::Index {
+                    object: Box::new(w7s4_id("x")),
+                    index: Box::new(ExprIR::StringLit("k".to_string())),
+                })],
+            )),
+            StmtIR::Expr(w7s4_mc(
+                v.clone(),
+                "filter",
+                vec![w7s4_arrow1("x", ExprIR::BoolLit(true))],
+            )),
+            StmtIR::ForOf {
+                binding: "item".to_string(),
+                iterable: v.clone(),
+                body: vec![StmtIR::Expr(ExprIR::Index {
+                    object: Box::new(w7s4_id("item")),
+                    index: Box::new(ExprIR::StringLit("id".to_string())),
+                })],
+            },
+            StmtIR::Let {
+                name: "merged".to_string(),
+                ty: Some(TypeIR::Array(Box::new(TypeIR::Number))),
+                init: ExprIR::ArrayLit(vec![
+                    SpreadItem::Spread(v.clone()),
+                    SpreadItem::Item(ExprIR::NumberLit(1.0)),
+                ]),
+                mutable: false,
+            },
+            StmtIR::Expr(ExprIR::MethodCall {
+                receiver: Box::new(w7s4_id("Math")),
+                method: "max".to_string(),
+                args: vec![ExprIR::Spread(Box::new(v.clone()))],
+            }),
+            StmtIR::Expr(w7s4_mc(v.clone(), "includes", vec![ExprIR::NumberLit(3.0)])),
+            StmtIR::Expr(w7s4_mc(v.clone(), "join", vec![ExprIR::StringLit(", ".to_string())])),
+            StmtIR::Expr(w7s4_mc(
+                v.clone(),
+                "slice",
+                vec![ExprIR::NumberLit(0.0), ExprIR::NumberLit(2.0)],
+            )),
+            StmtIR::Expr(w7s4_mc(v.clone(), "at", vec![ExprIR::NumberLit(0.0)])),
+        ],
+    };
+
+    let proj = generate_project(&w7s4_app(vec![helper], vec![]), &CodegenOptions::default())
+        .expect("generate project");
+    let hs = find_file(&proj, "src/helpers.rs");
+
+    assert!(hs.contains("js_iter(&v).iter().map("), "{hs}");
+    assert!(hs.contains("js_iter(&v).iter().filter("), "{hs}");
+    assert!(hs.contains("for __item in js_iter(&v).iter()"), "{hs}");
+    assert!(
+        hs.contains("js_iter(&v).iter().map(|__x| js_as_f64(__x))"),
+        "spread Value into Vec<f64> must convert via js_as_f64:\n{hs}"
+    );
+    assert!(hs.contains("__v.push(1.0_f64);"), "{hs}");
+    assert!(
+        !hs.contains(".copied()"),
+        "Value spread must not emit .copied():\n{hs}"
+    );
+    assert!(hs.contains("__v == __inc_arg"), "Value.includes lowering:\n{hs}");
+    assert!(hs.contains("js_iter(&v).iter()"), "{hs}");
+    assert!(hs.contains("__slice_src[__start..__end].to_vec()"), "{hs}");
+    assert!(!hs.contains("v.join("), "Value.join must not call Value.join:\n{hs}");
+    assert!(!hs.contains("v.contains("), "Value.includes must not call Value.contains:\n{hs}");
+}
+
+#[test]
+fn wave7_slice4_math_min_max_value_spread_no_copied() {
+    let helper = HelperFnIR {
+        name: "minMaxOps".to_string(),
+        params: vec![ParamIR {
+            name: "xs".to_string(),
+            ty: Some(TypeIR::Array(Box::new(TypeIR::JsonValue))),
+            default_value: None,
+        }],
+        return_type: None,
+        is_async: false,
+        takes_cx: false,
+        body: vec![StmtIR::Expr(ExprIR::MethodCall {
+            receiver: Box::new(w7s4_id("Math")),
+            method: "min".to_string(),
+            args: vec![
+                ExprIR::NumberLit(0.0),
+                ExprIR::Spread(Box::new(w7s4_id("xs"))),
+            ],
+        })],
+    };
+    let proj = generate_project(&w7s4_app(vec![helper], vec![]), &CodegenOptions::default())
+        .expect("generate project");
+    let hs = find_file(&proj, "src/helpers.rs");
+    assert!(
+        hs.contains(".map(|__v| js_as_f64(__v))") && !hs.contains(".copied()"),
+        "Math.min(...Vec<Value>) must map js_as_f64 without copied():\n{hs}"
+    );
+}
+
+#[test]
+fn wave7_slice4_await_skips_sync_values_and_callbacks() {
+    let sync_helper = HelperFnIR {
+        name: "syncLoad".to_string(),
+        params: vec![],
+        return_type: Some(TypeIR::Array(Box::new(TypeIR::Number))),
+        is_async: false,
+        takes_cx: false,
+        body: vec![StmtIR::Return(Some(ExprIR::ArrayLit(vec![
+            SpreadItem::Item(ExprIR::NumberLit(1.0)),
+        ])))],
+    };
+    let async_helper = HelperFnIR {
+        name: "asyncLoad".to_string(),
+        params: vec![],
+        return_type: Some(TypeIR::JsonValue),
+        is_async: true,
+        takes_cx: false,
+        body: vec![StmtIR::Return(Some(ExprIR::NullLit))],
+    };
+
+    let async_caller = HelperFnIR {
+        name: "caller".to_string(),
+        params: vec![
+            ParamIR {
+                name: "cb".to_string(),
+                ty: Some(TypeIR::Callback {
+                    params: vec![],
+                    ret: Box::new(TypeIR::JsonValue),
+                }),
+                default_value: None,
+            },
+            ParamIR {
+                name: "val".to_string(),
+                ty: Some(TypeIR::JsonValue),
+                default_value: None,
+            },
+            ParamIR {
+                name: "unitCb".to_string(),
+                ty: Some(TypeIR::Callback {
+                    params: vec![],
+                    ret: Box::new(TypeIR::Void),
+                }),
+                default_value: None,
+            },
+        ],
+        return_type: Some(TypeIR::JsonValue),
+        is_async: true,
+        takes_cx: false,
+        body: vec![
+            StmtIR::Let {
+                name: "r1".to_string(),
+                ty: None,
+                init: ExprIR::Await(Box::new(w7s4_mc(w7s4_id("cb"), "call", vec![]))),
+                mutable: false,
+            },
+            StmtIR::Expr(ExprIR::Await(Box::new(w7s4_mc(w7s4_id("unitCb"), "call", vec![])))),
+            StmtIR::Let {
+                name: "r2".to_string(),
+                ty: None,
+                init: ExprIR::Await(Box::new(w7s4_id("val"))),
+                mutable: false,
+            },
+            StmtIR::Let {
+                name: "r3".to_string(),
+                ty: None,
+                init: ExprIR::Await(Box::new(ExprIR::Call {
+                    callee: Box::new(w7s4_id("syncLoad")),
+                    args: vec![],
+                })),
+                mutable: false,
+            },
+            StmtIR::Return(Some(ExprIR::Await(Box::new(ExprIR::Call {
+                callee: Box::new(w7s4_id("asyncLoad")),
+                args: vec![],
+            })))),
+        ],
+    };
+
+    let proj = generate_project(
+        &w7s4_app(vec![sync_helper, async_helper, async_caller], vec![]),
+        &CodegenOptions::default(),
+    )
+    .expect("generate project");
+    let hs = find_file(&proj, "src/helpers.rs");
+
+    assert!(hs.contains("let r1 = cb.call(());"), "{hs}");
+    assert!(hs.contains("unit_cb.call(());"), "{hs}");
+    assert!(!hs.contains("unit_cb.call(()).await"), "{hs}");
+    assert!(hs.contains("let r2 = val.clone();"), "{hs}");
+    assert!(hs.contains("let r3 = crate::helpers::sync_load();"), "{hs}");
+    assert!(hs.contains("crate::helpers::async_load().await"), "{hs}");
+}
+
+#[test]
+fn wave7_slice4_js_set_methods_and_iteration() {
+    let helper = HelperFnIR {
+        name: "setOps".to_string(),
+        params: vec![
+            ParamIR {
+                name: "s".to_string(),
+                ty: Some(TypeIR::Named("JsSet<String>".to_string())),
+                default_value: None,
+            },
+            ParamIR {
+                name: "k".to_string(),
+                ty: Some(TypeIR::String),
+                default_value: None,
+            },
+            ParamIR {
+                name: "v".to_string(),
+                ty: Some(TypeIR::JsonValue),
+                default_value: None,
+            },
+        ],
+        return_type: None,
+        is_async: false,
+        takes_cx: false,
+        body: vec![
+            StmtIR::Expr(w7s4_mc(w7s4_id("s"), "has", vec![w7s4_id("k")])),
+            StmtIR::Expr(w7s4_mc(w7s4_id("s"), "delete", vec![w7s4_id("k")])),
+            StmtIR::ForOf {
+                binding: "x".to_string(),
+                iterable: w7s4_id("s"),
+                body: vec![],
+            },
+            StmtIR::Let {
+                name: "s2".to_string(),
+                ty: None,
+                init: ExprIR::New {
+                    callee: Box::new(w7s4_id("Set")),
+                    args: vec![w7s4_id("v")],
+                },
+                mutable: false,
+            },
+        ],
+    };
+    let proj = generate_project(&w7s4_app(vec![helper], vec![]), &CodegenOptions::default())
+        .expect("generate project");
+    let hs = find_file(&proj, "src/helpers.rs");
+
+    assert!(hs.contains("s.has(&k.clone())"), "{hs}");
+    assert!(hs.contains("s.delete(&k.clone())"), "{hs}");
+    assert!(hs.contains("for __x in s.0.iter()"), "{hs}");
+    assert!(
+        hs.contains("JsSet::new(js_iter(&v)") && !hs.contains("JsSet::new(v)"),
+        "new Set(Value) must iterate via js_iter:\n{hs}"
     );
 }

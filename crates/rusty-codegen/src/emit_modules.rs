@@ -786,6 +786,9 @@ fn register_helper_in_ctx(ctx: &mut CodegenCtx, alias: &str, h: &HelperFnIR, pat
     let snake = var_ident(alias);
     ctx.helpers.insert(alias.to_string(), snake.clone());
     ctx.helpers.insert(snake.clone(), snake.clone());
+    if h.is_async {
+        ctx.async_helpers.insert(path.clone());
+    }
     ctx.helper_paths.insert(alias.to_string(), path.clone());
     ctx.helper_paths.insert(snake.clone(), path);
     let sig = HelperSig {
@@ -1037,6 +1040,7 @@ fn emit_single_module(
         context_paths: HashMap::new(),
         component_paths: HashMap::new(),
         type_paths: HashMap::new(),
+        async_helpers: HashSet::new(),
     };
 
     // Seed cross-module type aliases so `resolve_alias` can resolve parameter/field alias targets.

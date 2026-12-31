@@ -4191,6 +4191,7 @@ mod slice5_tests {
             context_paths: HashMap::new(),
             component_paths: HashMap::new(),
             type_paths: HashMap::new(),
+            async_helpers: HashSet::new(),
         }
     }
 
