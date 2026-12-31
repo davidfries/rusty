@@ -2192,6 +2192,28 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
                     && !matches!(infer_expr_type(index, ctx, scope), Some(TypeIR::Number)))
             {
                 format!("js_index_value(&{obj}, &{idx})")
+            } else if let Some(TypeIR::Named(ref sname)) = resolved_unwrapped {
+                // Struct-typed object indexed with a string key: map onto the field when the
+                // name matches, otherwise fall back to the serde bridge.
+                if let ExprIR::StringLit(key) = index.as_ref()
+                    && let Some(f) = ctx.lookup_struct_field(sname, key)
+                {
+                    return format!("{obj}.{}", f.rust_name);
+                }
+                format!(
+                    "js_index_value(&serde_json::to_value(&{obj}).unwrap_or(serde_json::Value::Null), &{idx})"
+                )
+            } else if let Some(TypeIR::InlineStruct(ref fields)) = resolved_unwrapped {
+                // Same treatment for inline/alias struct types (`type Job = { .. }`).
+                let sname = inline_struct_name(fields);
+                if let ExprIR::StringLit(key) = index.as_ref()
+                    && let Some(f) = ctx.lookup_struct_field(&sname, key)
+                {
+                    return format!("{obj}.{}", f.rust_name);
+                }
+                format!(
+                    "js_index_value(&serde_json::to_value(&{obj}).unwrap_or(serde_json::Value::Null), &{idx})"
+                )
             } else {
                 format!("{obj}[{} as usize].clone()", emit_num_operand(index, ctx, scope))
             }
@@ -3254,6 +3276,7 @@ fn emit_member(object: &ExprIR, property: &str, ctx: &CodegenCtx, scope: &Scope)
         );
     }
 
+    let recv_was_option = matches!(resolved_obj_ty, Some(TypeIR::Option(_)));
     let (base_expr, unwrapped_ty) = match resolved_obj_ty {
         Some(TypeIR::Option(_)) => (format!("{obj}.as_ref().unwrap()"), resolved_opt_inner),
         other => (obj, other),
@@ -3282,6 +3305,53 @@ fn emit_member(object: &ExprIR, property: &str, ctx: &CodegenCtx, scope: &Scope)
         && let Some((f, depth)) = ctx.lookup_class_field_with_depth(cls_name, property)
     {
         return emit_class_field_chain_read(&base_expr, cls_name, depth, &f.rust_name, ctx);
+    }
+
+    // Method referenced as a value (`obj.method` without a call): Rust rejects taking the
+    // value of a method (E0615), so wrap it in a `Callback` closure. Fields win over methods,
+    // and we only do this when every parameter has a concrete type to bind in the closure.
+    if let Some(TypeIR::Named(ref cls_name)) = unwrapped_ty
+        && !recv_was_option
+        && ctx.lookup_struct_field(cls_name, property).is_none()
+        && let Some(sig) = ctx.lookup_class_method_sig(cls_name, property)
+        && sig.params.iter().all(|p| p.ty.is_some())
+    {
+        let recv = format!("({base_expr}).clone()");
+        let m_rust = var_ident(property);
+        return match sig.params.len() {
+            0 => format!("Callback::new(move |_: ()| {{ {recv}.{m_rust}() }})"),
+            1 => {
+                let t = type_ir_to_rust_in_ctx(sig.params[0].ty.as_ref().unwrap(), ctx);
+                format!("Callback::new(move |__p0: {t}| {{ {recv}.{m_rust}(__p0) }})")
+            }
+            _ => {
+                // Multi-param callbacks carry a tuple argument (`Callback<(A, B), R>`).
+                let names: Vec<String> = (0..sig.params.len())
+                    .map(|i| format!("__p{i}"))
+                    .collect();
+                let tys: Vec<String> = sig
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        format!(
+                            "__p{i}: {}",
+                            type_ir_to_rust_in_ctx(p.ty.as_ref().unwrap(), ctx)
+                        )
+                    })
+                    .collect();
+                let tuple_ty = tys
+                    .iter()
+                    .map(|t| t.split_once(": ").map(|(_, r)| r.to_string()).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Callback::new(move |__tuple: ({tuple_ty})| {{ let ({}) = __tuple; {recv}.{m_rust}({}) }})",
+                    names.join(", "),
+                    names.join(", ")
+                )
+            }
+        };
     }
 
     if matches!(unwrapped_ty, Some(TypeIR::Tuple(_))) && property.parse::<usize>().is_ok() {
@@ -6632,7 +6702,14 @@ pub(crate) fn emit_args_with_sig(
     } else {
         None
     };
-    for (idx, arg) in args.iter().enumerate() {
+    // Extra JS arguments past a non-rest signature would be an arity error in Rust
+    // (E0057/E0061); drop them so the call compiles.
+    let effective_args: &[ExprIR] = if rest_elem_ty.is_none() && args.len() > params.len() {
+        &args[..params.len()]
+    } else {
+        args
+    };
+    for (idx, arg) in effective_args.iter().enumerate() {
         if let Some(ref et) = rest_elem_ty
             && idx == params.len() - 1
         {
@@ -6656,13 +6733,13 @@ pub(crate) fn emit_args_with_sig(
         emitted.push(code);
     }
     // Fill missing trailing arguments from parameter default values (or `Default::default()`).
-    for (offset, p) in params.iter().enumerate().skip(args.len()) {
+    for (offset, p) in params.iter().enumerate().skip(effective_args.len()) {
         if let Some(def) = &p.default_value {
             let subs: HashMap<&str, &ExprIR> = params
                 .iter()
-                .take(args.len().min(offset))
+                .take(effective_args.len().min(offset))
                 .enumerate()
-                .map(|(j, prev)| (prev.name.as_str(), &args[j]))
+                .map(|(j, prev)| (prev.name.as_str(), &effective_args[j]))
                 .collect();
             let substituted = substitute_expr_idents(def, &subs);
             let arg_scope = scope.with_expected_type(p.ty.clone());
@@ -7362,6 +7439,76 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
             };
             return format!("{callee_str}.select({sel})");
         }
+    }
+    // Immediately-invoked arrow functions: `(async () => { ... })()`. Without parentheses Rust
+    // parses `move || async move { .. }()` as calling the async block itself (E0618), so wrap
+    // the closure. An async closure yields a future — run it instead of dropping it.
+    if let ExprIR::ArrowFn { .. } = callee {
+        let closure = emit_expr(callee, ctx, scope);
+        let emitted_args = args
+            .iter()
+            .map(|a| emit_expr_owned(a, ctx, scope))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let called = format!("({closure})({emitted_args})");
+        if matches!(callee, ExprIR::ArrowFn { is_async: true, .. }) {
+            if scope.in_async {
+                return format!("{called}.await");
+            }
+            return format!("{{ spawn_async({called}); serde_json::Value::Null }}");
+        }
+        return called;
+    }
+    // A JSON `Value`/string is not callable in Rust (E0618). Evaluate the arguments for their
+    // side effects and yield the expected type's default instead.
+    if matches!(
+        resolved_callee_ty,
+        Some(TypeIR::JsonValue | TypeIR::String | TypeIR::Any)
+    ) {
+        let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
+        for a in args {
+            let code = emit_expr_owned(a, ctx, scope);
+            parts.push(format!("let _ = {code};"));
+        }
+        let tail = match scope
+            .expected_type
+            .as_ref()
+            .map(|t| ctx.resolve_alias(t).clone())
+        {
+            Some(TypeIR::Option(_)) => "None".to_string(),
+            Some(ref t) if ty_has_default(t, ctx) => "Default::default()".to_string(),
+            _ => "serde_json::Value::Null".to_string(),
+        };
+        parts.push(tail);
+        return format!("{{ {} }}", parts.join(" "));
+    }
+    // An optional `Callback` binding: guard the call so `None` degrades to a default value
+    // instead of failing to compile (E0618 on `Option<Callback<..>>`).
+    if let Some(TypeIR::Option(inner)) = resolved_callee_ty
+        && let TypeIR::Callback {
+            params: cb_params, ..
+        } = ctx.resolve_alias(inner)
+    {
+        let guarded = emit_callback_call(
+            "__f",
+            cb_params.len(),
+            Some(ctx.resolve_alias(inner)),
+            args,
+            ctx,
+            scope,
+        );
+        let none_arm = match scope
+            .expected_type
+            .as_ref()
+            .map(|t| ctx.resolve_alias(t).clone())
+        {
+            Some(TypeIR::Option(_)) => "None".to_string(),
+            Some(ref t) if ty_has_default(t, ctx) => "Default::default()".to_string(),
+            _ => "serde_json::Value::Null".to_string(),
+        };
+        return format!(
+            "{{ let __wave8_opt_cb = {callee_str}; match __wave8_opt_cb {{ Some(__f) => {{ {guarded} }}, None => {{ {none_arm} }} }} }}"
+        );
     }
     let emitted_args = args
         .iter()
@@ -11149,16 +11296,15 @@ fn emit_optional_chain_inner(
                 )
             }
             OptionalChainOp::Call(args) => {
-                let emitted_args = args
-                    .iter()
-                    .map(|a| emit_expr_owned(a, ctx, scope))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let call = if is_awaited && scope.in_async {
-                    format!("__opt({emitted_args}).await")
-                } else {
-                    format!("__opt({emitted_args})")
-                };
+                // `__opt` is a plain JSON value here; a `Value` is not callable in Rust
+                // (E0618), so evaluate the args for side effects and yield Null.
+                let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
+                for a in args {
+                    let code = emit_expr_owned(a, ctx, scope);
+                    parts.push(format!("let _ = {code};"));
+                }
+                parts.push("serde_json::Value::Null".to_string());
+                let call = format!("{{ {} }}", parts.join(" "));
                 format!(
                     "{{ let __opt = {obj_code}.clone(); if !__opt.is_null() {{ {call} }} else {{ serde_json::Value::Null }} }}"
                 )
@@ -11248,6 +11394,19 @@ fn emit_optional_chain_inner(
         OptionalChainOp::Call(args) => {
             let body = if let Some(TypeIR::Callback { params, .. }) = &inner_ty {
                 emit_callback_call("__opt", params.len(), inner_ty.as_ref(), args, ctx, scope)
+            } else if matches!(
+                inner_ty.as_ref().map(|t| ctx.resolve_alias(t)),
+                Some(TypeIR::JsonValue | TypeIR::Any | TypeIR::String)
+            ) {
+                // A plain JSON value/string is not callable in Rust (E0618): evaluate the
+                // arguments for their side effects and yield Null instead.
+                let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
+                for a in args {
+                    let code = emit_expr_owned(a, ctx, scope);
+                    parts.push(format!("let _ = {code};"));
+                }
+                parts.push("serde_json::Value::Null".to_string());
+                format!("{{ {} }}", parts.join(" "))
             } else {
                 let emitted_args = args
                     .iter()
@@ -11566,6 +11725,32 @@ pub fn emit_stmt(
     emit_stmt_inner(stmt, ctx, scope, mutables, &empty, depth)
 }
 
+/// Build a bare `return` statement that matches the innermost return context.
+///
+/// A plain `return;` is only legal where the enclosing function/closure returns `()`;
+/// inside try-block rewrites, effects, or value-returning functions we must instead
+/// yield the context's default value (E0069 otherwise).
+fn bare_return_stmt(pad: &str, ctx: &CodegenCtx, scope: &Scope) -> String {
+    if scope.in_try_block {
+        return match scope.try_return_mode {
+            TryReturnMode::OptionValue => format!("{pad}return Ok(None);"),
+            _ => format!("{pad}return Ok(());"),
+        };
+    }
+    if scope.in_effect {
+        return format!("{pad}return None;");
+    }
+    if let Some(ref rt) = scope.return_type {
+        return match ctx.resolve_alias(rt) {
+            TypeIR::Void | TypeIR::Null => format!("{pad}return;"),
+            TypeIR::Option(_) => format!("{pad}return None;"),
+            TypeIR::JsonValue | TypeIR::Any => format!("{pad}return serde_json::Value::Null;"),
+            _ => format!("{pad}return Default::default();"),
+        };
+    }
+    format!("{pad}return;")
+}
+
 fn emit_stmt_inner(
     stmt: &StmtIR,
     ctx: &CodegenCtx,
@@ -11629,8 +11814,12 @@ fn emit_stmt_inner(
                         is_fetch_response: true,
                     },
                 );
+                // The enclosing function may return a value (E0069 if we bare-`return;`),
+                // so the else-arm must yield whatever the surrounding context expects.
+                let else_return = bare_return_stmt("", ctx, scope);
+                let else_body = else_return.trim_start();
                 return format!(
-                    "{pad}let Ok({mut_kw}{rust_name}) = {fetch_call} else {{ return; }};"
+                    "{pad}let Ok({mut_kw}{rust_name}) = {fetch_call} else {{ {else_body} }};"
                 );
             }
 
@@ -11688,27 +11877,7 @@ fn emit_stmt_inner(
         }
         StmtIR::Expr(expr) => format!("{pad}{};", emit_expr(expr, ctx, scope)),
         StmtIR::Return(opt) => match opt {
-            None => {
-                if scope.in_try_block {
-                    match scope.try_return_mode {
-                        TryReturnMode::OptionValue => format!("{pad}return Ok(None);"),
-                        _ => format!("{pad}return Ok(());"),
-                    }
-                } else if scope.in_effect {
-                    format!("{pad}return None;")
-                } else if let Some(ref rt) = scope.return_type {
-                    match ctx.resolve_alias(rt) {
-                        TypeIR::Void | TypeIR::Null => format!("{pad}return;"),
-                        TypeIR::Option(_) => format!("{pad}return None;"),
-                        TypeIR::JsonValue | TypeIR::Any => {
-                            format!("{pad}return serde_json::Value::Null;")
-                        }
-                        _ => format!("{pad}return Default::default();"),
-                    }
-                } else {
-                    format!("{pad}return;")
-                }
-            }
+            None => bare_return_stmt(&pad, ctx, scope),
             Some(e) => {
                 let ret_scope = scope.with_expected_type(scope.return_type.clone());
                 let mut val = emit_expr_owned(e, ctx, &ret_scope);
@@ -12072,6 +12241,12 @@ fn emit_stmt_inner(
                 .map(|ok| format!("\n{}{ok}", indent(depth + 1)))
                 .unwrap_or_default();
 
+            // `async { .. }.await` is only legal inside an `async` fn/block (E0728). When this
+            // try/catch sits in a synchronous closure (e.g. a `Callback::new(move |..| { .. })`
+            // handler whose body awaits), run the whole construct as a spawned task instead —
+            // matching JS fire-and-forget async-callback semantics.
+            let spawn_wrap = use_async && !scope.in_async;
+
             let try_decl = if use_async {
                 format!(
                     "{pad}let __try_res: anyhow::Result<{result_inner_ty}> = async {{\n{try_code}{tail_line}\n{pad}}}.await;"
@@ -12115,6 +12290,20 @@ fn emit_stmt_inner(
                 }
             };
 
+            if spawn_wrap {
+                // `handle_res` (and any `finally`) belong inside the spawned task so their
+                // `return`s exit the task, not the surrounding sync closure.
+                let inner = if finally_code.is_empty() {
+                    format!("\n{handle_res}")
+                } else {
+                    format!("\n{finally_code}\n{handle_res}")
+                };
+                return format!(
+                    "{pad}spawn_async(async move {{\n{}let __try_res: anyhow::Result<{result_inner_ty}> = async {{\n{try_code}{tail_line}\n{}}}.await;{inner}\n{pad}}});",
+                    indent(depth + 1),
+                    indent(depth + 1),
+                );
+            }
             if finally_code.is_empty() {
                 format!("{try_decl}\n{handle_res}")
             } else {
@@ -14136,6 +14325,24 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                         }
                         _ => {}
                     }
+                    // Method referenced as a value: infer it as a `Callback` so downstream
+                    // call/optional-chain handling routes through `.call(..)` (mirrors the
+                    // closure-wrapping rule in `emit_member`).
+                    if !matches!(infer_expr_type(object, ctx, scope), Some(TypeIR::Option(_)))
+                        && ctx.lookup_struct_field(&struct_name, property).is_none()
+                        && let Some(sig) =
+                            ctx.lookup_class_method_sig(struct_name.as_str(), property)
+                        && sig.params.iter().all(|p| p.ty.is_some())
+                    {
+                        let params: Vec<TypeIR> =
+                            sig.params.iter().filter_map(|p| p.ty.clone()).collect();
+                        return Some(TypeIR::Callback {
+                            params,
+                            ret: Box::new(
+                                sig.return_type.clone().unwrap_or(TypeIR::Any),
+                            ),
+                        });
+                    }
                     return ctx.lookup_struct_field(&struct_name, property).map(|f| {
                         if f.optional && !matches!(f.ty, TypeIR::Option(_)) {
                             TypeIR::Option(Box::new(f.ty.clone()))
@@ -14183,6 +14390,39 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                 Some(TypeIR::Map(_, val)) => Some(val.as_ref().clone()),
                 Some(TypeIR::Named(n)) if matches!(n.as_str(), "Float32Array" | "Uint8Array") => {
                     Some(TypeIR::Number)
+                }
+                Some(TypeIR::Named(n)) => {
+                    // Struct indexed by a literal key mirrors the field-access / serde-bridge
+                    // emission in `emit_expr`; keep the inferred type aligned with that.
+                    if let ExprIR::StringLit(key) = index.as_ref()
+                        && let Some(f) = ctx.lookup_struct_field(n, key)
+                    {
+                        return Some(if f.optional && !matches!(f.ty, TypeIR::Option(_)) {
+                            TypeIR::Option(Box::new(f.ty.clone()))
+                        } else {
+                            f.ty.clone()
+                        });
+                    }
+                    if !matches!(infer_expr_type(index, ctx, scope), Some(TypeIR::Number)) {
+                        return Some(TypeIR::JsonValue);
+                    }
+                    None
+                }
+                Some(TypeIR::InlineStruct(fields)) => {
+                    let sname = inline_struct_name(fields);
+                    if let ExprIR::StringLit(key) = index.as_ref()
+                        && let Some(f) = ctx.lookup_struct_field(&sname, key)
+                    {
+                        return Some(if f.optional && !matches!(f.ty, TypeIR::Option(_)) {
+                            TypeIR::Option(Box::new(f.ty.clone()))
+                        } else {
+                            f.ty.clone()
+                        });
+                    }
+                    if !matches!(infer_expr_type(index, ctx, scope), Some(TypeIR::Number)) {
+                        return Some(TypeIR::JsonValue);
+                    }
+                    None
                 }
                 _ => {
                     if unwrapped_obj.is_none()
