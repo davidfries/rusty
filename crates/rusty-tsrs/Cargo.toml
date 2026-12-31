@@ -1,0 +1,28 @@
+[package]
+name = "rusty-tsrs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TypeScript type provider for Rusty backed by tsrs (the TypeScript 7 type checker port)"
+
+[lib]
+name = "rusty_tsrs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rusty-tsrs"
+path = "src/main.rs"
+
+[dependencies]
+rusty-ir.workspace = true
+tsrs_api = "7.1.1"
+tsrs_ast = "7.1.1"
+tsrs_checker = "7.1.1"
+tsrs_core = "7.1.1"
+tsrs_project = "7.1.1"
+tsrs_scanner = "7.1.1"
+tsrs_vfs = "7.1.1"
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
