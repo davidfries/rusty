@@ -56,6 +56,11 @@ struct ModuleIndex<'a> {
     /// Used as priority-1 fallback when a symbol is referenced without an explicit import.
     unambiguous_types: HashMap<String, ResolvedSymbol<'a>>,
     unambiguous_values: HashMap<String, ResolvedSymbol<'a>>,
+    /// Type/class names exported by more than one module. Contextual type
+    /// annotations (e.g. inferred callback parameter types) can still name
+    /// these; a directory-proximity heuristic picks the defining module so
+    /// references resolve to a qualified path instead of failing with E0425.
+    ambiguous_types: HashMap<String, Vec<ResolvedSymbol<'a>>>,
     all_callback_types: HashSet<String>,
     /// Precomputed resolved `TypeIR` for each type alias visible in a module, grouped by
     /// `module.source_path` then `local_alias_name`. Enables O(1) alias resolution in type metadata.
@@ -76,6 +81,7 @@ impl<'a> ModuleIndex<'a> {
             by_source,
             unambiguous_types: HashMap::new(),
             unambiguous_values: HashMap::new(),
+            ambiguous_types: HashMap::new(),
             all_callback_types: collect_module_callback_types(app.modules.iter()),
             resolved_type_aliases: HashMap::new(),
         };
@@ -104,6 +110,11 @@ impl<'a> ModuleIndex<'a> {
         for (name, mut syms) in type_candidates {
             if syms.len() == 1 {
                 index.unambiguous_types.insert(name, syms.remove(0));
+            } else if syms.len() > 1 {
+                syms.sort_by(|a, b| {
+                    (&a.mod_path_str, &a.js_name).cmp(&(&b.mod_path_str, &b.js_name))
+                });
+                index.ambiguous_types.insert(name, syms);
             }
         }
         for (name, mut syms) in value_candidates {
@@ -151,7 +162,9 @@ impl<'a> ModuleIndex<'a> {
                             continue;
                         }
                         for td in &sym.module.types {
-                            if let TypeDef::Alias { name: an, target, .. } = td
+                            if let TypeDef::Alias {
+                                name: an, target, ..
+                            } = td
                                 && (an == &sym.js_name || type_ident(an) == sym.js_name)
                             {
                                 target_entry = Some((target.clone(), sym.module));
@@ -175,12 +188,8 @@ impl<'a> ModuleIndex<'a> {
         for (src, aliases) in &raw {
             let out = self.resolved_type_aliases.entry(*src).or_default();
             for (name, (target, target_mod)) in aliases {
-                let flattened = flatten_resolved_type(
-                    target,
-                    target_mod.source_path.as_str(),
-                    &raw,
-                    0,
-                );
+                let flattened =
+                    flatten_resolved_type(target, target_mod.source_path.as_str(), &raw, 0);
                 out.insert(name.clone(), flattened);
             }
         }
@@ -759,9 +768,8 @@ fn flatten_resolved_type(
     }
     match ty {
         TypeIR::Named(name) => {
-            if let Some((target, target_mod)) = raw
-                .get(cur_source)
-                .and_then(|m| m.get(name.as_str()))
+            if let Some((target, target_mod)) =
+                raw.get(cur_source).and_then(|m| m.get(name.as_str()))
             {
                 return flatten_resolved_type(
                     target,
@@ -773,10 +781,16 @@ fn flatten_resolved_type(
             ty.clone()
         }
         TypeIR::Array(inner) => TypeIR::Array(Box::new(flatten_resolved_type(
-            inner, cur_source, raw, depth + 1,
+            inner,
+            cur_source,
+            raw,
+            depth + 1,
         ))),
         TypeIR::Option(inner) => TypeIR::Option(Box::new(flatten_resolved_type(
-            inner, cur_source, raw, depth + 1,
+            inner,
+            cur_source,
+            raw,
+            depth + 1,
         ))),
         TypeIR::Map(k, v) => TypeIR::Map(
             Box::new(flatten_resolved_type(k, cur_source, raw, depth + 1)),
@@ -842,7 +856,12 @@ fn resolve_alias_in_def_module(
                 .iter()
                 .map(|t| resolve_alias_in_def_module(index, def_module, t, depth + 1))
                 .collect(),
-            ret: Box::new(resolve_alias_in_def_module(index, def_module, ret, depth + 1)),
+            ret: Box::new(resolve_alias_in_def_module(
+                index,
+                def_module,
+                ret,
+                depth + 1,
+            )),
         },
         other => other.clone(),
     }
@@ -988,13 +1007,14 @@ fn register_const_in_ctx(
     def_module: &ModuleIR,
 ) {
     let snake = var_ident(alias);
-    let explicit_ty = c
-        .ty
-        .as_ref()
-        .map(|t| resolve_alias_in_def_module(index, def_module, t, 0));
+    let explicit_ty =
+        c.ty.as_ref()
+            .map(|t| resolve_alias_in_def_module(index, def_module, t, 0));
     let inferred_ty = explicit_ty
         .or_else(|| crate::emit_types::infer_const_type(&c.init, ctx))
-        .or_else(|| crate::emit_expr::infer_expr_type(&c.init, ctx, &crate::emit_expr::Scope::new()))
+        .or_else(|| {
+            crate::emit_expr::infer_expr_type(&c.init, ctx, &crate::emit_expr::Scope::new())
+        })
         .map(|t| resolve_alias_in_def_module(index, def_module, &t, 0))
         .or(Some(TypeIR::JsonValue));
     ctx.constants
@@ -1041,6 +1061,299 @@ fn register_context_in_ctx(ctx: &mut CodegenCtx, alias: &str, c: &ContextDefIR, 
     ctx.context_paths.insert(alias.to_string(), path);
 }
 
+/// Collect every bare `Ident` referenced anywhere inside `expr`, bounded by `depth`.
+/// Used to find symbols that parameter default values mention so those symbols can be
+/// registered in importing modules (default expressions are inlined at call sites).
+fn collect_expr_ident_refs(expr: &rusty_ir::ExprIR, out: &mut Vec<String>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    use rusty_ir::ExprIR;
+    match expr {
+        ExprIR::Ident(name) => out.push(name.clone()),
+        ExprIR::Member { object, .. } | ExprIR::Spread(object) => {
+            collect_expr_ident_refs(object, out, depth + 1)
+        }
+        ExprIR::Index { object, index } => {
+            collect_expr_ident_refs(object, out, depth + 1);
+            collect_expr_ident_refs(index, out, depth + 1);
+        }
+        ExprIR::Binary { left, right, .. } => {
+            collect_expr_ident_refs(left, out, depth + 1);
+            collect_expr_ident_refs(right, out, depth + 1);
+        }
+        ExprIR::Unary { operand, .. } => collect_expr_ident_refs(operand, out, depth + 1),
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_expr_ident_refs(test, out, depth + 1);
+            collect_expr_ident_refs(consequent, out, depth + 1);
+            collect_expr_ident_refs(alternate, out, depth + 1);
+        }
+        ExprIR::Template(parts) => {
+            for part in parts {
+                if let rusty_ir::TemplatePart::Expr(e) = part {
+                    collect_expr_ident_refs(e, out, depth + 1);
+                }
+            }
+        }
+        ExprIR::ArrayLit(items) => {
+            for item in items {
+                let e = match item {
+                    rusty_ir::SpreadItem::Item(e) | rusty_ir::SpreadItem::Spread(e) => e,
+                };
+                collect_expr_ident_refs(e, out, depth + 1);
+            }
+        }
+        ExprIR::ObjectLit {
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } => {
+            if let Some(s) = spread {
+                collect_expr_ident_refs(s, out, depth + 1);
+            }
+            for s in extra_spreads {
+                collect_expr_ident_refs(s, out, depth + 1);
+            }
+            for f in fields {
+                collect_expr_ident_refs(&f.value, out, depth + 1);
+            }
+            for (k, v) in computed_fields {
+                collect_expr_ident_refs(k, out, depth + 1);
+                collect_expr_ident_refs(v, out, depth + 1);
+            }
+        }
+        ExprIR::Call { callee, args, .. } | ExprIR::New { callee, args, .. } => {
+            collect_expr_ident_refs(callee, out, depth + 1);
+            for a in args {
+                collect_expr_ident_refs(a, out, depth + 1);
+            }
+        }
+        ExprIR::InstanceOf { expr, .. } => collect_expr_ident_refs(expr, out, depth + 1),
+        ExprIR::MethodCall { receiver, args, .. } => {
+            collect_expr_ident_refs(receiver, out, depth + 1);
+            for a in args {
+                collect_expr_ident_refs(a, out, depth + 1);
+            }
+        }
+        ExprIR::ArrowFn { params, body, .. } => {
+            for p in params {
+                if let Some(def) = &p.default_value {
+                    collect_expr_ident_refs(def, out, depth + 1);
+                }
+            }
+            match body {
+                rusty_ir::ArrowBody::Expr(e) => collect_expr_ident_refs(e, out, depth + 1),
+                rusty_ir::ArrowBody::Block(stmts) => collect_stmt_ident_refs(stmts, out, depth + 1),
+            }
+        }
+        ExprIR::Await(inner) => collect_expr_ident_refs(inner, out, depth + 1),
+        ExprIR::Fetch {
+            url, headers, body, ..
+        } => {
+            collect_expr_ident_refs(url, out, depth + 1);
+            if let Some(h) = headers {
+                collect_expr_ident_refs(h, out, depth + 1);
+            }
+            if let Some(b) = body {
+                collect_expr_ident_refs(b, out, depth + 1);
+            }
+        }
+        ExprIR::OptionalChain { object, op, .. } => {
+            collect_expr_ident_refs(object, out, depth + 1);
+            match op {
+                rusty_ir::OptionalChainOp::Index(e) => collect_expr_ident_refs(e, out, depth + 1),
+                rusty_ir::OptionalChainOp::Call(args)
+                | rusty_ir::OptionalChainOp::MethodCall { args, .. } => {
+                    for a in args {
+                        collect_expr_ident_refs(a, out, depth + 1);
+                    }
+                }
+                rusty_ir::OptionalChainOp::Member(_) => {}
+            }
+        }
+        ExprIR::Update { target, .. } => collect_expr_ident_refs(target, out, depth + 1),
+        ExprIR::Delete(inner) => collect_expr_ident_refs(inner, out, depth + 1),
+        ExprIR::Assign { target, value, .. } => {
+            collect_expr_ident_refs(target, out, depth + 1);
+            collect_expr_ident_refs(value, out, depth + 1);
+        }
+        ExprIR::SuperCall(args) => {
+            for a in args {
+                collect_expr_ident_refs(a, out, depth + 1);
+            }
+        }
+        ExprIR::StringLit(_)
+        | ExprIR::NumberLit(_)
+        | ExprIR::BoolLit(_)
+        | ExprIR::NullLit
+        | ExprIR::EventTargetValue
+        | ExprIR::EventTargetChecked
+        | ExprIR::EventKey
+        | ExprIR::StopPropagation
+        | ExprIR::Jsx(_)
+        | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
+        | ExprIR::Unsupported { .. } => {}
+    }
+}
+
+fn collect_stmt_ident_refs(stmts: &[rusty_ir::StmtIR], out: &mut Vec<String>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    for stmt in stmts {
+        match stmt {
+            rusty_ir::StmtIR::Let { init, .. } => collect_expr_ident_refs(init, out, depth + 1),
+            rusty_ir::StmtIR::Assign { target, value, .. } => {
+                collect_expr_ident_refs(target, out, depth + 1);
+                collect_expr_ident_refs(value, out, depth + 1);
+            }
+            rusty_ir::StmtIR::Expr(e) => collect_expr_ident_refs(e, out, depth + 1),
+            rusty_ir::StmtIR::Return(Some(e)) | rusty_ir::StmtIR::Throw(e) => {
+                collect_expr_ident_refs(e, out, depth + 1)
+            }
+            rusty_ir::StmtIR::Return(None) => {}
+            rusty_ir::StmtIR::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                collect_expr_ident_refs(test, out, depth + 1);
+                collect_stmt_ident_refs(consequent, out, depth + 1);
+                if let Some(alt) = alternate {
+                    collect_stmt_ident_refs(alt, out, depth + 1);
+                }
+            }
+            rusty_ir::StmtIR::While { test, body } => {
+                collect_expr_ident_refs(test, out, depth + 1);
+                collect_stmt_ident_refs(body, out, depth + 1);
+            }
+            rusty_ir::StmtIR::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                if let Some(i) = init {
+                    collect_stmt_ident_refs(std::slice::from_ref(i), out, depth + 1);
+                }
+                if let Some(t) = test {
+                    collect_expr_ident_refs(t, out, depth + 1);
+                }
+                if let Some(u) = update {
+                    collect_stmt_ident_refs(std::slice::from_ref(u), out, depth + 1);
+                }
+                collect_stmt_ident_refs(body, out, depth + 1);
+            }
+            rusty_ir::StmtIR::ForOf { iterable, body, .. } => {
+                collect_expr_ident_refs(iterable, out, depth + 1);
+                collect_stmt_ident_refs(body, out, depth + 1);
+            }
+            rusty_ir::StmtIR::Switch {
+                discriminant,
+                cases,
+                ..
+            } => {
+                collect_expr_ident_refs(discriminant, out, depth + 1);
+                for case in cases {
+                    if let Some(t) = &case.test {
+                        collect_expr_ident_refs(t, out, depth + 1);
+                    }
+                    collect_stmt_ident_refs(&case.body, out, depth + 1);
+                }
+            }
+            rusty_ir::StmtIR::TryCatch {
+                try_body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_stmt_ident_refs(try_body, out, depth + 1);
+                collect_stmt_ident_refs(catch_body, out, depth + 1);
+                collect_stmt_ident_refs(finally_body, out, depth + 1);
+            }
+            rusty_ir::StmtIR::Break
+            | rusty_ir::StmtIR::Continue
+            | rusty_ir::StmtIR::PreventDefault
+            | rusty_ir::StmtIR::NativeRust(_) => {}
+        }
+    }
+}
+
+/// Register every symbol referenced by a helper's parameter default values into `ctx`,
+/// resolved from the helper's defining module. Without this, defaults such as
+/// `(v: ViewState = viewState())` are inlined verbatim at foreign call sites and the
+/// referenced module-local symbol fails with E0425 ("cannot find function/value").
+fn register_helper_default_refs(
+    ctx: &mut CodegenCtx,
+    h: &HelperFnIR,
+    def_module: &ModuleIR,
+    index: &ModuleIndex<'_>,
+    visited: &mut HashSet<(String, String)>,
+) {
+    let param_names: HashSet<&str> = h.params.iter().map(|p| p.name.as_str()).collect();
+    let mut idents = Vec::new();
+    for p in &h.params {
+        if let Some(def) = &p.default_value {
+            collect_expr_ident_refs(def, &mut idents, 0);
+        }
+    }
+    let mut seen = HashSet::new();
+    for ident in idents {
+        if !seen.insert(ident.clone()) || param_names.contains(ident.as_str()) {
+            continue;
+        }
+        register_default_arg_ref(ctx, def_module.source_path.as_str(), &ident, index, visited);
+    }
+}
+
+fn register_default_arg_ref(
+    ctx: &mut CodegenCtx,
+    def_source: &str,
+    name: &str,
+    index: &ModuleIndex<'_>,
+    visited: &mut HashSet<(String, String)>,
+) {
+    if name.is_empty() || !visited.insert((def_source.to_string(), name.to_string())) {
+        return;
+    }
+    for sym in index.resolve_exports(def_source, name) {
+        let path = format!("{}::{}", sym.mod_path_str, sym.rust_name);
+        match sym.kind {
+            SymbolKind::Helper => {
+                if let Some(h) = sym.module.helpers.iter().find(|x| x.name == sym.js_name) {
+                    register_helper_in_ctx(ctx, name, h, path, index, sym.module);
+                    register_helper_default_refs(ctx, h, sym.module, index, visited);
+                }
+            }
+            SymbolKind::Const => {
+                if let Some(c) = sym.module.constants.iter().find(|x| x.name == sym.js_name) {
+                    register_const_in_ctx(ctx, name, c, path, index, sym.module);
+                }
+            }
+            SymbolKind::Context => {
+                if let Some(c) = sym.module.contexts.iter().find(|x| x.name == sym.js_name) {
+                    let default_path =
+                        format!("{}::default_{}", sym.mod_path_str, var_ident(&sym.js_name));
+                    register_context_in_ctx(ctx, name, c, default_path);
+                }
+            }
+            SymbolKind::Type | SymbolKind::Class | SymbolKind::Component => {
+                register_symbol_in_ctx(ctx, name, &sym, path, None, index, visited);
+            }
+        }
+    }
+}
+
 fn register_symbol_in_ctx(
     ctx: &mut CodegenCtx,
     local_alias: &str,
@@ -1048,6 +1361,7 @@ fn register_symbol_in_ctx(
     rust_path: String,
     props_path: Option<String>,
     index: &ModuleIndex<'_>,
+    default_refs_visited: &mut HashSet<(String, String)>,
 ) {
     match sym.kind {
         SymbolKind::Type => {
@@ -1072,6 +1386,10 @@ fn register_symbol_in_ctx(
         SymbolKind::Helper => {
             if let Some(h) = sym.module.helpers.iter().find(|h| h.name == sym.js_name) {
                 register_helper_in_ctx(ctx, local_alias, h, rust_path, index, sym.module);
+                // Parameter defaults are inlined verbatim at call sites in other
+                // modules; register the symbols they mention so those references
+                // resolve to qualified paths instead of bare E0425 names.
+                register_helper_default_refs(ctx, h, sym.module, index, default_refs_visited);
             }
         }
         SymbolKind::Context => {
@@ -1178,6 +1496,96 @@ fn collect_symbol_inline_structs(
     }
 }
 
+/// Choose the defining module for an ambiguously-named type by directory proximity:
+/// the candidate whose `mod_path` shares the longest leading segment run with the
+/// referencing module wins, but only when that winner is unique and shares at least
+/// one segment (otherwise the reference is left unresolved, as before).
+fn pick_proximate_candidate<'a>(
+    module_path: &[String],
+    cands: &'a [ResolvedSymbol<'a>],
+) -> Option<&'a ResolvedSymbol<'a>> {
+    let mut best: Option<(usize, &ResolvedSymbol<'a>)> = None;
+    let mut tied = false;
+    for cand in cands {
+        let score = module_path
+            .iter()
+            .zip(cand.module.mod_path.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        match best {
+            None => best = Some((score, cand)),
+            Some((best_score, best_cand)) => match score.cmp(&best_score) {
+                std::cmp::Ordering::Greater => {
+                    best = Some((score, cand));
+                    tied = false;
+                }
+                std::cmp::Ordering::Equal => {
+                    if best_cand.mod_path_str != cand.mod_path_str {
+                        tied = true;
+                    }
+                }
+                std::cmp::Ordering::Less => {}
+            },
+        }
+    }
+    let (score, winner) = best?;
+    if score >= 1 && !tied {
+        Some(winner)
+    } else {
+        None
+    }
+}
+
+/// Record `use` imports (and field metadata) for inline structs reachable from a
+/// cross-module symbol's signature. Inline structs are emitted privately in their
+/// defining module, so referencing modules must import them by qualified path;
+/// without this the references fail with E0425 ("cannot find type InlineX").
+fn record_symbol_inline_imports(
+    ctx: &mut CodegenCtx,
+    use_entries: &mut BTreeMap<(bool, String), UseEntry>,
+    local_type_names: &HashSet<String>,
+    sym: &ResolvedSymbol<'_>,
+    shared_inlines: &BTreeMap<String, Vec<FieldDef>>,
+    private_inlines: &BTreeMap<String, Vec<FieldDef>>,
+) {
+    let mut sym_inlines = BTreeMap::new();
+    collect_symbol_inline_structs(sym, &mut sym_inlines);
+    for (inline_name, fields) in &sym_inlines {
+        if !shared_inlines.contains_key(inline_name) && !private_inlines.contains_key(inline_name) {
+            let target_inline = format!("{}::{inline_name}", sym.mod_path_str);
+            record_use(
+                use_entries,
+                local_type_names,
+                false,
+                inline_name.clone(),
+                target_inline,
+                None,
+                false,
+            );
+            let infos: Vec<StructFieldInfo> = fields
+                .iter()
+                .map(|f| StructFieldInfo {
+                    js_name: f.name.clone(),
+                    rust_name: if f.rust_name.is_empty() {
+                        var_ident(&f.name)
+                    } else {
+                        sanitize_rust_ident(&f.rust_name)
+                    },
+                    ty: f.ty.clone(),
+                    optional: f.optional,
+                })
+                .collect();
+            ctx.struct_fields
+                .entry(inline_name.clone())
+                .or_insert(infos);
+        }
+    }
+    if sym.kind == SymbolKind::Type {
+        let sym_boxed = compute_boxed_recursive_fields(&sym.module.types, &sym_inlines);
+        ctx.boxed_fields.extend(sym_boxed);
+    }
+}
+
 fn emit_single_module(
     app: &AppIR,
     module: &ModuleIR,
@@ -1281,20 +1689,43 @@ fn emit_single_module(
     for m in index.by_source.values() {
         for td in &m.types {
             if let TypeDef::Alias { name, target, .. } = td {
-                ctx.type_aliases.entry(name.clone()).or_insert_with(|| target.clone());
+                ctx.type_aliases
+                    .entry(name.clone())
+                    .or_insert_with(|| target.clone());
             }
         }
     }
 
+    // Tracks (defining source, symbol name) pairs already pulled in through parameter
+    // default values so chained defaults terminate.
+    let mut default_refs_visited: HashSet<(String, String)> = HashSet::new();
+
     // Priority 1: unambiguous globally exported symbols from other modules (qualified paths).
-    for (name, sym) in &index.unambiguous_types {
+    // Iteration is sorted so registration order (and any conflict resolution) is deterministic.
+    let mut p1_types: Vec<(&String, &ResolvedSymbol<'_>)> =
+        index.unambiguous_types.iter().collect();
+    p1_types.sort_by(|a, b| a.0.cmp(b.0));
+    let mut p1_values: Vec<(&String, &ResolvedSymbol<'_>)> =
+        index.unambiguous_values.iter().collect();
+    p1_values.sort_by(|a, b| a.0.cmp(b.0));
+    let mut deferred_p1_inlines: Vec<&ResolvedSymbol<'_>> = Vec::new();
+    for (name, sym) in p1_types {
         if sym.module.source_path == module.source_path {
             continue;
         }
         let path = format!("{}::{}", sym.mod_path_str, sym.rust_name);
-        register_symbol_in_ctx(&mut ctx, name, sym, path, None, index);
+        register_symbol_in_ctx(
+            &mut ctx,
+            name,
+            sym,
+            path,
+            None,
+            index,
+            &mut default_refs_visited,
+        );
+        deferred_p1_inlines.push(sym);
     }
-    for (name, sym) in &index.unambiguous_values {
+    for (name, sym) in p1_values {
         if sym.module.source_path == module.source_path {
             continue;
         }
@@ -1303,7 +1734,47 @@ fn emit_single_module(
             .props_struct
             .as_ref()
             .map(|p| format!("{}::{p}", sym.mod_path_str));
-        register_symbol_in_ctx(&mut ctx, name, sym, path, props_path, index);
+        register_symbol_in_ctx(
+            &mut ctx,
+            name,
+            sym,
+            path,
+            props_path,
+            index,
+            &mut default_refs_visited,
+        );
+        deferred_p1_inlines.push(sym);
+    }
+
+    // Priority 1.5: type/class names defined by several modules cannot use the
+    // unambiguous fallback, but contextual annotations still name them (e.g. an
+    // inferred callback parameter typed `Tile`). When exactly one candidate lives
+    // in a directory subtree shared with this module, qualify to it instead of
+    // leaving the reference unresolved (E0425). Ties are left alone on purpose.
+    let mut amb_names: Vec<(&String, &Vec<ResolvedSymbol<'_>>)> =
+        index.ambiguous_types.iter().collect();
+    amb_names.sort_by_key(|(name, _)| (*name).clone());
+    for (name, cands) in amb_names {
+        if cands
+            .iter()
+            .any(|c| c.module.source_path == module.source_path)
+        {
+            continue;
+        }
+        let Some(best) = pick_proximate_candidate(&module.mod_path, cands) else {
+            continue;
+        };
+        let path = format!("{}::{}", best.mod_path_str, best.rust_name);
+        register_symbol_in_ctx(
+            &mut ctx,
+            name,
+            best,
+            path,
+            None,
+            index,
+            &mut default_refs_visited,
+        );
+        deferred_p1_inlines.push(best);
     }
 
     // Collect local Rust names so imports/re-exports never collide with local items or child mods.
@@ -1433,46 +1904,23 @@ fn emit_single_module(
                     if ok { local_props } else { props_target }
                 });
 
-                register_symbol_in_ctx(&mut ctx, &spec.local, &sym, call_path, props_path, index);
-
-                let mut sym_inlines = BTreeMap::new();
-                collect_symbol_inline_structs(&sym, &mut sym_inlines);
-                for (inline_name, fields) in &sym_inlines {
-                    if !shared_inlines.contains_key(inline_name)
-                        && !private_inlines.contains_key(inline_name)
-                    {
-                        let target_inline = format!("{}::{inline_name}", sym.mod_path_str);
-                        record_use(
-                            &mut use_entries,
-                            &local_type_names,
-                            false,
-                            inline_name.clone(),
-                            target_inline,
-                            None,
-                            false,
-                        );
-                        let infos: Vec<StructFieldInfo> = fields
-                            .iter()
-                            .map(|f| StructFieldInfo {
-                                js_name: f.name.clone(),
-                                rust_name: if f.rust_name.is_empty() {
-                                    var_ident(&f.name)
-                                } else {
-                                    sanitize_rust_ident(&f.rust_name)
-                                },
-                                ty: f.ty.clone(),
-                                optional: f.optional,
-                            })
-                            .collect();
-                        ctx.struct_fields
-                            .entry(inline_name.clone())
-                            .or_insert(infos);
-                    }
-                }
-                if sym.kind == SymbolKind::Type {
-                    let sym_boxed = compute_boxed_recursive_fields(&sym.module.types, &sym_inlines);
-                    ctx.boxed_fields.extend(sym_boxed);
-                }
+                register_symbol_in_ctx(
+                    &mut ctx,
+                    &spec.local,
+                    &sym,
+                    call_path,
+                    props_path,
+                    index,
+                    &mut default_refs_visited,
+                );
+                record_symbol_inline_imports(
+                    &mut ctx,
+                    &mut use_entries,
+                    &local_type_names,
+                    &sym,
+                    shared_inlines,
+                    &private_inlines,
+                );
             }
         }
     }
@@ -1498,6 +1946,14 @@ fn emit_single_module(
                     &local_value_names,
                     &exported_name,
                     &sym,
+                );
+                record_symbol_inline_imports(
+                    &mut ctx,
+                    &mut use_entries,
+                    &local_type_names,
+                    &sym,
+                    shared_inlines,
+                    &private_inlines,
                 );
             }
         } else {
@@ -1531,9 +1987,31 @@ fn emit_single_module(
                         effective_exported,
                         &sym,
                     );
+                    record_symbol_inline_imports(
+                        &mut ctx,
+                        &mut use_entries,
+                        &local_type_names,
+                        &sym,
+                        shared_inlines,
+                        &private_inlines,
+                    );
                 }
             }
         }
+    }
+
+    // Record inline-struct imports for the priority-1/1.5 symbols collected above.
+    // Deferred until now so explicit imports and re-exports (which ran first) keep
+    // precedence when the same inline name resolves from more than one module.
+    for sym in deferred_p1_inlines {
+        record_symbol_inline_imports(
+            &mut ctx,
+            &mut use_entries,
+            &local_type_names,
+            sym,
+            shared_inlines,
+            &private_inlines,
+        );
     }
 
     // Priority 3: module's OWN local definitions — highest priority, unqualified Rust names!
@@ -1546,7 +2024,14 @@ fn emit_single_module(
         register_type_def_in_ctx(&mut ctx, name, td, type_ident(name), index, module);
     }
     for cls in &module.classes {
-        register_class_in_ctx(&mut ctx, &cls.name, cls, type_ident(&cls.name), index, module);
+        register_class_in_ctx(
+            &mut ctx,
+            &cls.name,
+            cls,
+            type_ident(&cls.name),
+            index,
+            module,
+        );
     }
     for c in &module.constants {
         register_const_in_ctx(&mut ctx, &c.name, c, const_fn_name(&c.name), index, module);
