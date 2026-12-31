@@ -69,6 +69,42 @@ pub mod three_const {
     pub const REINHARD_TONE_MAPPING: f64 = 2.0;
     pub const CINEON_TONE_MAPPING: f64 = 3.0;
     pub const ACES_FILMIC_TONE_MAPPING: f64 = 4.0;
+
+    /// Three.js `THREE.MOUSE` enum constants.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ThreeMouseConst {
+        pub left: f64,
+        pub middle: f64,
+        pub right: f64,
+        pub rotate: f64,
+        pub dolly: f64,
+        pub pan: f64,
+    }
+
+    pub const MOUSE: ThreeMouseConst = ThreeMouseConst {
+        left: 0.0,
+        middle: 1.0,
+        right: 2.0,
+        rotate: 0.0,
+        dolly: 1.0,
+        pan: 2.0,
+    };
+
+    /// Three.js `THREE.TOUCH` enum constants.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ThreeTouchConst {
+        pub rotate: f64,
+        pub pan: f64,
+        pub dolly_pan: f64,
+        pub dolly_rotate: f64,
+    }
+
+    pub const TOUCH: ThreeTouchConst = ThreeTouchConst {
+        rotate: 0.0,
+        pan: 1.0,
+        dolly_pan: 2.0,
+        dolly_rotate: 3.0,
+    };
 }
 
 pub use three_const::*;

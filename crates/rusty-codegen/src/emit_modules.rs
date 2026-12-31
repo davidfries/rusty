@@ -11,9 +11,10 @@ use crate::emit_expr::{
     CodegenCtx, ComponentSig, HelperSig, PropInfo, StructFieldInfo, register_builtin_struct_fields,
 };
 use crate::emit_types::{
-    collect_inline_structs, collect_inline_structs_from_module, emit_class_def, emit_const_fn,
-    emit_inline_struct_def, emit_inline_structs_only, emit_props_struct, emit_type_def,
-    is_portable_inline_type, type_contains_callback,
+    collect_inline_structs, collect_inline_structs_from_module, collect_inline_structs_from_type,
+    compute_boxed_recursive_fields, emit_class_def, emit_const_fn, emit_inline_struct_def,
+    emit_inline_structs_only, emit_props_struct, emit_type_def, is_portable_inline_type,
+    type_contains_callback,
 };
 use crate::util::{
     component_fn_name, const_fn_name, default_props_struct_name, type_ident, var_ident,
@@ -408,9 +409,14 @@ pub(crate) fn generate_module_files(app: &AppIR, files: &mut Vec<GeneratedFile>)
         .into_iter()
         .filter(|(_, fields)| fields.iter().all(|f| is_portable_inline_type(&f.ty)))
         .collect();
+    let shared_boxed = compute_boxed_recursive_fields(&[], &shared_inlines);
     files.push(GeneratedFile {
         relative_path: "src/types.rs".to_string(),
-        content: emit_inline_structs_only(&shared_inlines, &index.all_callback_types),
+        content: emit_inline_structs_only(
+            &shared_inlines,
+            &index.all_callback_types,
+            &shared_boxed,
+        ),
     });
 
     let mut root = ModTreeNode::default();
@@ -751,10 +757,13 @@ fn register_class_in_ctx(ctx: &mut CodegenCtx, alias: &str, cls: &ClassDefIR, pa
 
 fn register_const_in_ctx(ctx: &mut CodegenCtx, alias: &str, c: &LocalBindingIR, path: String) {
     let snake = var_ident(alias);
+    let inferred_ty = c.ty.clone().or_else(|| {
+        crate::emit_expr::infer_expr_type(&c.init, ctx, &crate::emit_expr::Scope::new())
+    });
     ctx.constants
-        .insert(alias.to_string(), (path.clone(), c.ty.clone()));
+        .insert(alias.to_string(), (path.clone(), inferred_ty.clone()));
     ctx.constants
-        .insert(snake.clone(), (path.clone(), c.ty.clone()));
+        .insert(snake.clone(), (path.clone(), inferred_ty));
     ctx.const_paths.insert(alias.to_string(), path.clone());
     ctx.const_paths.insert(snake, path);
 }
@@ -838,6 +847,86 @@ fn register_symbol_in_ctx(
     }
 }
 
+fn collect_symbol_inline_structs(
+    sym: &ResolvedSymbol<'_>,
+    out: &mut BTreeMap<String, Vec<FieldDef>>,
+) {
+    match sym.kind {
+        SymbolKind::Type => {
+            if let Some(td) = sym.module.types.iter().find(|td| match td {
+                TypeDef::Struct { name, .. }
+                | TypeDef::Enum { name, .. }
+                | TypeDef::Alias { name, .. } => name == &sym.js_name,
+            }) {
+                match td {
+                    TypeDef::Struct { fields, .. } => {
+                        for f in fields {
+                            collect_inline_structs_from_type(&f.ty, out);
+                        }
+                    }
+                    TypeDef::Alias { target, .. } => {
+                        collect_inline_structs_from_type(target, out);
+                    }
+                    TypeDef::Enum { .. } => {}
+                }
+            }
+        }
+        SymbolKind::Class => {
+            if let Some(cls) = sym.module.classes.iter().find(|c| c.name == sym.js_name) {
+                for f in &cls.fields {
+                    collect_inline_structs_from_type(&f.ty, out);
+                }
+                for p in &cls.constructor_params {
+                    if let Some(t) = &p.ty {
+                        collect_inline_structs_from_type(t, out);
+                    }
+                }
+                for m in &cls.methods {
+                    for p in &m.params {
+                        if let Some(t) = &p.ty {
+                            collect_inline_structs_from_type(t, out);
+                        }
+                    }
+                    if let Some(rt) = &m.return_type {
+                        collect_inline_structs_from_type(rt, out);
+                    }
+                }
+            }
+        }
+        SymbolKind::Helper => {
+            if let Some(h) = sym.module.helpers.iter().find(|h| h.name == sym.js_name) {
+                for p in &h.params {
+                    if let Some(t) = &p.ty {
+                        collect_inline_structs_from_type(t, out);
+                    }
+                }
+                if let Some(rt) = &h.return_type {
+                    collect_inline_structs_from_type(rt, out);
+                }
+            }
+        }
+        SymbolKind::Const => {
+            if let Some(c) = sym.module.constants.iter().find(|c| c.name == sym.js_name)
+                && let Some(t) = &c.ty
+            {
+                collect_inline_structs_from_type(t, out);
+            }
+        }
+        SymbolKind::Component => {
+            if let Some(comp) = sym.module.components.iter().find(|c| c.name == sym.js_name) {
+                for p in &comp.props {
+                    collect_inline_structs_from_type(&p.ty, out);
+                }
+            }
+        }
+        SymbolKind::Context => {
+            if let Some(c) = sym.module.contexts.iter().find(|c| c.name == sym.js_name) {
+                collect_inline_structs_from_type(&c.value_type, out);
+            }
+        }
+    }
+}
+
 fn emit_single_module(
     app: &AppIR,
     module: &ModuleIR,
@@ -899,6 +988,14 @@ fn emit_single_module(
         &module.types,
     ));
 
+    let mut all_mod_inlines = shared_inlines.clone();
+    for (name, fields) in &private_inlines {
+        all_mod_inlines
+            .entry(name.clone())
+            .or_insert_with(|| fields.clone());
+    }
+    let boxed_fields = compute_boxed_recursive_fields(&module.types, &all_mod_inlines);
+
     let mut ctx = CodegenCtx {
         struct_fields,
         enum_names: HashSet::new(),
@@ -907,6 +1004,8 @@ fn emit_single_module(
         class_defs: HashMap::new(),
         type_aliases: HashMap::new(),
         callback_types,
+        boxed_fields,
+        external_icon_imports: HashMap::new(),
         constants: HashMap::new(),
         helpers: HashMap::new(),
         helper_sigs: HashMap::new(),
@@ -982,6 +1081,14 @@ fn emit_single_module(
     let mut use_entries: BTreeMap<(bool, String), UseEntry> = BTreeMap::new();
     for imp in &module.imports {
         let Some(target_source) = imp.resolved_module.as_deref() else {
+            if imp.source == "lucide-react" || imp.source.starts_with("lucide-react/") {
+                for spec in &imp.specifiers {
+                    if !spec.is_type && spec.imported != "*" {
+                        ctx.external_icon_imports
+                            .insert(spec.local.clone(), spec.imported.clone());
+                    }
+                }
+            }
             continue;
         };
         let Some(target_mod) = index.by_source.get(target_source).copied() else {
@@ -1065,6 +1172,45 @@ fn emit_single_module(
                 });
 
                 register_symbol_in_ctx(&mut ctx, &spec.local, &sym, call_path, props_path);
+
+                let mut sym_inlines = BTreeMap::new();
+                collect_symbol_inline_structs(&sym, &mut sym_inlines);
+                for (inline_name, fields) in &sym_inlines {
+                    if !shared_inlines.contains_key(inline_name)
+                        && !private_inlines.contains_key(inline_name)
+                    {
+                        let target_inline = format!("{}::{inline_name}", sym.mod_path_str);
+                        record_use(
+                            &mut use_entries,
+                            &local_type_names,
+                            false,
+                            inline_name.clone(),
+                            target_inline,
+                            None,
+                            false,
+                        );
+                        let infos: Vec<StructFieldInfo> = fields
+                            .iter()
+                            .map(|f| StructFieldInfo {
+                                js_name: f.name.clone(),
+                                rust_name: if f.rust_name.is_empty() {
+                                    var_ident(&f.name)
+                                } else {
+                                    sanitize_rust_ident(&f.rust_name)
+                                },
+                                ty: f.ty.clone(),
+                                optional: f.optional,
+                            })
+                            .collect();
+                        ctx.struct_fields
+                            .entry(inline_name.clone())
+                            .or_insert(infos);
+                    }
+                }
+                if sym.kind == SymbolKind::Type {
+                    let sym_boxed = compute_boxed_recursive_fields(&sym.module.types, &sym_inlines);
+                    ctx.boxed_fields.extend(sym_boxed);
+                }
             }
         }
     }
@@ -1176,7 +1322,7 @@ fn emit_single_module(
     }) || private_inlines.values().any(|fields| {
         fields
             .iter()
-            .any(|f| !type_contains_callback(&f.ty, &ctx.callback_types))
+            .all(|f| !type_contains_callback(&f.ty, &ctx.callback_types))
     });
     if needs_serde {
         header.push("use serde::{Deserialize, Serialize};".to_string());
@@ -1221,7 +1367,12 @@ fn emit_single_module(
     }
     for (name, fields) in &private_inlines {
         if emitted_types.insert(name.clone()) {
-            sections.push(emit_inline_struct_def(name, fields, &ctx.callback_types));
+            sections.push(emit_inline_struct_def(
+                name,
+                fields,
+                &ctx.callback_types,
+                &ctx.boxed_fields,
+            ));
         }
     }
     for comp in &module.components {

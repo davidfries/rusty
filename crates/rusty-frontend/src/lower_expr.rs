@@ -13,7 +13,9 @@ use rusty_ir::{
 };
 
 use crate::lower_types::{
-    binding_ident_name, binding_pattern_type, lower_ts_type, property_key_name,
+    binding_ident_name, binding_pattern_type, collect_ts_type_params, erase_type_params,
+    erase_type_params_in_expr, erase_type_params_in_stmts, is_ts_const_type, lower_ts_type,
+    property_key_name,
 };
 use crate::parser::SourceFile;
 
@@ -95,8 +97,45 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 if let Some(id) = &func.id
                     && let Some(body) = &func.body
                 {
-                    let lowered = self.lower_stmts(&body.statements);
-                    local_fns.insert(id.name.to_string(), lowered);
+                    let tp = collect_ts_type_params(func.type_parameters.as_deref());
+                    let (mut params, mut lowered) =
+                        self.lower_formal_params_desugared(&func.params.items);
+                    let prev_keydown = if params
+                        .iter()
+                        .any(|p| self.keydown_param.as_deref() == Some(p.name.as_str()))
+                    {
+                        self.keydown_param.take()
+                    } else {
+                        None
+                    };
+                    lowered.extend(self.lower_stmts(&body.statements));
+                    if prev_keydown.is_some() {
+                        self.keydown_param = prev_keydown;
+                    }
+                    if !tp.is_empty() {
+                        for p in &mut params {
+                            p.ty = p.ty.take().map(|t| erase_type_params(t, &tp));
+                            if let Some(default_val) = &mut p.default_value {
+                                erase_type_params_in_expr(default_val, &tp);
+                            }
+                        }
+                        erase_type_params_in_stmts(&mut lowered, &tp);
+                    }
+                    // Keep zero-arg void helper inlining (including async loaders inside useEffect).
+                    if params.is_empty() && !stmts_contain_value_return(&lowered) {
+                        local_fns.insert(id.name.to_string(), lowered);
+                    } else {
+                        out.push(StmtIR::Let {
+                            name: id.name.to_string(),
+                            ty: None,
+                            init: ExprIR::ArrowFn {
+                                params,
+                                body: ArrowBody::Block(lowered),
+                                is_async: func.r#async,
+                            },
+                            mutable: false,
+                        });
+                    }
                 }
             }
             Statement::VariableDeclaration(decl) => {
@@ -178,22 +217,38 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 out.push(StmtIR::While { test, body });
             }
             Statement::ForStatement(for_stmt) => {
-                let init = for_stmt.init.as_ref().and_then(|init| match init {
-                    ForStatementInit::VariableDeclaration(decl) => {
-                        let mutable = matches!(
-                            decl.kind,
-                            VariableDeclarationKind::Let | VariableDeclarationKind::Var
-                        );
-                        let mut stmts = Vec::new();
-                        for d in &decl.declarations {
-                            self.lower_var_declarator(&d.id, d.init.as_ref(), mutable, &mut stmts);
+                let mut init = None;
+                if let Some(raw_init) = &for_stmt.init {
+                    match raw_init {
+                        ForStatementInit::VariableDeclaration(decl) => {
+                            let mutable = matches!(
+                                decl.kind,
+                                VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                            );
+                            let mut stmts = Vec::new();
+                            for d in &decl.declarations {
+                                self.lower_var_declarator(
+                                    &d.id,
+                                    d.init.as_ref(),
+                                    mutable,
+                                    &mut stmts,
+                                );
+                            }
+                            if stmts.len() > 1 {
+                                let last = stmts.pop();
+                                out.extend(stmts);
+                                init = last.map(Box::new);
+                            } else {
+                                init = stmts.into_iter().next().map(Box::new);
+                            }
                         }
-                        stmts.into_iter().next().map(Box::new)
+                        other => {
+                            init = other
+                                .as_expression()
+                                .map(|e| Box::new(StmtIR::Expr(self.lower_expr(e))));
+                        }
                     }
-                    other => other
-                        .as_expression()
-                        .map(|e| Box::new(StmtIR::Expr(self.lower_expr(e)))),
-                });
+                }
                 let test = for_stmt.test.as_ref().map(|e| self.lower_expr(e));
                 let update = for_stmt.update.as_ref().map(|e| match unwrap_expr(e) {
                     Expression::AssignmentExpression(assign) => Box::new(StmtIR::Assign {
@@ -829,7 +884,8 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::ArrowFunctionExpression(arrow) => {
-                let (params, param_desugars) =
+                let tp = collect_ts_type_params(arrow.type_parameters.as_deref());
+                let (mut params, param_desugars) =
                     self.lower_formal_params_desugared(&arrow.params.items);
                 let prev_keydown = if params
                     .iter()
@@ -839,7 +895,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 } else {
                     None
                 };
-                let body = if arrow.expression
+                let mut body = if arrow.expression
                     && let Some(Statement::ExpressionStatement(stmt)) =
                         arrow.body.statements.first()
                 {
@@ -859,6 +915,18 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 if prev_keydown.is_some() {
                     self.keydown_param = prev_keydown;
                 }
+                if !tp.is_empty() {
+                    for p in &mut params {
+                        p.ty = p.ty.take().map(|t| erase_type_params(t, &tp));
+                        if let Some(default_val) = &mut p.default_value {
+                            erase_type_params_in_expr(default_val, &tp);
+                        }
+                    }
+                    match &mut body {
+                        ArrowBody::Expr(e) => erase_type_params_in_expr(e, &tp),
+                        ArrowBody::Block(stmts) => erase_type_params_in_stmts(stmts, &tp),
+                    }
+                }
                 ExprIR::ArrowFn {
                     params,
                     body,
@@ -866,7 +934,8 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::FunctionExpression(func) => {
-                let (params, param_desugars) =
+                let tp = collect_ts_type_params(func.type_parameters.as_deref());
+                let (mut params, param_desugars) =
                     self.lower_formal_params_desugared(&func.params.items);
                 let prev_keydown = if params
                     .iter()
@@ -885,6 +954,15 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 );
                 if prev_keydown.is_some() {
                     self.keydown_param = prev_keydown;
+                }
+                if !tp.is_empty() {
+                    for p in &mut params {
+                        p.ty = p.ty.take().map(|t| erase_type_params(t, &tp));
+                        if let Some(default_val) = &mut p.default_value {
+                            erase_type_params_in_expr(default_val, &tp);
+                        }
+                    }
+                    erase_type_params_in_stmts(&mut body, &tp);
                 }
                 ExprIR::ArrowFn {
                     params,
@@ -1381,8 +1459,20 @@ pub fn unwrap_expr<'e, 'a>(mut expr: &'e Expression<'a>) -> &'e Expression<'a> {
 fn extract_as_assertion_type(expr: &Expression<'_>) -> Option<TypeIR> {
     match expr {
         Expression::ParenthesizedExpression(p) => extract_as_assertion_type(&p.expression),
-        Expression::TSAsExpression(t) => Some(lower_ts_type(&t.type_annotation)),
-        Expression::TSTypeAssertion(t) => Some(lower_ts_type(&t.type_annotation)),
+        Expression::TSAsExpression(t) => {
+            if is_ts_const_type(&t.type_annotation) {
+                None
+            } else {
+                Some(lower_ts_type(&t.type_annotation))
+            }
+        }
+        Expression::TSTypeAssertion(t) => {
+            if is_ts_const_type(&t.type_annotation) {
+                None
+            } else {
+                Some(lower_ts_type(&t.type_annotation))
+            }
+        }
         _ => None,
     }
 }
@@ -1693,6 +1783,44 @@ fn full_member_chain(expr: &Expression<'_>) -> Option<String> {
     }
     parts.reverse();
     Some(parts.join("."))
+}
+
+/// Return `true` if any statement in `stmts` contains a value-returning `return <expr>`.
+fn stmts_contain_value_return(stmts: &[StmtIR]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        StmtIR::Return(Some(_)) => true,
+        StmtIR::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            stmts_contain_value_return(consequent)
+                || alternate.as_deref().is_some_and(stmts_contain_value_return)
+        }
+        StmtIR::While { body, .. } | StmtIR::For { body, .. } | StmtIR::ForOf { body, .. } => {
+            stmts_contain_value_return(body)
+        }
+        StmtIR::Switch { cases, .. } => cases.iter().any(|c| stmts_contain_value_return(&c.body)),
+        StmtIR::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            stmts_contain_value_return(try_body)
+                || stmts_contain_value_return(catch_body)
+                || stmts_contain_value_return(finally_body)
+        }
+        StmtIR::Let { .. }
+        | StmtIR::Assign { .. }
+        | StmtIR::Expr(_)
+        | StmtIR::Return(None)
+        | StmtIR::Throw(_)
+        | StmtIR::Break
+        | StmtIR::Continue
+        | StmtIR::PreventDefault
+        | StmtIR::NativeRust(_) => false,
+    })
 }
 
 /// Return `true` if any statement in `stmts` contains an `await` or `fetch` expression.

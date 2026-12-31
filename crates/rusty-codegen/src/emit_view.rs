@@ -1000,6 +1000,7 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
         ExprIR::ArrowFn { params, body, .. } => {
             let mut bound = HashSet::new();
             let mut inner_scope = scope.child();
+            inner_scope.in_async = false;
             let mut event_preamble = String::new();
             if uses_checked {
                 inner_scope.event_checked_var = Some(arg_name.to_string());
@@ -1040,6 +1041,28 @@ fn emit_event(ev: &EventBinding, ctx: &CodegenCtx, scope: &Scope, depth: usize) 
                             },
                         );
                     }
+                }
+            } else if let Some(p) = params.first() {
+                let rp = var_ident(&p.name);
+                bound.insert(p.name.clone());
+                bound.insert(rp.clone());
+                let body_free = match body {
+                    ArrowBody::Expr(e) => collect_free_vars_expr(e, ctx, scope, &HashSet::new()),
+                    ArrowBody::Block(stmts) => {
+                        collect_free_vars_stmts(stmts, ctx, scope, &HashSet::new())
+                    }
+                };
+                if body_free.contains(&p.name) || body_free.contains(&rp) {
+                    event_preamble = format!("let {rp} = serde_json::Value::Null; ");
+                    inner_scope.insert(
+                        p.name.clone(),
+                        BindingInfo {
+                            rust_name: rp,
+                            kind: VarKind::LambdaParam,
+                            ty: Some(TypeIR::JsonValue),
+                            is_fetch_response: false,
+                        },
+                    );
                 }
             }
             let free = match body {
@@ -1324,18 +1347,18 @@ fn emit_list(
     };
 
     let idx_param = if idx_binding.is_some() {
-        "__idx"
+        "__rusty_idx"
     } else {
-        "_idx"
+        "_"
     };
 
     let mut setup_lines = vec![format!(
-        "{}let {item_rust} = __{item_rust}.clone();",
+        "{}let {item_rust} = __rusty_item.clone();",
         indent(depth + 2)
     )];
     if let Some(idx_rust) = idx_binding.as_ref() {
         setup_lines.push(format!(
-            "{}let {idx_rust} = __idx as f64;",
+            "{}let {idx_rust} = __rusty_idx as f64;",
             indent(depth + 2)
         ));
     }
@@ -1367,7 +1390,7 @@ fn emit_list(
         };
 
     format!(
-        "{pad}fragment(\n{inner_pad}{iter_expr}.iter().enumerate().map(|({idx_param}, __{item_rust})| {{\n{}\n{body_view}\n{inner_pad}}}).collect::<Vec<VNode>>(),\n{pad})",
+        "{pad}fragment(\n{inner_pad}{iter_expr}.iter().enumerate().map(|({idx_param}, __rusty_item)| {{\n{}\n{body_view}\n{inner_pad}}}).collect::<Vec<VNode>>(),\n{pad})",
         setup_lines.join("\n")
     )
 }
@@ -1524,6 +1547,7 @@ fn emit_callback_prop_value(expr: &ExprIR, ty: &TypeIR, ctx: &CodegenCtx, scope:
         ExprIR::ArrowFn { params, body, .. } => {
             let mut bound = HashSet::new();
             let mut inner_scope = scope.child();
+            inner_scope.in_async = false;
             let param_pat = if expected_params.is_empty() && params.is_empty() {
                 "_: ()".to_string()
             } else if params.len() == 1 {

@@ -7,8 +7,8 @@ use rusty_frontend::parse_project;
 use rusty_frontend::parse_source_file;
 use rusty_frontend::scanner::humanize_name;
 use rusty_ir::{
-    ArrowBody, AttrValue, BinaryOp, EventKind, ExprIR, GeometryIR, HookIR, MaterialIR, SceneNodeIR,
-    Severity, SpreadItem, StmtIR, TypeDef, TypeIR, Vec3IR, ViewNodeIR,
+    ArrowBody, AttrValue, BinaryOp, ComponentBodyItem, EventKind, ExprIR, GeometryIR, HookIR,
+    MaterialIR, SceneNodeIR, Severity, SpreadItem, StmtIR, TypeDef, TypeIR, Vec3IR, ViewNodeIR,
 };
 use rusty_style::{Color, CssStylesheet, Display, FontWeight, parse_css};
 
@@ -2350,4 +2350,221 @@ export default App;
         rusty_frontend::resolve_ts_import("frontend/src/App.tsx", "@/lib/util", &known).as_deref(),
         Some("frontend/src/lib/util.ts")
     );
+}
+
+#[test]
+fn component_records_body_order_for_locals_hooks_and_handlers() {
+    let source = r#"
+export function Ordered() {
+  const x = useStore((s: any) => s.x);
+  const { a, b } = pair;
+  useEffect(() => {
+    console.log(x, a, b);
+  }, [x]);
+  function onClick() {
+    return x;
+  }
+  return <button onClick={onClick}>{x}</button>;
+}
+"#;
+
+    let module = parse_source_file("src/Ordered.tsx", source, &CssStylesheet::default()).unwrap();
+    let comp = &module.components[0];
+
+    assert_eq!(
+        comp.body_order,
+        vec![
+            ComponentBodyItem::Local(0),
+            ComponentBodyItem::Local(1),
+            ComponentBodyItem::Local(2),
+            ComponentBodyItem::Hook(0),
+            ComponentBodyItem::Handler(0),
+        ]
+    );
+    assert_eq!(comp.locals[0].name, "x");
+    assert_eq!(comp.locals[1].name, "a");
+    assert_eq!(comp.locals[2].name, "b");
+}
+
+#[test]
+fn multi_declarator_for_loop_preserves_all_bindings() {
+    let source = r#"
+export function ring(r: number[]) {
+  let acc = 0;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    acc += r[i] + r[j];
+  }
+  return acc;
+}
+"#;
+
+    let module = parse_source_file("src/ring.ts", source, &CssStylesheet::default()).unwrap();
+    let body = &module.helpers[0].body;
+    assert!(matches!(
+        &body[1],
+        StmtIR::Let { name, mutable: true, .. } if name == "i"
+    ));
+    assert!(matches!(
+        &body[2],
+        StmtIR::For {
+            init: Some(init),
+            ..
+        } if matches!(init.as_ref(), StmtIR::Let { name, mutable: true, .. } if name == "j")
+    ));
+}
+
+#[test]
+fn nested_function_declarations_emit_let_arrow_bindings() {
+    let source = r#"
+export function probe() {
+  function def(name: string, n: number) {
+    return n + 1;
+  }
+  function getVal() {
+    return 42;
+  }
+  function identity<T>(x: T): T {
+    const tmp: T[] = [];
+    return x;
+  }
+  return def("a", getVal());
+}
+"#;
+
+    let module = parse_source_file("src/probe.ts", source, &CssStylesheet::default()).unwrap();
+    let body = &module.helpers[0].body;
+
+    assert!(matches!(
+        &body[0],
+        StmtIR::Let {
+            name,
+            init: ExprIR::ArrowFn { params, body: ArrowBody::Block(_), is_async: false },
+            mutable: false,
+            ..
+        } if name == "def" && params.len() == 2
+    ));
+    assert!(matches!(
+        &body[1],
+        StmtIR::Let {
+            name,
+            init: ExprIR::ArrowFn { params, body: ArrowBody::Block(_), is_async: false },
+            mutable: false,
+            ..
+        } if name == "getVal" && params.is_empty()
+    ));
+    match &body[2] {
+        StmtIR::Let {
+            name,
+            init:
+                ExprIR::ArrowFn {
+                    params,
+                    body: ArrowBody::Block(inner),
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(name, "identity");
+            assert_eq!(params[0].ty, Some(TypeIR::JsonValue));
+            assert!(matches!(
+                &inner[0],
+                StmtIR::Let { name, ty: Some(TypeIR::Array(elem)), .. }
+                    if name == "tmp" && **elem == TypeIR::JsonValue
+            ));
+        }
+        other => panic!("expected nested generic fn arrow binding, got {other:?}"),
+    }
+}
+
+#[test]
+fn generic_type_params_erased_in_function_class_and_arrow_bodies() {
+    let source = r#"
+export function gather<T>(list: T[]): T[] {
+  const top: T[] = [];
+  const inner = <U>(val: U) => {
+    const box: U[] = [val];
+    return box;
+  };
+  return top;
+}
+
+export class Holder<T> {
+  value: T | null = null;
+  constructor(initial: T) {
+    const copy: T = initial;
+    this.value = copy;
+  }
+  wrap<U>(x: U): U[] {
+    const items: U[] = [x];
+    return items;
+  }
+}
+"#;
+
+    let module = parse_source_file("src/gather.ts", source, &CssStylesheet::default()).unwrap();
+    let gather = &module.helpers[0];
+    assert_eq!(
+        gather.params[0].ty,
+        Some(TypeIR::Array(Box::new(TypeIR::JsonValue)))
+    );
+    assert_eq!(
+        gather.return_type,
+        Some(TypeIR::Array(Box::new(TypeIR::JsonValue)))
+    );
+    assert!(matches!(
+        &gather.body[0],
+        StmtIR::Let { name, ty: Some(TypeIR::Array(elem)), .. }
+            if name == "top" && **elem == TypeIR::JsonValue
+    ));
+    match &gather.body[1] {
+        StmtIR::Let {
+            init:
+                ExprIR::ArrowFn {
+                    params,
+                    body: ArrowBody::Block(inner_stmts),
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(params[0].ty, Some(TypeIR::JsonValue));
+            assert!(matches!(
+                &inner_stmts[0],
+                StmtIR::Let { name, ty: Some(TypeIR::Array(elem)), .. }
+                    if name == "box" && **elem == TypeIR::JsonValue
+            ));
+        }
+        other => panic!("expected generic arrow fn, got {other:?}"),
+    }
+
+    let holder = &module.classes[0];
+    assert!(matches!(
+        &holder.constructor_body[0],
+        StmtIR::Let { name, ty: Some(TypeIR::JsonValue), .. } if name == "copy"
+    ));
+    assert!(matches!(
+        &holder.methods[0].body[0],
+        StmtIR::Let { name, ty: Some(TypeIR::Array(elem)), .. }
+            if name == "items" && **elem == TypeIR::JsonValue
+    ));
+}
+
+#[test]
+fn as_const_assertion_does_not_emit_named_const_type() {
+    let source = r#"
+export function orders() {
+  const order = ["a", "b"] as const;
+  const nested = ("x" as const);
+  return order;
+}
+"#;
+
+    let module = parse_source_file("src/orders.ts", source, &CssStylesheet::default()).unwrap();
+    let body = &module.helpers[0].body;
+    assert!(matches!(
+        &body[0],
+        StmtIR::Let { name, ty: None, .. } if name == "order"
+    ));
+    assert!(matches!(
+        &body[1],
+        StmtIR::Let { name, ty: None, .. } if name == "nested"
+    ));
 }

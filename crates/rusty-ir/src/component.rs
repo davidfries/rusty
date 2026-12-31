@@ -312,6 +312,14 @@ fn count_route_escape_hatches(route: &RouteNode) -> usize {
             .sum::<usize>()
 }
 
+/// Records declaration order of hooks, locals, and handlers inside a component body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComponentBodyItem {
+    Hook(usize),
+    Local(usize),
+    Handler(usize),
+}
+
 /// Lowered React function component.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComponentIR {
@@ -325,6 +333,8 @@ pub struct ComponentIR {
     pub hooks: Vec<HookIR>,
     pub locals: Vec<LocalBindingIR>,
     pub handlers: Vec<HandlerIR>,
+    #[serde(default)]
+    pub body_order: Vec<ComponentBodyItem>,
     pub native_directives: Vec<String>,
     pub body: ViewNodeIR,
 }

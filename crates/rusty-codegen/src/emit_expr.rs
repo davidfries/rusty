@@ -7,13 +7,13 @@ use rusty_ir::{
 };
 
 use crate::emit_types::{
-    collect_callback_types, collect_inline_structs, inline_struct_name, is_dom_event_type_name,
-    type_ir_to_rust,
+    collect_callback_types, collect_inline_structs, compute_boxed_recursive_fields,
+    inline_struct_name, is_dom_event_type_name, type_ir_to_rust,
 };
 use crate::emit_view::emit_view;
 use crate::util::{
     component_fn_name, const_fn_name, default_props_struct_name, escape_format_literal,
-    escape_rust_string, format_f64, indent, indent_block, type_ident, var_ident,
+    escape_rust_string, format_f64, indent, indent_block, rust_raw_string, type_ident, var_ident,
 };
 
 #[derive(Debug, Clone)]
@@ -57,6 +57,8 @@ pub struct CodegenCtx {
     pub class_defs: HashMap<String, ClassDefIR>,
     pub type_aliases: HashMap<String, TypeIR>,
     pub callback_types: HashSet<String>,
+    pub boxed_fields: HashSet<(String, String)>,
+    pub external_icon_imports: HashMap<String, String>,
     pub constants: HashMap<String, (String, Option<TypeIR>)>,
     pub helpers: HashMap<String, String>,
     pub helper_sigs: HashMap<String, HelperSig>,
@@ -113,7 +115,9 @@ impl CodegenCtx {
         }
 
         // Register hoisted structs for inline TypeScript object types (`{ a: T, b: U }`).
-        for (name, fields) in collect_inline_structs(app) {
+        let inline_structs = collect_inline_structs(app);
+        let boxed_fields = compute_boxed_recursive_fields(&app.types, &inline_structs);
+        for (name, fields) in inline_structs {
             let infos: Vec<StructFieldInfo> = fields
                 .iter()
                 .map(|f| StructFieldInfo {
@@ -281,6 +285,8 @@ impl CodegenCtx {
             class_defs,
             type_aliases,
             callback_types,
+            boxed_fields,
+            external_icon_imports: HashMap::new(),
             constants,
             helpers,
             helper_sigs,
@@ -1347,6 +1353,73 @@ pub(crate) fn register_builtin_struct_fields(map: &mut HashMap<String, Vec<Struc
                 builtin_field("metaKey", "meta_key", TypeIR::Bool),
             ],
         ),
+        (
+            "Zod",
+            vec![
+                builtin_field("coerce", "coerce", named("ZodCoerce")),
+                builtin_field("ZodIssueCode", "zod_issue_code", named("ZodIssueCode")),
+            ],
+        ),
+        (
+            "ZodSchema",
+            vec![
+                builtin_field(
+                    "shape",
+                    "shape",
+                    TypeIR::Map(Box::new(TypeIR::String), Box::new(named("ZodSchema"))),
+                ),
+                builtin_field(
+                    "options",
+                    "options",
+                    TypeIR::Array(Box::new(TypeIR::String)),
+                ),
+            ],
+        ),
+        (
+            "ZodSafeParseResult",
+            vec![
+                builtin_field("success", "success", TypeIR::Bool),
+                builtin_field("data", "data", TypeIR::JsonValue),
+                builtin_field("error", "error", opt(named("ZodError"))),
+            ],
+        ),
+        (
+            "ZodError",
+            vec![
+                builtin_field(
+                    "issues",
+                    "issues",
+                    TypeIR::Array(Box::new(named("ZodIssue"))),
+                ),
+                builtin_field("message", "message", TypeIR::String),
+            ],
+        ),
+        (
+            "ZodIssue",
+            vec![
+                builtin_field("code", "code", TypeIR::String),
+                builtin_field("path", "path", TypeIR::Array(Box::new(TypeIR::JsonValue))),
+                builtin_field("message", "message", TypeIR::String),
+            ],
+        ),
+        (
+            "JsPerformance",
+            vec![builtin_field("timeOrigin", "time_origin", TypeIR::Number)],
+        ),
+        (
+            "JsLocation",
+            vec![
+                builtin_field("href", "href", TypeIR::String),
+                builtin_field("origin", "origin", TypeIR::String),
+                builtin_field("protocol", "protocol", TypeIR::String),
+                builtin_field("host", "host", TypeIR::String),
+                builtin_field("hostname", "hostname", TypeIR::String),
+                builtin_field("port", "port", TypeIR::String),
+                builtin_field("pathname", "pathname", TypeIR::String),
+                builtin_field("search", "search", TypeIR::String),
+                builtin_field("hash", "hash", TypeIR::String),
+            ],
+        ),
     ];
     for (name, fields) in builtins {
         map.entry((*name).to_string())
@@ -1435,7 +1508,16 @@ impl Scope {
         // built-in PascalCase/ALL-CAPS JavaScript globals (`URL`, `Math`, `Date`, `Infinity`).
         if matches!(
             name,
-            "URL" | "Math" | "JSON" | "Object" | "Array" | "Number" | "Date" | "Infinity" | "NaN"
+            "URL"
+                | "Math"
+                | "JSON"
+                | "Object"
+                | "Array"
+                | "Number"
+                | "Date"
+                | "Promise"
+                | "Infinity"
+                | "NaN"
         ) {
             return self.bindings.get(name);
         }
@@ -1502,7 +1584,7 @@ pub fn emit_expr_owned(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String
                 "f64::INFINITY".to_string()
             } else if name == "NaN" {
                 "f64::NAN".to_string()
-            } else if name == "window" {
+            } else if name == "window" || name == "globalThis" {
                 "js_window()".to_string()
             } else if name == "navigator" {
                 "js_navigator()".to_string()
@@ -1514,6 +1596,22 @@ pub fn emit_expr_owned(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String
                 "js_url()".to_string()
             } else if name == "crypto" {
                 "js_crypto()".to_string()
+            } else if name == "performance" {
+                "js_performance()".to_string()
+            } else if name == "location" {
+                "js_location()".to_string()
+            } else if name == "this" && scope.in_class.is_none() {
+                "serde_json::Value::Null".to_string()
+            } else if name == "arguments" {
+                "Vec::<serde_json::Value>::new()".to_string()
+            } else if name == "THREE" {
+                "js_three()".to_string()
+            } else if name == "positionLocal" {
+                "tsl_position_local()".to_string()
+            } else if let Some(icon_name) = ctx.external_icon_imports.get(name) {
+                format!("\"{}\".to_string()", escape_rust_string(icon_name))
+            } else if name == "z" {
+                "js_zod()".to_string()
             } else if let Some(shader_const) = ctx.shaders.get(name) {
                 format!("{shader_const}.to_string()")
             } else if let Some(const_fn) = ctx.const_call_path(name) {
@@ -1737,11 +1835,21 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
                 }
             } else if name == "this" && scope.in_class.is_some() {
                 scope.self_ident().to_string()
+            } else if name == "this" {
+                "serde_json::Value::Null".to_string()
+            } else if name == "arguments" {
+                "Vec::<serde_json::Value>::new()".to_string()
+            } else if name == "THREE" {
+                "js_three()".to_string()
+            } else if name == "positionLocal" {
+                "tsl_position_local()".to_string()
+            } else if let Some(icon_name) = ctx.external_icon_imports.get(name) {
+                format!("\"{}\".to_string()", escape_rust_string(icon_name))
             } else if name == "Infinity" {
                 "f64::INFINITY".to_string()
             } else if name == "NaN" {
                 "f64::NAN".to_string()
-            } else if name == "window" {
+            } else if name == "window" || name == "globalThis" {
                 "js_window()".to_string()
             } else if name == "navigator" {
                 "js_navigator()".to_string()
@@ -1753,6 +1861,12 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
                 "js_url()".to_string()
             } else if name == "crypto" {
                 "js_crypto()".to_string()
+            } else if name == "performance" {
+                "js_performance()".to_string()
+            } else if name == "location" {
+                "js_location()".to_string()
+            } else if name == "z" {
+                "js_zod()".to_string()
             } else if let Some(shader_const) = ctx.shaders.get(name) {
                 format!("{shader_const}.to_string()")
             } else if let Some(const_fn) = ctx.const_call_path(name) {
@@ -1809,7 +1923,10 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
                     "\"object\".to_string()".to_string()
                 }
                 ExprIR::Ident(name)
-                    if matches!(name.as_str(), "ResizeObserver" | "AudioContext") =>
+                    if matches!(
+                        name.as_str(),
+                        "ResizeObserver" | "AudioContext" | "matchMedia"
+                    ) =>
                 {
                     "\"function\".to_string()".to_string()
                 }
@@ -1875,7 +1992,13 @@ pub fn emit_expr(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
             is_async,
         } => emit_arrow_fn(params, body, *is_async, ctx, scope),
         ExprIR::Await(inner) => {
-            if matches!(
+            if !scope.in_async {
+                if let ExprIR::OptionalChain { object, op } = inner.as_ref() {
+                    emit_optional_chain_inner(object, op, false, ctx, scope)
+                } else {
+                    emit_expr(inner, ctx, scope)
+                }
+            } else if matches!(
                 inner.as_ref(),
                 ExprIR::MethodCall { method, .. } if method == "json"
             ) {
@@ -2374,6 +2497,7 @@ fn emit_member(object: &ExprIR, property: &str, ctx: &CodegenCtx, scope: &Scope)
             "LN2" => return "std::f64::consts::LN_2".to_string(),
             "LN10" => return "std::f64::consts::LN_10".to_string(),
             "SQRT2" => return "std::f64::consts::SQRT_2".to_string(),
+            "SQRT1_2" => return "std::f64::consts::FRAC_1_SQRT_2".to_string(),
             "LOG2E" => return "std::f64::consts::LOG2_E".to_string(),
             "LOG10E" => return "std::f64::consts::LOG10_E".to_string(),
             _ => {}
@@ -2681,10 +2805,23 @@ fn emit_binary(
                 let obj = emit_expr(object, ctx, scope);
                 let idx = emit_expr(index, ctx, scope);
                 let r = emit_expr_owned(right, ctx, scope);
+                if scope.in_async && expr_contains_await(right) {
+                    return format!(
+                        "match {obj}.get(&{idx}).cloned() {{ Some(__v) => __v, None => {r} }}"
+                    );
+                }
                 return format!("{obj}.get(&{idx}).cloned().unwrap_or_else(|| {r})");
             }
             if is_option_expr(left, ctx, scope) {
                 let l = emit_expr(left, ctx, scope);
+                if scope.in_async && expr_contains_await(right) {
+                    let r = emit_expr_owned(right, ctx, scope);
+                    return if is_option_expr(right, ctx, scope) {
+                        format!("match {l} {{ Some(__v) => Some(__v), None => {r} }}")
+                    } else {
+                        format!("match {l} {{ Some(__v) => __v, None => {r} }}")
+                    };
+                }
                 let free = collect_free_vars_expr(right, ctx, scope, &HashSet::new());
                 let clones = clone_preamble(&free, scope);
                 let r = emit_expr_owned(right, ctx, scope);
@@ -2818,7 +2955,104 @@ fn emit_template(parts: &[TemplatePart], ctx: &CodegenCtx, scope: &Scope) -> Str
     format!("format!(\"{fmt}\", {})", args.join(", "))
 }
 
+fn try_expr_to_json_value(expr: &ExprIR) -> Option<serde_json::Value> {
+    match expr {
+        ExprIR::NullLit => Some(serde_json::Value::Null),
+        ExprIR::BoolLit(b) => Some(serde_json::Value::Bool(*b)),
+        ExprIR::NumberLit(n) => {
+            if !n.is_finite() {
+                return None;
+            }
+            let normalized = if *n == 0.0 { 0.0 } else { *n };
+            serde_json::Number::from_f64(normalized).map(serde_json::Value::Number)
+        }
+        ExprIR::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => {
+            if let ExprIR::NumberLit(n) = operand.as_ref() {
+                let v = -*n;
+                if !v.is_finite() {
+                    return None;
+                }
+                let normalized = if v == 0.0 { 0.0 } else { v };
+                serde_json::Number::from_f64(normalized).map(serde_json::Value::Number)
+            } else {
+                None
+            }
+        }
+        ExprIR::StringLit(s) => Some(serde_json::Value::String(s.clone())),
+        ExprIR::ArrayLit(items) => try_array_items_to_json(items),
+        ExprIR::ObjectLit {
+            spread: None,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } if extra_spreads.is_empty() && computed_fields.is_empty() => {
+            try_object_fields_to_json(fields)
+        }
+        _ => None,
+    }
+}
+
+fn try_array_items_to_json(items: &[SpreadItem]) -> Option<serde_json::Value> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let SpreadItem::Item(e) = item else {
+            return None;
+        };
+        out.push(try_expr_to_json_value(e)?);
+    }
+    Some(serde_json::Value::Array(out))
+}
+
+fn try_object_fields_to_json(fields: &[rusty_ir::ObjectFieldIR]) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::with_capacity(fields.len());
+    for f in fields {
+        map.insert(f.key.clone(), try_expr_to_json_value(&f.value)?);
+    }
+    Some(serde_json::Value::Object(map))
+}
+
 fn emit_array_lit(items: &[SpreadItem], ctx: &CodegenCtx, scope: &Scope) -> String {
+    if matches!(scope.expected_type, Some(TypeIR::JsonValue)) {
+        if items.is_empty() {
+            return "serde_json::Value::Array(Vec::new())".to_string();
+        }
+        if let Some(json_val) = try_array_items_to_json(items)
+            && let Ok(json_str) = serde_json::to_string(&json_val)
+        {
+            return format!(
+                "serde_json::from_str::<serde_json::Value>({}).unwrap()",
+                rust_raw_string(&json_str)
+            );
+        }
+        let elem_scope = scope.with_expected_type(Some(TypeIR::JsonValue));
+        let mut stmts = vec![format!(
+            "let mut __arr = Vec::<serde_json::Value>::with_capacity({});",
+            items.len()
+        )];
+        for item in items {
+            match item {
+                SpreadItem::Spread(e) => {
+                    let s_code = emit_expr(e, ctx, scope);
+                    stmts.push(format!(
+                        "if let serde_json::Value::Array(__a) = serde_json::to_value(&{s_code}).unwrap_or(serde_json::Value::Null) {{ __arr.extend(__a); }}"
+                    ));
+                }
+                SpreadItem::Item(e) => {
+                    let v_code = emit_expr_owned(e, ctx, &elem_scope);
+                    stmts.push(format!(
+                        "__arr.push(serde_json::to_value({v_code}).unwrap_or(serde_json::Value::Null));"
+                    ));
+                }
+            }
+        }
+        stmts.push("serde_json::Value::Array(__arr)".to_string());
+        return format!("{{ {} }}", stmts.join(" "));
+    }
+
     if items.is_empty() {
         return "Vec::new()".to_string();
     }
@@ -2991,14 +3225,37 @@ fn emit_object_lit(
                 } else {
                     raw_val
                 };
-                wrap_optional_value(
+                let wrapped = wrap_optional_value(
                     &field.value,
                     adjusted,
                     field_opt,
                     &info.ty,
                     ctx,
                     &field_scope,
-                )
+                );
+                let is_boxed = ctx
+                    .boxed_fields
+                    .contains(&(type_ident(&struct_name), rust_field.clone()))
+                    || ctx
+                        .boxed_fields
+                        .contains(&(struct_name.clone(), rust_field.clone()));
+                if is_boxed {
+                    if field_opt {
+                        if wrapped == "None" {
+                            wrapped
+                        } else if let Some(inner) = unwrap_outer_some(&wrapped) {
+                            format!("Some(Box::new({inner}))")
+                        } else if is_option_expr(&field.value, ctx, scope) {
+                            format!("({wrapped}).map(Box::new)")
+                        } else {
+                            format!("Some(Box::new({wrapped}))")
+                        }
+                    } else {
+                        format!("Box::new({wrapped})")
+                    }
+                } else {
+                    wrapped
+                }
             } else {
                 raw_val
             };
@@ -3041,30 +3298,35 @@ fn emit_object_lit(
         };
     }
 
-    let json_scope = scope.with_expected_type(Some(TypeIR::JsonValue));
     if spread.is_none()
         && extra_spreads.is_empty()
         && computed_fields.is_empty()
-        && fields.len() <= 16
+        && fields.is_empty()
     {
-        let entries = fields
-            .iter()
-            .map(|f| {
-                let emitted = emit_expr(&f.value, ctx, &json_scope);
-                // Parenthesize Rust block expressions so `serde_json::json!` does not try to
-                // parse `{ let ... }` as a nested JSON object.
-                let safe = if emitted.starts_with('{') {
-                    format!("({emitted})")
-                } else {
-                    emitted
-                };
-                format!("\"{}\": {safe}", escape_rust_string(&f.key))
-            })
-            .collect::<Vec<_>>();
-        return format!("serde_json::json!({{ {} }})", entries.join(", "));
+        return "serde_json::Value::Object(serde_json::Map::new())".to_string();
     }
 
-    let mut stmts = vec!["let mut __map = serde_json::Map::new();".to_string()];
+    if spread.is_none()
+        && extra_spreads.is_empty()
+        && computed_fields.is_empty()
+        && let Some(json_val) = try_object_fields_to_json(fields)
+        && let Ok(json_str) = serde_json::to_string(&json_val)
+    {
+        return format!(
+            "serde_json::from_str::<serde_json::Value>({}).unwrap()",
+            rust_raw_string(&json_str)
+        );
+    }
+
+    let json_scope = scope.with_expected_type(Some(TypeIR::JsonValue));
+    let mut stmts = if spread.is_none() && extra_spreads.is_empty() {
+        vec![format!(
+            "let mut __map = serde_json::Map::with_capacity({});",
+            fields.len() + computed_fields.len()
+        )]
+    } else {
+        vec!["let mut __map = serde_json::Map::new();".to_string()]
+    };
     for s in spread.into_iter().chain(extra_spreads.iter()) {
         let s_code = emit_expr(s, ctx, scope);
         stmts.push(format!(
@@ -3087,6 +3349,24 @@ fn emit_object_lit(
     }
     stmts.push("serde_json::Value::Object(__map)".to_string());
     format!("{{ {} }}", stmts.join(" "))
+}
+
+fn unwrap_outer_some(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix("Some(")?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    for ch in inner.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 { Some(inner) } else { None }
 }
 
 pub fn wrap_optional_value(
@@ -3118,12 +3398,7 @@ fn emit_callback_wrapper_for_arrow(
     ctx: &CodegenCtx,
     scope: &Scope,
 ) -> String {
-    let ExprIR::ArrowFn {
-        params,
-        body,
-        is_async,
-    } = expr
-    else {
+    let ExprIR::ArrowFn { params, body, .. } = expr else {
         return emit_expr_owned(expr, ctx, scope);
     };
     let mut bound = HashSet::new();
@@ -3132,9 +3407,14 @@ fn emit_callback_wrapper_for_arrow(
     inner_scope.try_return_mode = TryReturnMode::None;
     inner_scope.in_effect = false;
     inner_scope.return_type = None;
-    inner_scope.in_async = *is_async;
+    // `Callback::new(move |...| { ... })` is always a synchronous closure in Rust.
+    inner_scope.in_async = false;
     let mut clones = Vec::new();
-    if scope.in_class.is_some() {
+    let body_uses_this = match body {
+        ArrowBody::Expr(e) => expr_references_this(e),
+        ArrowBody::Block(stmts) => stmts_reference_this(stmts),
+    };
+    if scope.in_class.is_some() && body_uses_this {
         let cur_self = scope.self_ident();
         clones.push(format!("let __this = {cur_self}.clone();"));
         inner_scope.class_self_ident = Some("__this".to_string());
@@ -4077,6 +4357,14 @@ pub(crate) fn emit_args_with_sig(
             && code != "None"
         {
             code = format!("Some({code})");
+        } else if matches!(param_ty, Some(TypeIR::JsonValue | TypeIR::Any))
+            && !matches!(
+                infer_expr_type(arg, ctx, &arg_scope),
+                Some(TypeIR::JsonValue | TypeIR::Any)
+            )
+            && !code.starts_with("serde_json::")
+        {
+            code = format!("serde_json::to_value({code}).unwrap_or(serde_json::Value::Null)");
         }
         emitted.push(code);
     }
@@ -4431,6 +4719,198 @@ fn emit_call(callee: &ExprIR, args: &[ExprIR], ctx: &CodegenCtx, scope: &Scope) 
                     })
                     .unwrap_or_else(|| "0.0_f64".to_string());
                 return format!("cancel_animation_frame({id})");
+            }
+            "structuredClone" => {
+                let val = args
+                    .first()
+                    .map(|a| emit_expr(a, ctx, scope))
+                    .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+                return format!("({val}).clone()");
+            }
+            "encodeURIComponent" => {
+                let s = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("js_encode_uri_component({s})");
+            }
+            "decodeURIComponent" => {
+                let s = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("js_decode_uri_component({s})");
+            }
+            "encodeURI" => {
+                let s = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("js_encode_uri({s})");
+            }
+            "decodeURI" => {
+                let s = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("js_decode_uri({s})");
+            }
+            "btoa" => {
+                let s = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("js_btoa({s})");
+            }
+            "atob" => {
+                let s = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("js_atob({s})");
+            }
+            "queueMicrotask" => {
+                let cb = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "|| {}".to_string());
+                return format!("js_queue_microtask({cb})");
+            }
+            "getComputedStyle" => {
+                let el = args
+                    .first()
+                    .map(|a| emit_expr(a, ctx, scope))
+                    .unwrap_or_else(|| "()".to_string());
+                return format!("js_get_computed_style(&{el})");
+            }
+            "matchMedia" if scope.get(name).is_none() => {
+                let q = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("match_media({q})");
+            }
+            "addEventListener" if scope.get(name).is_none() => {
+                let ev = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                let cb = args
+                    .get(1)
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "|| {}".to_string());
+                return format!("add_event_listener({ev}, {cb})");
+            }
+            "removeEventListener" if scope.get(name).is_none() => {
+                let ev = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                let cb = args
+                    .get(1)
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "|| {}".to_string());
+                return format!("remove_event_listener({ev}, {cb})");
+            }
+            "lazy" if scope.get(name).is_none() => {
+                let loader = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "|| ()".to_string());
+                return format!("js_lazy({loader})");
+            }
+            "require" if scope.get(name).is_none() => {
+                let module = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("js_require({module})");
+            }
+            "useShallow" if scope.get(name).is_none() => {
+                let selector = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "|s| s".to_string());
+                return format!("use_shallow({selector})");
+            }
+            "useSyncExternalStore" if scope.get(name).is_none() => {
+                let emitted_args = args
+                    .iter()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if args.len() >= 3 {
+                    return format!("use_sync_external_store_3({emitted_args})");
+                }
+                return format!("use_sync_external_store({emitted_args})");
+            }
+            "create" if scope.get(name).is_none() && !ctx.helpers.contains_key("create") => {
+                let emitted_args = args
+                    .iter()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if args.len() == 1
+                    && let Some(ExprIR::ArrowFn { params, .. }) = args.first()
+                {
+                    return match params.len() {
+                        0 => format!("zustand_create_0({emitted_args})"),
+                        1 => format!("zustand_create_1({emitted_args})"),
+                        2 => format!("zustand_create_2({emitted_args})"),
+                        _ => format!("create({emitted_args})"),
+                    };
+                }
+                return format!("create({emitted_args})");
+            }
+            "vec2" if scope.get(name).is_none() && !ctx.helpers.contains_key("vec2") => {
+                if matches!(args.len(), 1 | 2) {
+                    let emitted = args
+                        .iter()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return format!("tsl_vec2_{}({emitted})", args.len());
+                }
+            }
+            "vec3" if scope.get(name).is_none() && !ctx.helpers.contains_key("vec3") => {
+                if matches!(args.len(), 1..=3) {
+                    let emitted = args
+                        .iter()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return format!("tsl_vec3_{}({emitted})", args.len());
+                }
+            }
+            "vec4" if scope.get(name).is_none() && !ctx.helpers.contains_key("vec4") => {
+                if matches!(args.len(), 1..=4) {
+                    let emitted = args
+                        .iter()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return format!("tsl_vec4_{}({emitted})", args.len());
+                }
+            }
+            "texture" if scope.get(name).is_none() && !ctx.helpers.contains_key("texture") => {
+                if matches!(args.len(), 1..=3) {
+                    let emitted = args
+                        .iter()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return format!("tsl_texture_{}({emitted})", args.len());
+                }
+            }
+            "texture3D" if scope.get(name).is_none() && !ctx.helpers.contains_key("texture3D") => {
+                if matches!(args.len(), 1..=3) {
+                    let emitted = args
+                        .iter()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return format!("tsl_texture3d_{}({emitted})", args.len());
+                }
             }
             _ => {
                 if let Some(helper_fn) = ctx.helpers.get(name) {
@@ -4790,8 +5270,78 @@ fn emit_method_call(
                     return code;
                 }
             }
+            "performance" if method == "now" => {
+                return "js_performance().now()".to_string();
+            }
+            "Promise" => match method {
+                "resolve" => {
+                    return if let Some(arg) = args.first() {
+                        emit_expr_owned(arg, ctx, scope)
+                    } else {
+                        "JsPromiseStub".to_string()
+                    };
+                }
+                "reject" => {
+                    if scope.in_try_block {
+                        let err = args
+                            .first()
+                            .map(|a| emit_expr(a, ctx, scope))
+                            .unwrap_or_else(|| "\"Promise rejected\"".to_string());
+                        return format!(
+                            "{{ return Err(JsError::new(format!(\"{{:?}}\", {err}))); }}"
+                        );
+                    }
+                    return "Default::default()".to_string();
+                }
+                "all" => {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .unwrap_or_else(|| "Vec::<serde_json::Value>::new()".to_string());
+                    return format!("js_promise_all({arg})");
+                }
+                "allSettled" => {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .unwrap_or_else(|| "Vec::<serde_json::Value>::new()".to_string());
+                    return format!("js_promise_all_settled({arg})");
+                }
+                "race" => {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr_owned(a, ctx, scope))
+                        .unwrap_or_else(|| "Vec::<serde_json::Value>::new()".to_string());
+                    return format!("js_promise_race({arg})");
+                }
+                _ => {}
+            },
             "Date" if method == "now" => {
                 return "now_ms()".to_string();
+            }
+            "Date" if method == "parse" => {
+                let arg = args
+                    .first()
+                    .map(|a| emit_expr_as_str(a, ctx, scope))
+                    .unwrap_or_else(|| "\"\"".to_string());
+                return format!("JsDate::from_str_input({arg}).epoch_ms");
+            }
+            "Date" if method == "UTC" => {
+                let year = args
+                    .first()
+                    .map(|a| emit_expr(a, ctx, scope))
+                    .unwrap_or_else(|| "1970.0_f64".to_string());
+                let month = args
+                    .get(1)
+                    .map(|a| emit_expr(a, ctx, scope))
+                    .unwrap_or_else(|| "0.0_f64".to_string());
+                let day = args
+                    .get(2)
+                    .map(|a| emit_expr(a, ctx, scope))
+                    .unwrap_or_else(|| "1.0_f64".to_string());
+                return format!(
+                    "JsDate::from_str_input(&format!(\"{{:04}}-{{:02}}-{{:02}}T00:00:00.000Z\", ({year}) as i32, (({month}) as i32) + 1, ({day}) as i32)).epoch_ms"
+                );
             }
             "Number" => {
                 if method == "isNaN" {
@@ -4807,6 +5357,44 @@ fn emit_method_call(
                         .map(|a| emit_expr(a, ctx, scope))
                         .unwrap_or_else(|| "0.0_f64".to_string());
                     return format!("(({arg}) as f64).is_finite()");
+                }
+                if method == "isInteger" {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr(a, ctx, scope))
+                        .unwrap_or_else(|| "0.0_f64".to_string());
+                    return format!(
+                        "{{ let __n = ({arg}) as f64; __n.is_finite() && __n.fract() == 0.0_f64 }}"
+                    );
+                }
+                if method == "isSafeInteger" {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr(a, ctx, scope))
+                        .unwrap_or_else(|| "0.0_f64".to_string());
+                    return format!(
+                        "{{ let __n = ({arg}) as f64; __n.is_finite() && __n.fract() == 0.0_f64 && __n.abs() <= 9007199254740991.0_f64 }}"
+                    );
+                }
+                if method == "parseFloat" {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr_as_str(a, ctx, scope))
+                        .unwrap_or_else(|| "\"\"".to_string());
+                    return format!("({arg}).trim().parse::<f64>().unwrap_or(f64::NAN)");
+                }
+                if method == "parseInt" {
+                    let arg = args
+                        .first()
+                        .map(|a| emit_expr_as_str(a, ctx, scope))
+                        .unwrap_or_else(|| "\"\"".to_string());
+                    let radix = args
+                        .get(1)
+                        .map(|a| format!("(({}) as u32)", emit_expr(a, ctx, scope)))
+                        .unwrap_or_else(|| "10_u32".to_string());
+                    return format!(
+                        "i64::from_str_radix(({arg}).trim(), {radix}).map(|__n| __n as f64).unwrap_or(f64::NAN)"
+                    );
                 }
             }
             "Array" => {
@@ -4894,6 +5482,46 @@ fn emit_method_call(
                             return format!(
                                 "{obj}.iter().map(|(__k, __v)| (__k.clone(), __v.clone())).collect::<Vec<_>>()"
                             );
+                        }
+                        "fromEntries" => {
+                            return format!("{obj}.into_iter().collect::<HashMap<_, _>>()");
+                        }
+                        "freeze" => {
+                            return format!("{obj}.clone()");
+                        }
+                        "is" => {
+                            let rhs = args
+                                .get(1)
+                                .map(|a| emit_expr(a, ctx, scope))
+                                .unwrap_or_else(|| "()".to_string());
+                            return format!("({obj} == {rhs})");
+                        }
+                        "hasOwn" => {
+                            let key = args
+                                .get(1)
+                                .map(|a| emit_expr_as_str(a, ctx, scope))
+                                .unwrap_or_else(|| "\"\"".to_string());
+                            return if matches!(
+                                infer_expr_type(arg, ctx, scope),
+                                Some(TypeIR::JsonValue | TypeIR::Any)
+                            ) {
+                                format!("{obj}.get({key}).is_some()")
+                            } else {
+                                format!("{obj}.contains_key({key})")
+                            };
+                        }
+                        "assign" => {
+                            let mut stmts = vec![format!(
+                                "let mut __obj = serde_json::to_value(&{obj}).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));"
+                            )];
+                            for src in args.iter().skip(1) {
+                                let src_code = emit_expr(src, ctx, scope);
+                                stmts.push(format!(
+                                    "if let (Some(__dst), serde_json::Value::Object(__src)) = (__obj.as_object_mut(), serde_json::to_value(&{src_code}).unwrap_or(serde_json::Value::Null)) {{ __dst.extend(__src); }}"
+                                ));
+                            }
+                            stmts.push("__obj".to_string());
+                            return format!("{{ {} }}", stmts.join(" "));
                         }
                         _ => {}
                     }
@@ -5213,6 +5841,15 @@ fn emit_method_call(
             "split" => format!("({re_code}).split_str({recv_str})"),
             _ => unreachable!(),
         };
+    }
+
+    // Zod runtime typed dispatch (must run before generic String/Array methods like
+    // `.trim()`, `.min()`, `.max()`, `.startsWith()`, `.includes()`).
+    if let Some(TypeIR::Named(ref zod_ty)) = recv_ty
+        && matches!(zod_ty.as_str(), "Zod" | "ZodCoerce" | "ZodSchema")
+        && let Some(emitted) = emit_zod_method_call(zod_ty, &recv, method, args, ctx, scope)
+    {
+        return emitted;
     }
 
     // AbortController
@@ -5717,7 +6354,7 @@ fn emit_method_call(
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, true, ctx, scope);
                     format!(
-                        "{recv}.iter().enumerate().filter(|(__i, __{param_name})| {{ let {param_name} = (*__{param_name}).clone(); let {idx_name} = *__i as f64; {body_code} }}).map(|(_, __x)| __x.clone()).collect::<Vec<_>>()"
+                        "{recv}.iter().enumerate().filter(|(__rusty_idx, __rusty_item)| {{ let {param_name} = (*__rusty_item).clone(); let {idx_name} = *__rusty_idx as f64; {body_code} }}).map(|(_, __x)| __x.clone()).collect::<Vec<_>>()"
                     )
                 } else {
                     let (param_name, body_code) =
@@ -5749,7 +6386,7 @@ fn emit_method_call(
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, false, ctx, scope);
                     format!(
-                        "{recv}.iter().enumerate().map(|(__i, __{param_name})| {{ let {param_name} = __{param_name}.clone(); let {idx_name} = __i as f64; {body_code} }}).collect::<Vec<_>>()"
+                        "{recv}.iter().enumerate().map(|(__rusty_idx, __rusty_item)| {{ let {param_name} = __rusty_item.clone(); let {idx_name} = __rusty_idx as f64; {body_code} }}).collect::<Vec<_>>()"
                     )
                 } else {
                     let (param_name, body_code) =
@@ -5768,7 +6405,7 @@ fn emit_method_call(
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, true, ctx, scope);
                     format!(
-                        "{recv}.iter().enumerate().find(|(__i, __{param_name})| {{ let {param_name} = (*__{param_name}).clone(); let {idx_name} = *__i as f64; {body_code} }}).map(|(_, __x)| __x.clone())"
+                        "{recv}.iter().enumerate().find(|(__rusty_idx, __rusty_item)| {{ let {param_name} = (*__rusty_item).clone(); let {idx_name} = *__rusty_idx as f64; {body_code} }}).map(|(_, __x)| __x.clone())"
                     )
                 } else {
                     let (param_name, body_code) =
@@ -5787,7 +6424,7 @@ fn emit_method_call(
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, true, ctx, scope);
                     format!(
-                        "{recv}.iter().enumerate().any(|(__i, __{param_name})| {{ let {param_name} = __{param_name}.clone(); let {idx_name} = __i as f64; {body_code} }})"
+                        "{recv}.iter().enumerate().any(|(__rusty_idx, __rusty_item)| {{ let {param_name} = __rusty_item.clone(); let {idx_name} = __rusty_idx as f64; {body_code} }})"
                     )
                 } else {
                     let (param_name, body_code) =
@@ -5806,7 +6443,7 @@ fn emit_method_call(
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, true, ctx, scope);
                     format!(
-                        "{recv}.iter().enumerate().all(|(__i, __{param_name})| {{ let {param_name} = __{param_name}.clone(); let {idx_name} = __i as f64; {body_code} }})"
+                        "{recv}.iter().enumerate().all(|(__rusty_idx, __rusty_item)| {{ let {param_name} = __rusty_item.clone(); let {idx_name} = __rusty_idx as f64; {body_code} }})"
                     )
                 } else {
                     let (param_name, body_code) =
@@ -5895,7 +6532,7 @@ fn emit_method_call(
                 };
                 let mut_kw = if mut_acc { "mut " } else { "" };
                 format!(
-                    "{recv}.iter().fold({init}, |{mut_kw}{acc_name}, __{item_name}| {{ let {item_name} = __{item_name}.clone(); {body_code} }})"
+                    "{recv}.iter().fold({init}, |{mut_kw}{acc_name}, __rusty_item| {{ let {item_name} = __rusty_item.clone(); {body_code} }})"
                 )
             } else {
                 format!("{recv}.clone()")
@@ -5907,7 +6544,7 @@ fn emit_method_call(
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, false, ctx, scope);
                     format!(
-                        "for (__i, __{param_name}) in {recv}.iter().enumerate() {{ let {param_name} = __{param_name}.clone(); let {idx_name} = __i as f64; {body_code}; }}"
+                        "for (__rusty_idx, __rusty_item) in {recv}.iter().enumerate() {{ let {param_name} = __rusty_item.clone(); let {idx_name} = __rusty_idx as f64; {body_code}; }}"
                     )
                 } else {
                     let (param_name, body_code) =
@@ -5976,7 +6613,7 @@ fn emit_method_call(
                     }
                 };
                 format!(
-                    "{{ let mut __s = {recv}.clone(); __s.sort_by(|__{a}, __{b}| {{ let {a} = __{a}.clone(); let {b} = __{b}.clone(); ({cmp} as f64).partial_cmp(&0.0_f64).unwrap_or(std::cmp::Ordering::Equal) }}); __s }}"
+                    "{{ let mut __s = {recv}.clone(); __s.sort_by(|__rusty_a, __rusty_b| {{ let {a} = __rusty_a.clone(); let {b} = __rusty_b.clone(); ({cmp} as f64).partial_cmp(&0.0_f64).unwrap_or(std::cmp::Ordering::Equal) }}); __s }}"
                 )
             } else {
                 format!("{{ let mut __s = {recv}.clone(); __s.sort(); __s }}")
@@ -6139,7 +6776,7 @@ fn emit_method_call(
                     let (param_name, idx_name, body_code) =
                         emit_iter_callback_with_index(params, body, &recv_ty, true, ctx, scope);
                     format!(
-                        "{recv}.iter().enumerate().position(|(__i, __{param_name})| {{ let {param_name} = (*__{param_name}).clone(); let {idx_name} = __i as f64; {body_code} }}).map(|i| i as f64).unwrap_or(-1.0_f64)"
+                        "{recv}.iter().enumerate().position(|(__rusty_idx, __rusty_item)| {{ let {param_name} = (*__rusty_item).clone(); let {idx_name} = __rusty_idx as f64; {body_code} }}).map(|i| i as f64).unwrap_or(-1.0_f64)"
                     )
                 } else {
                     let (param_name, body_code) =
@@ -6263,6 +6900,457 @@ fn emit_method_call(
     }
 }
 
+fn emit_zod_shape_arg(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let schema_scope = scope.with_expected_type(Some(TypeIR::Named("ZodSchema".to_string())));
+    if let ExprIR::ObjectLit {
+        spread,
+        extra_spreads,
+        fields,
+        computed_fields,
+        ..
+    } = arg
+    {
+        if spread.is_none() && extra_spreads.is_empty() && computed_fields.is_empty() {
+            if fields.is_empty() {
+                return "HashMap::<String, ZodSchema>::new()".to_string();
+            }
+            let pairs = fields
+                .iter()
+                .map(|f| {
+                    format!(
+                        "(\"{}\".to_string(), {})",
+                        escape_rust_string(&f.key),
+                        emit_expr_owned(&f.value, ctx, &schema_scope)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("HashMap::from([{pairs}])");
+        }
+        let mut stmts =
+            vec!["let mut __shape: HashMap<String, ZodSchema> = HashMap::new();".to_string()];
+        for s in spread.as_deref().into_iter().chain(extra_spreads.iter()) {
+            let s_code = emit_expr_owned(s, ctx, scope);
+            stmts.push(format!("__shape.extend({s_code});"));
+        }
+        for f in fields {
+            let v_code = emit_expr_owned(&f.value, ctx, &schema_scope);
+            stmts.push(format!(
+                "__shape.insert(\"{}\".to_string(), {v_code});",
+                escape_rust_string(&f.key)
+            ));
+        }
+        for (k, v) in computed_fields {
+            let k_code = emit_expr(k, ctx, scope);
+            let v_code = emit_expr_owned(v, ctx, &schema_scope);
+            stmts.push(format!(
+                "__shape.insert(format!(\"{{}}\", {k_code}), {v_code});"
+            ));
+        }
+        stmts.push("__shape".to_string());
+        return format!("{{ {} }}", stmts.join(" "));
+    }
+    emit_expr_owned(arg, ctx, scope)
+}
+
+fn emit_zod_schema_arg(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let schema_scope = scope.with_expected_type(Some(TypeIR::Named("ZodSchema".to_string())));
+    emit_expr_owned(arg, ctx, &schema_scope)
+}
+
+fn emit_zod_vec_schema_arg(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let vec_scope = scope.with_expected_type(Some(TypeIR::Array(Box::new(TypeIR::Named(
+        "ZodSchema".to_string(),
+    )))));
+    emit_expr_owned(arg, ctx, &vec_scope)
+}
+
+fn emit_zod_pred_closure(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    if let ExprIR::ArrowFn { params, body, .. } = arg {
+        let mut inner_scope = scope.child();
+        inner_scope.in_try_block = false;
+        let bind_stmt = if let Some(p) = params.first() {
+            let p_rust = var_ident(&p.name);
+            inner_scope.insert(
+                p.name.clone(),
+                BindingInfo {
+                    rust_name: p_rust.clone(),
+                    kind: VarKind::Local,
+                    ty: p.ty.clone().or(Some(TypeIR::JsonValue)),
+                    is_fetch_response: false,
+                },
+            );
+            format!("let {p_rust} = __v; ")
+        } else {
+            "let _ = __v; ".to_string()
+        };
+        let body_code = match body {
+            ArrowBody::Expr(e) => emit_bool_expr(e, ctx, &inner_scope),
+            ArrowBody::Block(stmts) => emit_arrow_block(stmts, true, ctx, &mut inner_scope),
+        };
+        return format!("move |__v: serde_json::Value| {{ {bind_stmt}{body_code} }}");
+    }
+    let callee = emit_expr(arg, ctx, scope);
+    format!("move |__v: serde_json::Value| {{ {callee}(__v) }}")
+}
+
+fn emit_zod_transform_closure(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    if let ExprIR::ArrowFn { params, body, .. } = arg {
+        let mut inner_scope = scope.child();
+        inner_scope.in_try_block = false;
+        let bind_stmt = if let Some(p) = params.first() {
+            let p_rust = var_ident(&p.name);
+            inner_scope.insert(
+                p.name.clone(),
+                BindingInfo {
+                    rust_name: p_rust.clone(),
+                    kind: VarKind::Local,
+                    ty: p.ty.clone().or(Some(TypeIR::JsonValue)),
+                    is_fetch_response: false,
+                },
+            );
+            format!("let {p_rust} = __v; ")
+        } else {
+            "let _ = __v; ".to_string()
+        };
+        let body_code = match body {
+            ArrowBody::Expr(e) => emit_expr_owned(e, ctx, &inner_scope),
+            ArrowBody::Block(stmts) => emit_arrow_block(stmts, false, ctx, &mut inner_scope),
+        };
+        return format!(
+            "move |__v: serde_json::Value| {{ {bind_stmt}serde_json::to_value({body_code}).unwrap_or(serde_json::Value::Null) }}"
+        );
+    }
+    let callee = emit_expr(arg, ctx, scope);
+    format!(
+        "move |__v: serde_json::Value| {{ serde_json::to_value({callee}(__v)).unwrap_or(serde_json::Value::Null) }}"
+    )
+}
+
+fn emit_zod_lazy_closure(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let schema_scope = scope.with_expected_type(Some(TypeIR::Named("ZodSchema".to_string())));
+    if let ExprIR::ArrowFn { body, .. } = arg {
+        let mut inner_scope = schema_scope.child();
+        inner_scope.in_try_block = false;
+        let body_code = match body {
+            ArrowBody::Expr(e) => emit_expr_owned(e, ctx, &inner_scope),
+            ArrowBody::Block(stmts) => emit_arrow_block(stmts, false, ctx, &mut inner_scope),
+        };
+        return format!("move || {{ {body_code} }}");
+    }
+    let callee = emit_expr(arg, ctx, &schema_scope);
+    format!("move || {{ {callee}() }}")
+}
+
+fn emit_zod_default_arg(arg: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> String {
+    let json_scope = scope.with_expected_type(Some(TypeIR::JsonValue));
+    if let ExprIR::ArrowFn { params, body, .. } = arg
+        && params.is_empty()
+    {
+        let mut inner_scope = json_scope.child();
+        inner_scope.in_try_block = false;
+        return match body {
+            ArrowBody::Expr(e) => emit_expr_owned(e, ctx, &inner_scope),
+            ArrowBody::Block(stmts) => emit_arrow_block(stmts, false, ctx, &mut inner_scope),
+        };
+    }
+    emit_expr_owned(arg, ctx, &json_scope)
+}
+
+fn emit_zod_method_call(
+    zod_ty: &str,
+    recv: &str,
+    method: &str,
+    args: &[ExprIR],
+    ctx: &CodegenCtx,
+    scope: &Scope,
+) -> Option<String> {
+    if zod_ty == "ZodCoerce" {
+        return match method {
+            "string" | "number" | "boolean" | "date" | "bigint" => {
+                Some(format!("{recv}.{method}()"))
+            }
+            _ => None,
+        };
+    }
+
+    if zod_ty == "Zod" {
+        return match method {
+            "string" | "number" | "boolean" | "null" | "undefined" | "void" | "any" | "unknown"
+            | "never" | "date" | "bigint" | "nan" | "symbol" => Some(format!("{recv}.{method}()")),
+            "literal" => {
+                let val = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+                Some(format!("{recv}.literal({val})"))
+            }
+            "enum" => {
+                let enum_scope =
+                    scope.with_expected_type(Some(TypeIR::Array(Box::new(TypeIR::String))));
+                let vals = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, &enum_scope))
+                    .unwrap_or_else(|| "Vec::<String>::new()".to_string());
+                Some(format!("{recv}.enum_({vals})"))
+            }
+            "nativeEnum" => {
+                let vals = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+                Some(format!("{recv}.native_enum({vals})"))
+            }
+            "object" => {
+                let shape = args
+                    .first()
+                    .map(|a| emit_zod_shape_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "HashMap::<String, ZodSchema>::new()".to_string());
+                Some(format!("{recv}.object({shape})"))
+            }
+            "array" => {
+                let elem = args
+                    .first()
+                    .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "js_zod().any()".to_string());
+                Some(format!("{recv}.array({elem})"))
+            }
+            "tuple" => {
+                let items = args
+                    .first()
+                    .map(|a| emit_zod_vec_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "Vec::<ZodSchema>::new()".to_string());
+                Some(format!("{recv}.tuple({items})"))
+            }
+            "record" => {
+                if args.len() >= 2 {
+                    let k = emit_zod_schema_arg(&args[0], ctx, scope);
+                    let v = emit_zod_schema_arg(&args[1], ctx, scope);
+                    Some(format!("{recv}.record_kv({k}, {v})"))
+                } else {
+                    let v = args
+                        .first()
+                        .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                        .unwrap_or_else(|| "js_zod().any()".to_string());
+                    Some(format!("{recv}.record({v})"))
+                }
+            }
+            "union" => {
+                let opts = args
+                    .first()
+                    .map(|a| emit_zod_vec_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "Vec::<ZodSchema>::new()".to_string());
+                Some(format!("{recv}.union({opts})"))
+            }
+            "discriminatedUnion" => {
+                let disc = args
+                    .first()
+                    .map(|a| emit_expr_owned(a, ctx, scope))
+                    .unwrap_or_else(|| "\"type\".to_string()".to_string());
+                let opts = args
+                    .get(1)
+                    .map(|a| emit_zod_vec_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "Vec::<ZodSchema>::new()".to_string());
+                Some(format!("{recv}.discriminated_union({disc}, {opts})"))
+            }
+            "intersection" => {
+                let left = args
+                    .first()
+                    .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "js_zod().any()".to_string());
+                let right = args
+                    .get(1)
+                    .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "js_zod().any()".to_string());
+                Some(format!("{recv}.intersection({left}, {right})"))
+            }
+            "optional" => {
+                let inner = args
+                    .first()
+                    .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "js_zod().any()".to_string());
+                Some(format!("{recv}.optional({inner})"))
+            }
+            "nullable" => {
+                let inner = args
+                    .first()
+                    .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "js_zod().any()".to_string());
+                Some(format!("{recv}.nullable({inner})"))
+            }
+            "preprocess" => {
+                let f = args
+                    .first()
+                    .map(|a| emit_zod_transform_closure(a, ctx, scope))
+                    .unwrap_or_else(|| "move |__v: serde_json::Value| __v".to_string());
+                let schema = args
+                    .get(1)
+                    .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                    .unwrap_or_else(|| "js_zod().any()".to_string());
+                Some(format!("{recv}.preprocess({f}, {schema})"))
+            }
+            "custom" => {
+                if let Some(check) = args.first() {
+                    let pred = emit_zod_pred_closure(check, ctx, scope);
+                    Some(format!("{recv}.custom_with({pred})"))
+                } else {
+                    Some(format!("{recv}.custom()"))
+                }
+            }
+            "lazy" => {
+                let f = args
+                    .first()
+                    .map(|a| emit_zod_lazy_closure(a, ctx, scope))
+                    .unwrap_or_else(|| "move || js_zod().any()".to_string());
+                Some(format!("{recv}.lazy({f})"))
+            }
+            "instanceof" => {
+                let name = args
+                    .first()
+                    .map(|a| match a {
+                        ExprIR::Ident(id) => format!("\"{}\"", escape_rust_string(id)),
+                        _ => emit_expr_owned(a, ctx, scope),
+                    })
+                    .unwrap_or_else(|| "\"Object\"".to_string());
+                Some(format!("{recv}.instanceof({name})"))
+            }
+            _ => None,
+        };
+    }
+
+    // ZodSchema methods
+    match method {
+        "min" | "max" | "length" | "gt" | "gte" | "lt" | "lte" | "multipleOf" => {
+            let rust_method = if method == "multipleOf" {
+                "multiple_of"
+            } else {
+                method
+            };
+            let n = args
+                .first()
+                .map(|a| emit_expr(a, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            Some(format!("{recv}.{rust_method}(({n}) as f64)"))
+        }
+        "int" | "finite" | "positive" | "nonnegative" | "negative" | "nonpositive" | "safe"
+        | "nonempty" | "email" | "url" | "uuid" | "cuid" | "cuid2" | "ulid" | "datetime"
+        | "date" | "time" | "ip" | "trim" | "toLowerCase" | "toUpperCase" | "optional"
+        | "nullable" | "nullish" | "readonly" | "brand" | "strict" | "strip" | "passthrough"
+        | "partial" | "deepPartial" | "required" | "keyof" | "unwrap" | "element" => {
+            let rust_method = match method {
+                "toLowerCase" => "to_lower_case",
+                "toUpperCase" => "to_upper_case",
+                "deepPartial" => "deep_partial",
+                other => other,
+            };
+            Some(format!("{recv}.{rust_method}()"))
+        }
+        "regex" => {
+            let re = args
+                .first()
+                .map(|a| emit_expr_owned(a, ctx, scope))
+                .unwrap_or_else(|| "JsRegExp::new(\"\", \"\")".to_string());
+            Some(format!("{recv}.regex({re})"))
+        }
+        "startsWith" | "endsWith" | "includes" | "describe" => {
+            let rust_method = match method {
+                "startsWith" => "starts_with",
+                "endsWith" => "ends_with",
+                other => other,
+            };
+            let s = args
+                .first()
+                .map(|a| emit_expr_owned(a, ctx, scope))
+                .unwrap_or_else(|| "\"\".to_string()".to_string());
+            Some(format!("{recv}.{rust_method}({s})"))
+        }
+        "default" | "catch" => {
+            let val = args
+                .first()
+                .map(|a| emit_zod_default_arg(a, ctx, scope))
+                .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+            Some(format!("{recv}.{method}({val})"))
+        }
+        "pipe" | "or" | "and" | "merge" | "catchall" => {
+            let other = args
+                .first()
+                .map(|a| emit_zod_schema_arg(a, ctx, scope))
+                .unwrap_or_else(|| "js_zod().any()".to_string());
+            Some(format!("{recv}.{method}({other})"))
+        }
+        "extend" => {
+            let shape = args
+                .first()
+                .map(|a| emit_zod_shape_arg(a, ctx, scope))
+                .unwrap_or_else(|| "HashMap::<String, ZodSchema>::new()".to_string());
+            Some(format!("{recv}.extend({shape})"))
+        }
+        "pick" | "omit" => {
+            let mask_scope = scope.with_expected_type(Some(TypeIR::JsonValue));
+            let mask = args
+                .first()
+                .map(|a| emit_expr_owned(a, ctx, &mask_scope))
+                .unwrap_or_else(|| "serde_json::Value::Object(serde_json::Map::new())".to_string());
+            Some(format!("{recv}.{method}({mask})"))
+        }
+        "refine" => {
+            let pred = args
+                .first()
+                .map(|a| emit_zod_pred_closure(a, ctx, scope))
+                .unwrap_or_else(|| {
+                    "move |__v: serde_json::Value| { let _ = __v; true }".to_string()
+                });
+            if let Some(ExprIR::StringLit(msg)) = args.get(1) {
+                Some(format!(
+                    "{recv}.refine_with_message({pred}, \"{}\")",
+                    escape_rust_string(msg)
+                ))
+            } else {
+                Some(format!("{recv}.refine({pred})"))
+            }
+        }
+        "superRefine" => Some(format!(
+            "{recv}.super_refine(move |__v: serde_json::Value| {{ let _ = __v; None }})"
+        )),
+        "transform" => {
+            let f = args
+                .first()
+                .map(|a| emit_zod_transform_closure(a, ctx, scope))
+                .unwrap_or_else(|| "move |__v: serde_json::Value| __v".to_string());
+            Some(format!("{recv}.transform({f})"))
+        }
+        "parse" => {
+            let input = args
+                .first()
+                .map(|a| emit_expr_owned(a, ctx, scope))
+                .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+            Some(format!("{recv}.parse({input})"))
+        }
+        "safeParse" => {
+            let input = args
+                .first()
+                .map(|a| emit_expr_owned(a, ctx, scope))
+                .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+            Some(format!("{recv}.safe_parse({input})"))
+        }
+        "parseAsync" => {
+            let input = args
+                .first()
+                .map(|a| emit_expr_owned(a, ctx, scope))
+                .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+            Some(format!("{recv}.parse_async({input})"))
+        }
+        "safeParseAsync" => {
+            let input = args
+                .first()
+                .map(|a| emit_expr_owned(a, ctx, scope))
+                .unwrap_or_else(|| "serde_json::Value::Null".to_string());
+            Some(format!("{recv}.safe_parse_async({input})"))
+        }
+        _ => None,
+    }
+}
+
 fn emit_math_method(
     method: &str,
     args: &[ExprIR],
@@ -6298,6 +7386,38 @@ fn emit_math_method(
         "sinh" => Some(unary("sinh")),
         "cosh" => Some(unary("cosh")),
         "tanh" => Some(unary("tanh")),
+        "asinh" => Some(unary("asinh")),
+        "acosh" => Some(unary("acosh")),
+        "atanh" => Some(unary("atanh")),
+        "log1p" => Some(unary("ln_1p")),
+        "expm1" => Some(unary("exp_m1")),
+        "fround" => {
+            let x = args
+                .first()
+                .map(|a| emit_expr(a, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            Some(format!("((({x}) as f32) as f64)"))
+        }
+        "imul" => {
+            let a = args
+                .first()
+                .map(|x| emit_expr(x, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            let b = args
+                .get(1)
+                .map(|x| emit_expr(x, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            Some(format!(
+                "(((({a}) as i32).wrapping_mul(({b}) as i32)) as f64)"
+            ))
+        }
+        "clz32" => {
+            let x = args
+                .first()
+                .map(|a| emit_expr(a, ctx, scope))
+                .unwrap_or_else(|| "0.0_f64".to_string());
+            Some(format!("((({x}) as u32).leading_zeros() as f64)"))
+        }
         "sign" => {
             let x = args
                 .first()
@@ -6459,6 +7579,15 @@ fn emit_optional_chain_inner(
         }
     };
 
+    let is_awaited = is_awaited && scope.in_async;
+    let op_has_await = scope.in_async
+        && match op {
+            OptionalChainOp::MethodCall { args, .. } | OptionalChainOp::Call(args) => {
+                args.iter().any(expr_contains_await)
+            }
+            OptionalChainOp::Index(idx) => expr_contains_await(idx),
+            OptionalChainOp::Member(_) => false,
+        };
     if is_awaited {
         let awaited_body = if returns_option {
             format!("{body_code}.await")
@@ -6470,6 +7599,13 @@ fn emit_optional_chain_inner(
         } else {
             format!("{{ let __opt = &{obj_code}; {awaited_body} }}")
         }
+    } else if is_opt && op_has_await {
+        let wrapped_body = if returns_option {
+            body_code
+        } else {
+            format!("Some({body_code})")
+        };
+        format!("if let Some(__opt) = {obj_code}.as_ref() {{ {wrapped_body} }} else {{ None }}")
     } else if is_opt {
         let combinator = if returns_option { "and_then" } else { "map" };
         format!("{obj_code}.as_ref().{combinator}(|__opt| {body_code})")
@@ -6494,6 +7630,7 @@ fn emit_iter_callback_with_index(
     };
     let mut inner_scope = scope.child();
     inner_scope.in_try_block = false;
+    inner_scope.in_async = false;
     inner_scope.expected_type = if bool_result {
         None
     } else {
@@ -6559,6 +7696,7 @@ fn emit_iter_callback(
     };
     let mut inner_scope = scope.child();
     inner_scope.in_try_block = false;
+    inner_scope.in_async = false;
     inner_scope.expected_type = if bool_result {
         None
     } else {
@@ -6632,9 +7770,13 @@ fn emit_arrow_fn(
     inner_scope.in_try_block = false;
     inner_scope.try_return_mode = TryReturnMode::None;
     inner_scope.in_effect = false;
-    inner_scope.in_async = is_async || scope.in_async;
+    inner_scope.in_async = is_async;
     let mut clones = Vec::new();
-    if scope.in_class.is_some() {
+    let body_uses_this = match body {
+        ArrowBody::Expr(e) => expr_references_this(e),
+        ArrowBody::Block(stmts) => stmts_reference_this(stmts),
+    };
+    if scope.in_class.is_some() && body_uses_this {
         let cur_self = scope.self_ident();
         clones.push(format!("let __this = {cur_self}.clone();"));
         inner_scope.class_self_ident = Some("__this".to_string());
@@ -7409,6 +8551,25 @@ fn emit_assign_stmt_with_rhs(
         };
     }
     if let ExprIR::Index { object, index } = target {
+        if let ExprIR::Ident(name) = object.as_ref()
+            && scope.get(name).is_none()
+            && let Some(const_fn) = ctx.const_call_path(name)
+        {
+            let idx = emit_expr(index, ctx, scope);
+            let val = emit_expr_owned(rhs_value, ctx, scope);
+            let op_str = match op {
+                AssignOp::Assign => "=",
+                AssignOp::AddAssign => "+=",
+                AssignOp::SubAssign => "-=",
+                AssignOp::MulAssign => "*=",
+                AssignOp::DivAssign => "/=",
+                AssignOp::ModAssign => "%=",
+                _ => "=",
+            };
+            return format!(
+                "{pad}{{ let mut __arr = {const_fn}(); __arr[{idx} as usize] {op_str} {val}; }}"
+            );
+        }
         let obj_ty = infer_expr_type(object, ctx, scope);
         if matches!(obj_ty, Some(TypeIR::Map(_, _))) {
             let map_code = emit_place_expr(object, ctx, scope);
@@ -8324,12 +9485,15 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
             .get(name)
             .and_then(|b| b.ty.clone())
             .or_else(|| match name.as_str() {
-                "window" => Some(TypeIR::Named("JsWindow".to_string())),
+                "window" | "globalThis" => Some(TypeIR::Named("JsWindow".to_string())),
                 "navigator" => Some(TypeIR::Named("JsNavigator".to_string())),
                 "document" => Some(TypeIR::Named("JsDocument".to_string())),
                 "Intl" => Some(TypeIR::Named("JsIntl".to_string())),
                 "URL" => Some(TypeIR::Named("JsUrl".to_string())),
                 "crypto" => Some(TypeIR::Named("JsCrypto".to_string())),
+                "performance" => Some(TypeIR::Named("JsPerformance".to_string())),
+                "location" => Some(TypeIR::Named("JsLocation".to_string())),
+                "z" => Some(TypeIR::Named("Zod".to_string())),
                 "Infinity" | "NaN" => Some(TypeIR::Number),
                 _ => None,
             })
@@ -8605,6 +9769,14 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                             | "sinh"
                             | "cosh"
                             | "tanh"
+                            | "asinh"
+                            | "acosh"
+                            | "atanh"
+                            | "log1p"
+                            | "expm1"
+                            | "fround"
+                            | "imul"
+                            | "clz32"
                             | "sign"
                             | "atan2"
                             | "hypot"
@@ -8615,7 +9787,10 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                 {
                     return Some(TypeIR::Number);
                 }
-                if name == "Date" && method == "now" {
+                if name == "performance" && method == "now" {
+                    return Some(TypeIR::Number);
+                }
+                if name == "Date" && matches!(method.as_str(), "now" | "parse" | "UTC") {
                     return Some(TypeIR::Number);
                 }
                 if name == "crypto" && method == "randomUUID" {
@@ -8635,8 +9810,16 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                         _ => None,
                     };
                 }
-                if name == "Number" && matches!(method.as_str(), "isNaN" | "isFinite") {
+                if name == "Number"
+                    && matches!(
+                        method.as_str(),
+                        "isNaN" | "isFinite" | "isInteger" | "isSafeInteger"
+                    )
+                {
                     return Some(TypeIR::Bool);
+                }
+                if name == "Number" && matches!(method.as_str(), "parseFloat" | "parseInt") {
+                    return Some(TypeIR::Number);
                 }
                 if name == "localStorage" && method == "getItem" {
                     return Some(TypeIR::Option(Box::new(TypeIR::String)));
@@ -8662,6 +9845,20 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                         "DateTimeFormat" => Some(TypeIR::Named("IntlDateTimeFormat".to_string())),
                         "NumberFormat" => Some(TypeIR::Named("IntlNumberFormat".to_string())),
                         _ => None,
+                    };
+                }
+            }
+            if let Some(TypeIR::Named(ref recv_name)) = infer_expr_type(receiver, ctx, scope) {
+                if matches!(recv_name.as_str(), "Zod" | "ZodCoerce") {
+                    return Some(TypeIR::Named("ZodSchema".to_string()));
+                }
+                if recv_name == "ZodSchema" {
+                    return match method.as_str() {
+                        "safeParse" | "safeParseAsync" => {
+                            Some(TypeIR::Named("ZodSafeParseResult".to_string()))
+                        }
+                        "parse" | "parseAsync" => Some(TypeIR::JsonValue),
+                        _ => Some(TypeIR::Named("ZodSchema".to_string())),
                     };
                 }
             }
@@ -9092,13 +10289,18 @@ pub fn infer_expr_type(expr: &ExprIR, ctx: &CodegenCtx, scope: &Scope) -> Option
                 other => Some(TypeIR::Named(other.to_string())),
             }
         }
-        ExprIR::Call { callee, .. } => {
+        ExprIR::Call { callee, args } => {
             if let ExprIR::Ident(name) = callee.as_ref() {
                 match name.as_str() {
                     "Number" | "parseInt" | "parseFloat" | "requestAnimationFrame" => {
                         Some(TypeIR::Number)
                     }
-                    "String" | "clsx" | "cn" | "twMerge" => Some(TypeIR::String),
+                    "String" | "clsx" | "cn" | "twMerge" | "encodeURIComponent"
+                    | "decodeURIComponent" | "encodeURI" | "decodeURI" | "btoa" | "atob" => {
+                        Some(TypeIR::String)
+                    }
+                    "getComputedStyle" => Some(TypeIR::Named("CSSStyleDeclaration".to_string())),
+                    "structuredClone" => args.first().and_then(|a| infer_expr_type(a, ctx, scope)),
                     "Boolean" => Some(TypeIR::Bool),
                     _ => ctx
                         .helper_sigs
@@ -9142,6 +10344,146 @@ pub fn clone_preamble(free_vars: &[String], scope: &Scope) -> Vec<String> {
             ))
         })
         .collect()
+}
+
+/// Return `true` if `expr` references `this` (or `super`) anywhere inside it.
+pub fn expr_references_this(expr: &ExprIR) -> bool {
+    match expr {
+        ExprIR::Ident(name) => name == "this",
+        ExprIR::SuperCall(args) => args.iter().any(expr_references_this),
+        ExprIR::SuperMember(_) => true,
+        ExprIR::Member { object, .. } => expr_references_this(object),
+        ExprIR::Index { object, index } => {
+            expr_references_this(object) || expr_references_this(index)
+        }
+        ExprIR::Binary { left, right, .. } => {
+            expr_references_this(left) || expr_references_this(right)
+        }
+        ExprIR::Unary { operand, .. } => expr_references_this(operand),
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_references_this(test)
+                || expr_references_this(consequent)
+                || expr_references_this(alternate)
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            expr_references_this(callee) || args.iter().any(expr_references_this)
+        }
+        ExprIR::MethodCall { receiver, args, .. } => {
+            expr_references_this(receiver) || args.iter().any(expr_references_this)
+        }
+        ExprIR::Template(parts) => parts.iter().any(|p| match p {
+            TemplatePart::Literal(_) => false,
+            TemplatePart::Expr(e) => expr_references_this(e),
+        }),
+        ExprIR::ArrayLit(items) => items.iter().any(|i| match i {
+            SpreadItem::Item(e) | SpreadItem::Spread(e) => expr_references_this(e),
+        }),
+        ExprIR::ObjectLit {
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } => {
+            spread.as_deref().is_some_and(expr_references_this)
+                || extra_spreads.iter().any(expr_references_this)
+                || fields.iter().any(|f| expr_references_this(&f.value))
+                || computed_fields
+                    .iter()
+                    .any(|(k, v)| expr_references_this(k) || expr_references_this(v))
+        }
+        ExprIR::ArrowFn { body, .. } => match body {
+            ArrowBody::Expr(e) => expr_references_this(e),
+            ArrowBody::Block(stmts) => stmts_reference_this(stmts),
+        },
+        ExprIR::Assign { target, value, .. } => {
+            expr_references_this(target) || expr_references_this(value)
+        }
+        ExprIR::Await(e) | ExprIR::Spread(e) | ExprIR::Delete(e) => expr_references_this(e),
+        ExprIR::Update { target, .. } => expr_references_this(target),
+        ExprIR::InstanceOf { expr, .. } => expr_references_this(expr),
+        ExprIR::OptionalChain { object, op } => {
+            expr_references_this(object)
+                || match op {
+                    OptionalChainOp::Member(_) => false,
+                    OptionalChainOp::Index(idx) => expr_references_this(idx),
+                    OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                        args.iter().any(expr_references_this)
+                    }
+                }
+        }
+        ExprIR::Fetch {
+            url, headers, body, ..
+        } => {
+            expr_references_this(url)
+                || headers.as_deref().is_some_and(expr_references_this)
+                || body.as_deref().is_some_and(expr_references_this)
+        }
+        _ => false,
+    }
+}
+
+pub fn stmts_reference_this(stmts: &[StmtIR]) -> bool {
+    stmts.iter().any(|s| match s {
+        StmtIR::Let { init, .. } => expr_references_this(init),
+        StmtIR::Assign { target, value, .. } => {
+            expr_references_this(target) || expr_references_this(value)
+        }
+        StmtIR::Expr(e) | StmtIR::Throw(e) => expr_references_this(e),
+        StmtIR::Return(opt) => opt.as_ref().is_some_and(expr_references_this),
+        StmtIR::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            expr_references_this(test)
+                || stmts_reference_this(consequent)
+                || alternate.as_deref().is_some_and(stmts_reference_this)
+        }
+        StmtIR::ForOf { iterable, body, .. } => {
+            expr_references_this(iterable) || stmts_reference_this(body)
+        }
+        StmtIR::While { test, body } => expr_references_this(test) || stmts_reference_this(body),
+        StmtIR::Switch {
+            discriminant,
+            cases,
+        } => {
+            expr_references_this(discriminant)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_references_this)
+                        || stmts_reference_this(&c.body)
+                })
+        }
+        StmtIR::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            stmts_reference_this(try_body)
+                || stmts_reference_this(catch_body)
+                || stmts_reference_this(finally_body)
+        }
+        StmtIR::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_deref()
+                .is_some_and(|s| stmts_reference_this(std::slice::from_ref(s)))
+                || test.as_ref().is_some_and(expr_references_this)
+                || update
+                    .as_deref()
+                    .is_some_and(|s| stmts_reference_this(std::slice::from_ref(s)))
+                || stmts_reference_this(body)
+        }
+        StmtIR::Break | StmtIR::Continue | StmtIR::PreventDefault | StmtIR::NativeRust(_) => false,
+    })
 }
 
 /// Collect deterministic sorted Rust names of free variables referenced inside `expr`.

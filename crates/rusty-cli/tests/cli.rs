@@ -1121,3 +1121,252 @@ export default function App() {
         String::from_utf8_lossy(&cargo_check.stderr)
     );
 }
+
+#[test]
+fn zod_schemas_and_js_globals_port_and_compile() {
+    let app_dir = TempDir::new("zod_app");
+    let out_dir = TempDir::new("zod_out");
+    fs::create_dir_all(app_dir.path().join("src")).expect("mkdir src");
+
+    fs::write(
+        app_dir.path().join("package.json"),
+        r#"{ "name": "zod-demo" }"#,
+    )
+    .expect("write package.json");
+
+    fs::write(
+        app_dir.path().join("src/schema.ts"),
+        r#"
+import { z } from "zod";
+
+export const UserSchema = z.object({
+  name: z.string().trim().min(1).max(60),
+  age: z.coerce.number().int().min(0).default(18),
+  role: z.enum(["admin", "user"]).default("user"),
+  tags: z.array(z.string()).max(10).optional(),
+  kind: z.union([z.literal("a"), z.literal("b")]).default("a"),
+});
+
+export type User = z.infer<typeof UserSchema>;
+
+export function validateUser(input: unknown): User {
+  const res = UserSchema.safeParse(input);
+  if (res.success) {
+    return res.data;
+  }
+  return UserSchema.parse(input);
+}
+
+export function checkSchema<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const ts = Date.parse("2026-01-01T00:00:00Z");
+  const ok = Number.isInteger(ts);
+  const _w = globalThis;
+  const _shape: Record<string, z.ZodTypeAny> = UserSchema.shape;
+  return ok ? schema.parse(raw) : schema.parse(raw);
+}
+"#,
+    )
+    .expect("write schema.ts");
+
+    fs::write(
+        app_dir.path().join("src/App.tsx"),
+        r#"
+import React from "react";
+import { validateUser } from "./schema";
+
+export default function App() {
+  const _u = validateUser({ name: "  Ada  " });
+  return <div>ok</div>;
+}
+"#,
+    )
+    .expect("write App.tsx");
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let runtime_path = workspace_root.join("crates/rusty-runtime");
+
+    let port = rusty_bin()
+        .args(["port"])
+        .arg(app_dir.path())
+        .arg("-o")
+        .arg(out_dir.path())
+        .arg("--runtime-path")
+        .arg(&runtime_path)
+        .output()
+        .expect("run rusty port");
+    assert!(
+        port.status.success(),
+        "port failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&port.stdout),
+        String::from_utf8_lossy(&port.stderr)
+    );
+
+    let schema_rs =
+        fs::read_to_string(out_dir.path().join("src/modules/schema.rs")).expect("read schema.rs");
+    assert!(
+        schema_rs.contains("pub fn const_user_schema() -> ZodSchema"),
+        "expected ZodSchema return type:\n{schema_rs}"
+    );
+    assert!(
+        schema_rs.contains("js_zod().object(HashMap::from(["),
+        "expected live HashMap shape in z.object:\n{schema_rs}"
+    );
+    assert!(
+        schema_rs.contains("js_zod().string().trim().min((1.0_f64) as f64).max((60.0_f64) as f64)"),
+        "expected ZodSchema .trim().min().max() chain:\n{schema_rs}"
+    );
+    assert!(
+        schema_rs.contains("pub type User = serde_json::Value;"),
+        "expected z.infer to map to serde_json::Value:\n{schema_rs}"
+    );
+    assert!(
+        schema_rs.contains(
+            "pub fn check_schema(schema: ZodSchema, raw: serde_json::Value) -> serde_json::Value"
+        ),
+        "expected z.ZodType<T> -> ZodSchema and erased <T>:\n{schema_rs}"
+    );
+
+    let target_dir = workspace_root.join("target");
+    let cargo_check = Command::new("cargo")
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(out_dir.path().join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("run cargo check on generated zod crate");
+    assert!(
+        cargo_check.status.success(),
+        "generated zod crate failed cargo check:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cargo_check.stdout),
+        String::from_utf8_lossy(&cargo_check.stderr)
+    );
+}
+
+#[test]
+fn browser_globals_math_promise_and_generic_class_ctor_this_compile() {
+    let app_dir = TempDir::new("globals_app");
+    let out_dir = TempDir::new("globals_out");
+    fs::create_dir_all(app_dir.path().join("src")).expect("mkdir src");
+
+    fs::write(
+        app_dir.path().join("package.json"),
+        r#"{ "name": "globals-demo" }"#,
+    )
+    .expect("write package.json");
+
+    fs::write(
+        app_dir.path().join("src/engine.ts"),
+        r#"
+export class BudgetCache<T> {
+  private items: T[] = [];
+  private observer = new ResizeObserver(() => this.refresh());
+  private ready = false;
+
+  constructor(initial: T) {
+    this.items = [initial];
+    this.ready = true;
+  }
+
+  refresh(): void {
+    const _t = performance.now();
+    this.ready = _t >= 0;
+  }
+
+  add(item: T): number {
+    const copy = structuredClone(item);
+    this.items.push(copy);
+    return this.items.length;
+  }
+}
+
+export async function runGlobals(): Promise<number> {
+  const t0 = performance.now();
+  performance.mark("step");
+  const q = encodeURIComponent(location.search);
+  const back = decodeURIComponent(q);
+  const b64 = btoa(back);
+  const _plain = atob(b64);
+  queueMicrotask(() => {});
+  const _style = getComputedStyle(document.createElement("div"));
+
+  const m = Math.imul(7, 6) + Math.fround(1.5) + Math.log1p(1) + Math.expm1(0) + Math.atanh(0) + Math.SQRT1_2;
+  const results = await Promise.all([Promise.resolve(1), Promise.resolve(2)]);
+  const _settled = await Promise.allSettled([1, 2]);
+  const _first = await Promise.race([3, 4]);
+  return t0 + m + results.length;
+}
+"#,
+    )
+    .expect("write engine.ts");
+
+    fs::write(
+        app_dir.path().join("src/App.tsx"),
+        r#"
+import React from "react";
+import { BudgetCache } from "./engine";
+
+export default function App() {
+  const _cache = new BudgetCache("seed");
+  return <div>ok</div>;
+}
+"#,
+    )
+    .expect("write App.tsx");
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let runtime_path = workspace_root.join("crates/rusty-runtime");
+
+    let port = rusty_bin()
+        .args(["port"])
+        .arg(app_dir.path())
+        .arg("-o")
+        .arg(out_dir.path())
+        .arg("--runtime-path")
+        .arg(&runtime_path)
+        .output()
+        .expect("run rusty port");
+    assert!(
+        port.status.success(),
+        "port failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&port.stdout),
+        String::from_utf8_lossy(&port.stderr)
+    );
+
+    let engine_rs =
+        fs::read_to_string(out_dir.path().join("src/modules/engine.rs")).expect("read engine.rs");
+    assert!(
+        !engine_rs.contains("self.clone()"),
+        "constructor must not emit self.clone():\n{engine_rs}"
+    );
+    assert!(
+        engine_rs.contains("js_performance().now()"),
+        "expected performance.now():\n{engine_rs}"
+    );
+    assert!(
+        engine_rs.contains("js_encode_uri_component("),
+        "expected encodeURIComponent:\n{engine_rs}"
+    );
+    assert!(
+        engine_rs.contains("js_promise_all("),
+        "expected Promise.all:\n{engine_rs}"
+    );
+
+    let target_dir = workspace_root.join("target");
+    let cargo_check = Command::new("cargo")
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(out_dir.path().join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("run cargo check on generated globals crate");
+    assert!(
+        cargo_check.status.success(),
+        "generated globals crate failed cargo check:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cargo_check.stdout),
+        String::from_utf8_lossy(&cargo_check.stderr)
+    );
+}

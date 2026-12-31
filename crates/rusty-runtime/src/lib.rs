@@ -13,8 +13,11 @@ pub mod storage;
 pub mod style_helpers;
 pub mod svg;
 pub mod timers;
+pub mod tsl;
 pub mod vdom;
 pub mod webgpu;
+pub mod zod;
+pub mod zustand;
 
 use anyhow::Result;
 use rusty_style::CssStylesheet;
@@ -83,13 +86,18 @@ pub mod prelude {
         Float32Array, FontFace, FontFaceSet, GainNode, HTMLAudioElement, HTMLCanvasElement,
         HTMLElement, HTMLImageElement, HTMLInputElement, ImageData, IntlDateTimeFormat,
         IntlNumberFormat, JsCrypto, JsDate, JsDocument, JsEventTarget, JsImportMeta, JsIntl,
-        JsNavigator, JsPromiseStub, JsRegExp, JsSet, JsUrl, JsWindow, JsWorker, KeyboardEvent,
-        MediaDevices, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack, Path2D,
-        ResizeObserver, ScriptProcessorNode, TextDecoder, TextEncoder, TextMetrics,
-        URLSearchParams, Uint8Array, cancel_animation_frame, js_array_filled, js_array_len,
-        js_char_code_at, js_crypto, js_delete_json_key, js_document, js_import_meta, js_intl,
-        js_navigator, js_number_to_radix, js_url, js_value_truthy, js_window,
-        request_animation_frame,
+        JsLocation, JsNavigator, JsPerformance, JsPromiseStub, JsRegExp, JsSet, JsUrl, JsWindow,
+        JsWorker, KeyboardEvent, MediaDevices, MediaQueryList, MediaStream,
+        MediaStreamAudioSourceNode, MediaStreamTrack, Path2D, ResizeObserver, ScriptProcessorNode,
+        TextDecoder, TextEncoder, TextMetrics, ThreeNamespace, URLSearchParams, Uint8Array,
+        add_event_listener, cancel_animation_frame, create_portal, js_array_filled, js_array_len,
+        js_atob, js_btoa, js_char_code_at, js_crypto, js_decode_uri, js_decode_uri_component,
+        js_delete_json_key, js_document, js_encode_uri, js_encode_uri_component,
+        js_get_computed_style, js_import_meta, js_intl, js_lazy, js_location, js_navigator,
+        js_number_to_radix, js_performance, js_promise_all, js_promise_all_settled,
+        js_promise_race, js_queue_microtask, js_require, js_three, js_url, js_value_truthy,
+        js_window, match_media, remove_event_listener, request_animation_frame,
+        use_sync_external_store, use_sync_external_store_3,
     };
     pub use crate::router::{
         Location, NavigateFn, Params, SearchParams, match_route, match_route_prefix,
@@ -99,6 +107,16 @@ pub mod prelude {
         style_from_classes, style_from_classes_with_id, unsupported_browser_api,
     };
     pub use crate::timers::{clear_timer, math_random, now_ms, set_interval, set_timeout};
+    pub use crate::tsl::{
+        ShaderNodeObject, Texture3DNode, TextureNode, TslNode, UniformNode, abs, attribute, break_,
+        ceil, clamp, color_space_to_working, continue_, cos, exp, float, floor, fn_, if_, int, log,
+        loop_, max, min, mix, node_object, pow, select, sin, smoothstep, sqrt, step, texture,
+        texture3_d, tsl_bool, tsl_position_local, tsl_texture, tsl_texture_1, tsl_texture_2,
+        tsl_texture_3, tsl_texture3d, tsl_texture3d_1, tsl_texture3d_2, tsl_texture3d_3, tsl_vec2,
+        tsl_vec2_1, tsl_vec2_2, tsl_vec3, tsl_vec3_1, tsl_vec3_2, tsl_vec3_3, tsl_vec4, tsl_vec4_1,
+        tsl_vec4_2, tsl_vec4_3, tsl_vec4_4, uint, uniform, vec2, vec3, vec4,
+        working_to_color_space,
+    };
     pub use crate::vdom::{
         ElementBuilder, RouteEntry, VNode, canvas_3d, el, empty, escape_hatch, fragment,
         index_route, link, nav_link, navigate, outlet, route, route_with_children, router, routes,
@@ -111,6 +129,15 @@ pub mod prelude {
         GPUQuerySet, GPUQueue, GPURenderBundle, GPURenderBundleEncoder, GPURenderPassEncoder,
         GPURenderPipeline, GPUSampler, GPUShaderModule, GPUShaderStage, GPUTexture,
         GPUTextureUsage, GPUTextureView, js_gpu,
+    };
+    pub use crate::zod::{
+        Zod, ZodArray, ZodBoolean, ZodCoerce, ZodEnum, ZodError, ZodIssue, ZodIssueCode, ZodNumber,
+        ZodObject, ZodRawShape, ZodSafeParseResult, ZodSchema, ZodString, ZodType, ZodTypeAny,
+        js_zod,
+    };
+    pub use crate::zustand::{
+        ZustandGet, ZustandSet, ZustandStore, create, use_shallow, zustand_create_0,
+        zustand_create_1, zustand_create_2,
     };
     pub use crate::{AppConfig, launch_app};
     pub use rusty_style::{

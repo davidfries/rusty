@@ -1,13 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusty_ir::{
-    AppIR, ClassDefIR, ComponentIR, ExprIR, FieldDef, LocalBindingIR, SpreadItem, TypeDef, TypeIR,
-    sanitize_rust_ident, to_pascal_case,
+    AppIR, ArrowBody, AttrValue, ClassDefIR, ComponentIR, ExprIR, FieldDef, GeometryIR, HookIR,
+    LocalBindingIR, MaterialIR, OptionalChainOp, ParamIR, RouteNode, SceneNodeIR, SpreadItem,
+    StmtIR, TemplatePart, TypeDef, TypeIR, Vec3IR, ViewNodeIR, sanitize_rust_ident, to_pascal_case,
 };
 
 use crate::emit_expr::{
     BindingInfo, CodegenCtx, ComponentSig, Scope, VarKind, emit_args_with_sig, emit_expr,
-    emit_expr_owned, emit_new, emit_stmts, find_reassigned_locals,
+    emit_expr_owned, emit_new, emit_stmts, expr_references_this, find_reassigned_locals,
 };
 use crate::util::{const_fn_name, escape_rust_string, type_ident, var_ident};
 
@@ -26,7 +27,157 @@ pub(crate) fn is_dom_event_type_name(name: &str) -> bool {
             | "PointerEvent"
             | "UIEvent"
             | "Event"
+            | "DragEvent"
+            | "WheelEvent"
+            | "TouchEvent"
+            | "MessageEvent"
+            | "ErrorEvent"
+            | "CloseEvent"
+            | "CustomEvent"
+            | "AnimationEvent"
+            | "TransitionEvent"
+            | "ClipboardEvent"
+            | "SubmitEvent"
+            | "CompositionEvent"
+            | "ProgressEvent"
+            | "StorageEvent"
+            | "HashChangeEvent"
+            | "PopStateEvent"
+            | "PromiseRejectionEvent"
+            | "MediaQueryListEvent"
+            | "BeforeUnloadEvent"
+            | "PageTransitionEvent"
     )
+}
+
+/// Compute `(struct_name, rust_field_name)` pairs that must be heap-allocated via `Box`
+/// to break recursive direct-value struct cycles (E0072).
+pub(crate) fn compute_boxed_recursive_fields(
+    types: &[TypeDef],
+    inlines: &BTreeMap<String, Vec<FieldDef>>,
+) -> HashSet<(String, String)> {
+    let mut alias_map: HashMap<String, &TypeIR> = HashMap::new();
+    for td in types {
+        if let TypeDef::Alias { name, target, .. } = td {
+            alias_map.insert(name.clone(), target);
+            alias_map.insert(type_ident(name), target);
+        }
+    }
+
+    let mut struct_names: HashSet<String> = HashSet::new();
+    for td in types {
+        if let TypeDef::Struct { name, .. } = td {
+            struct_names.insert(type_ident(name));
+        }
+    }
+    for name in inlines.keys() {
+        struct_names.insert(name.clone());
+    }
+
+    fn extract_direct_struct_deps(
+        ty: &TypeIR,
+        alias_map: &HashMap<String, &TypeIR>,
+        seen_aliases: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        match ty {
+            TypeIR::Option(inner) => {
+                extract_direct_struct_deps(inner, alias_map, seen_aliases, out)
+            }
+            TypeIR::Tuple(elems) => {
+                for e in elems {
+                    extract_direct_struct_deps(e, alias_map, seen_aliases, out);
+                }
+            }
+            TypeIR::InlineStruct(fields) => {
+                out.push(inline_struct_name(fields));
+            }
+            TypeIR::Named(n) => {
+                let tid = type_ident(n);
+                if let Some(target) = alias_map.get(n).or_else(|| alias_map.get(&tid)) {
+                    if seen_aliases.insert(tid) {
+                        extract_direct_struct_deps(target, alias_map, seen_aliases, out);
+                    }
+                } else {
+                    out.push(tid);
+                }
+            }
+            // Heap-allocated containers and non-struct primitives break value-size cycles.
+            TypeIR::Array(_)
+            | TypeIR::Map(_, _)
+            | TypeIR::Callback { .. }
+            | TypeIR::String
+            | TypeIR::Number
+            | TypeIR::Bool
+            | TypeIR::Void
+            | TypeIR::Null
+            | TypeIR::JsonValue
+            | TypeIR::Any => {}
+        }
+    }
+
+    let mut graph: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut add_struct = |struct_name: String, fields: &[FieldDef]| {
+        let edges = graph.entry(struct_name).or_default();
+        for f in fields {
+            let rust_name = if f.rust_name.is_empty() {
+                var_ident(&f.name)
+            } else {
+                sanitize_rust_ident(&f.rust_name)
+            };
+            let mut deps = Vec::new();
+            let mut seen_aliases = HashSet::new();
+            extract_direct_struct_deps(&f.ty, &alias_map, &mut seen_aliases, &mut deps);
+            for dep in deps {
+                if struct_names.contains(&dep) {
+                    edges.push((rust_name.clone(), dep));
+                }
+            }
+        }
+    };
+
+    for td in types {
+        if let TypeDef::Struct { name, fields, .. } = td {
+            add_struct(type_ident(name), fields);
+        }
+    }
+    for (name, fields) in inlines {
+        add_struct(name.clone(), fields);
+    }
+
+    fn dfs(
+        node: &str,
+        graph: &BTreeMap<String, Vec<(String, String)>>,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+        boxed: &mut HashSet<(String, String)>,
+    ) {
+        if visited.contains(node) {
+            return;
+        }
+        visiting.insert(node.to_string());
+        if let Some(edges) = graph.get(node) {
+            for (field_rust_name, target) in edges {
+                if visiting.contains(target) {
+                    boxed.insert((node.to_string(), field_rust_name.clone()));
+                } else if !visited.contains(target) {
+                    dfs(target, graph, visiting, visited, boxed);
+                }
+            }
+        }
+        visiting.remove(node);
+        visited.insert(node.to_string());
+    }
+
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut boxed = HashSet::new();
+    for node in graph.keys() {
+        if !visited.contains(node) {
+            dfs(node, &graph, &mut visiting, &mut visited, &mut boxed);
+        }
+    }
+    boxed
 }
 
 /// Compute a deterministic, collision-free Rust struct name for an inline TypeScript object type.
@@ -52,167 +203,731 @@ pub fn inline_struct_name(fields: &[FieldDef]) -> String {
     format!("{name}H{:04x}", (hash & 0xffff) as u16)
 }
 
+/// Collect inline object structs reachable from a single [`TypeIR`].
+pub(crate) fn collect_inline_structs_from_type(
+    ty: &TypeIR,
+    out: &mut BTreeMap<String, Vec<FieldDef>>,
+) {
+    visit_type_for_inlines(ty, out);
+}
+
+fn visit_type_for_inlines(ty: &TypeIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    match ty {
+        TypeIR::Array(inner) | TypeIR::Option(inner) => visit_type_for_inlines(inner, out),
+        TypeIR::Tuple(elems) => {
+            for e in elems {
+                visit_type_for_inlines(e, out);
+            }
+        }
+        TypeIR::Map(k, v) => {
+            visit_type_for_inlines(k, out);
+            visit_type_for_inlines(v, out);
+        }
+        TypeIR::Callback { params, ret } => {
+            for p in params {
+                visit_type_for_inlines(p, out);
+            }
+            visit_type_for_inlines(ret, out);
+        }
+        TypeIR::InlineStruct(fields) => {
+            for f in fields {
+                visit_type_for_inlines(&f.ty, out);
+            }
+            let name = inline_struct_name(fields);
+            out.entry(name).or_insert_with(|| fields.clone());
+        }
+        _ => {}
+    }
+}
+
+fn visit_param_for_inlines(p: &ParamIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    if let Some(t) = &p.ty {
+        visit_type_for_inlines(t, out);
+    }
+    if let Some(d) = &p.default_value {
+        visit_expr_for_inlines(d, out);
+    }
+}
+
+fn visit_stmt_for_inlines(stmt: &StmtIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    match stmt {
+        StmtIR::Let { ty, init, .. } => {
+            if let Some(t) = ty {
+                visit_type_for_inlines(t, out);
+            }
+            visit_expr_for_inlines(init, out);
+        }
+        StmtIR::Assign { target, value, .. } => {
+            visit_expr_for_inlines(target, out);
+            visit_expr_for_inlines(value, out);
+        }
+        StmtIR::Expr(e) | StmtIR::Throw(e) => visit_expr_for_inlines(e, out),
+        StmtIR::Return(Some(e)) => visit_expr_for_inlines(e, out),
+        StmtIR::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            visit_expr_for_inlines(test, out);
+            for s in consequent {
+                visit_stmt_for_inlines(s, out);
+            }
+            if let Some(alt) = alternate {
+                for s in alt {
+                    visit_stmt_for_inlines(s, out);
+                }
+            }
+        }
+        StmtIR::While { test, body } => {
+            visit_expr_for_inlines(test, out);
+            for s in body {
+                visit_stmt_for_inlines(s, out);
+            }
+        }
+        StmtIR::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(i) = init {
+                visit_stmt_for_inlines(i, out);
+            }
+            if let Some(t) = test {
+                visit_expr_for_inlines(t, out);
+            }
+            if let Some(u) = update {
+                visit_stmt_for_inlines(u, out);
+            }
+            for s in body {
+                visit_stmt_for_inlines(s, out);
+            }
+        }
+        StmtIR::ForOf { iterable, body, .. } => {
+            visit_expr_for_inlines(iterable, out);
+            for s in body {
+                visit_stmt_for_inlines(s, out);
+            }
+        }
+        StmtIR::Switch {
+            discriminant,
+            cases,
+        } => {
+            visit_expr_for_inlines(discriminant, out);
+            for c in cases {
+                if let Some(t) = &c.test {
+                    visit_expr_for_inlines(t, out);
+                }
+                for s in &c.body {
+                    visit_stmt_for_inlines(s, out);
+                }
+            }
+        }
+        StmtIR::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            for s in try_body {
+                visit_stmt_for_inlines(s, out);
+            }
+            for s in catch_body {
+                visit_stmt_for_inlines(s, out);
+            }
+            for s in finally_body {
+                visit_stmt_for_inlines(s, out);
+            }
+        }
+        StmtIR::Return(None)
+        | StmtIR::Break
+        | StmtIR::Continue
+        | StmtIR::PreventDefault
+        | StmtIR::NativeRust(_) => {}
+    }
+}
+
+fn visit_expr_for_inlines(expr: &ExprIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    match expr {
+        ExprIR::Member { object, .. }
+        | ExprIR::Unary {
+            operand: object, ..
+        }
+        | ExprIR::Spread(object)
+        | ExprIR::InstanceOf { expr: object, .. }
+        | ExprIR::Await(object)
+        | ExprIR::Delete(object)
+        | ExprIR::Update { target: object, .. } => visit_expr_for_inlines(object, out),
+        ExprIR::Index { object, index } => {
+            visit_expr_for_inlines(object, out);
+            visit_expr_for_inlines(index, out);
+        }
+        ExprIR::Binary { left, right, .. } => {
+            visit_expr_for_inlines(left, out);
+            visit_expr_for_inlines(right, out);
+        }
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            visit_expr_for_inlines(test, out);
+            visit_expr_for_inlines(consequent, out);
+            visit_expr_for_inlines(alternate, out);
+        }
+        ExprIR::Template(parts) => {
+            for p in parts {
+                if let TemplatePart::Expr(e) = p {
+                    visit_expr_for_inlines(e, out);
+                }
+            }
+        }
+        ExprIR::ArrayLit(items) => {
+            for item in items {
+                match item {
+                    SpreadItem::Item(e) | SpreadItem::Spread(e) => visit_expr_for_inlines(e, out),
+                }
+            }
+        }
+        ExprIR::ObjectLit {
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+            ..
+        } => {
+            if let Some(s) = spread {
+                visit_expr_for_inlines(s, out);
+            }
+            for s in extra_spreads {
+                visit_expr_for_inlines(s, out);
+            }
+            for f in fields {
+                visit_expr_for_inlines(&f.value, out);
+            }
+            for (k, v) in computed_fields {
+                visit_expr_for_inlines(k, out);
+                visit_expr_for_inlines(v, out);
+            }
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            visit_expr_for_inlines(callee, out);
+            for a in args {
+                visit_expr_for_inlines(a, out);
+            }
+        }
+        ExprIR::MethodCall { receiver, args, .. } => {
+            visit_expr_for_inlines(receiver, out);
+            for a in args {
+                visit_expr_for_inlines(a, out);
+            }
+        }
+        ExprIR::ArrowFn { params, body, .. } => {
+            for p in params {
+                visit_param_for_inlines(p, out);
+            }
+            match body {
+                ArrowBody::Expr(e) => visit_expr_for_inlines(e, out),
+                ArrowBody::Block(stmts) => {
+                    for s in stmts {
+                        visit_stmt_for_inlines(s, out);
+                    }
+                }
+            }
+        }
+        ExprIR::Fetch {
+            url, headers, body, ..
+        } => {
+            visit_expr_for_inlines(url, out);
+            if let Some(h) = headers {
+                visit_expr_for_inlines(h, out);
+            }
+            if let Some(b) = body {
+                visit_expr_for_inlines(b, out);
+            }
+        }
+        ExprIR::OptionalChain { object, op } => {
+            visit_expr_for_inlines(object, out);
+            match op {
+                OptionalChainOp::Member(_) => {}
+                OptionalChainOp::Index(idx) => visit_expr_for_inlines(idx, out),
+                OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                    for a in args {
+                        visit_expr_for_inlines(a, out);
+                    }
+                }
+            }
+        }
+        ExprIR::Jsx(view) => visit_view_for_inlines(view, out),
+        ExprIR::Assign { target, value, .. } => {
+            visit_expr_for_inlines(target, out);
+            visit_expr_for_inlines(value, out);
+        }
+        ExprIR::SuperCall(args) => {
+            for a in args {
+                visit_expr_for_inlines(a, out);
+            }
+        }
+        ExprIR::StringLit(_)
+        | ExprIR::NumberLit(_)
+        | ExprIR::BoolLit(_)
+        | ExprIR::NullLit
+        | ExprIR::Ident(_)
+        | ExprIR::EventTargetValue
+        | ExprIR::EventTargetChecked
+        | ExprIR::EventKey
+        | ExprIR::StopPropagation
+        | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
+        | ExprIR::Unsupported { .. } => {}
+    }
+}
+
+fn visit_hook_for_inlines(hook: &HookIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    match hook {
+        HookIR::UseState {
+            value_type,
+            initial,
+            ..
+        }
+        | HookIR::UseRef {
+            value_type,
+            initial,
+            ..
+        } => {
+            visit_type_for_inlines(value_type, out);
+            visit_expr_for_inlines(initial, out);
+        }
+        HookIR::UseEffect { body, deps, .. } | HookIR::UseLayoutEffect { body, deps, .. } => {
+            for s in body {
+                visit_stmt_for_inlines(s, out);
+            }
+            if let Some(ds) = deps {
+                for d in ds {
+                    visit_expr_for_inlines(d, out);
+                }
+            }
+        }
+        HookIR::UseMemo {
+            value_type,
+            body,
+            deps,
+            ..
+        } => {
+            visit_type_for_inlines(value_type, out);
+            match body {
+                ArrowBody::Expr(e) => visit_expr_for_inlines(e, out),
+                ArrowBody::Block(stmts) => {
+                    for s in stmts {
+                        visit_stmt_for_inlines(s, out);
+                    }
+                }
+            }
+            for d in deps {
+                visit_expr_for_inlines(d, out);
+            }
+        }
+        HookIR::UseCallback {
+            params, body, deps, ..
+        } => {
+            for p in params {
+                visit_param_for_inlines(p, out);
+            }
+            for s in body {
+                visit_stmt_for_inlines(s, out);
+            }
+            for d in deps {
+                visit_expr_for_inlines(d, out);
+            }
+        }
+        HookIR::UseFrame { body, .. } => {
+            for s in body {
+                visit_stmt_for_inlines(s, out);
+            }
+        }
+        HookIR::UseReducer {
+            reducer,
+            initial,
+            state_type,
+            action_type,
+            ..
+        } => {
+            visit_expr_for_inlines(reducer, out);
+            visit_expr_for_inlines(initial, out);
+            visit_type_for_inlines(state_type, out);
+            visit_type_for_inlines(action_type, out);
+        }
+        HookIR::UseContext { value_type, .. } => visit_type_for_inlines(value_type, out),
+        HookIR::UseDeferredValue {
+            value, value_type, ..
+        } => {
+            visit_expr_for_inlines(value, out);
+            visit_type_for_inlines(value_type, out);
+        }
+        HookIR::UseNavigate { .. }
+        | HookIR::UseParams { .. }
+        | HookIR::UseLocation { .. }
+        | HookIR::UseId { .. }
+        | HookIR::UseSearchParams { .. }
+        | HookIR::UseTransition { .. } => {}
+    }
+}
+
+fn visit_vec3_for_inlines(v: &Vec3IR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    visit_expr_for_inlines(&v.x, out);
+    visit_expr_for_inlines(&v.y, out);
+    visit_expr_for_inlines(&v.z, out);
+}
+
+fn visit_scene_node_for_inlines(node: &SceneNodeIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    match node {
+        SceneNodeIR::AmbientLight { color, intensity } => {
+            if let Some(c) = color {
+                visit_expr_for_inlines(c, out);
+            }
+            if let Some(i) = intensity {
+                visit_expr_for_inlines(i, out);
+            }
+        }
+        SceneNodeIR::DirectionalLight {
+            color,
+            intensity,
+            position,
+        }
+        | SceneNodeIR::PointLight {
+            color,
+            intensity,
+            position,
+        } => {
+            if let Some(c) = color {
+                visit_expr_for_inlines(c, out);
+            }
+            if let Some(i) = intensity {
+                visit_expr_for_inlines(i, out);
+            }
+            if let Some(p) = position {
+                visit_vec3_for_inlines(p, out);
+            }
+        }
+        SceneNodeIR::Mesh {
+            geometry,
+            material,
+            position,
+            rotation,
+            scale,
+            spin,
+        } => {
+            match geometry {
+                GeometryIR::Box { args }
+                | GeometryIR::Sphere { args }
+                | GeometryIR::Plane { args }
+                | GeometryIR::Torus { args }
+                | GeometryIR::Cylinder { args } => {
+                    for a in args {
+                        visit_expr_for_inlines(a, out);
+                    }
+                }
+            }
+            match material {
+                MaterialIR::Standard {
+                    color,
+                    roughness,
+                    metalness,
+                    wireframe,
+                } => {
+                    for e in [color, roughness, metalness, wireframe]
+                        .into_iter()
+                        .flatten()
+                    {
+                        visit_expr_for_inlines(e, out);
+                    }
+                }
+                MaterialIR::Basic { color, wireframe } => {
+                    for e in [color, wireframe].into_iter().flatten() {
+                        visit_expr_for_inlines(e, out);
+                    }
+                }
+                MaterialIR::Shader { wgsl, uniforms } => {
+                    visit_expr_for_inlines(wgsl, out);
+                    for (_, u) in uniforms {
+                        visit_expr_for_inlines(u, out);
+                    }
+                }
+            }
+            for v in [position, rotation, scale, spin].into_iter().flatten() {
+                visit_vec3_for_inlines(v, out);
+            }
+        }
+        SceneNodeIR::Group {
+            position,
+            rotation,
+            scale,
+            children,
+        } => {
+            for v in [position, rotation, scale].into_iter().flatten() {
+                visit_vec3_for_inlines(v, out);
+            }
+            for c in children {
+                visit_scene_node_for_inlines(c, out);
+            }
+        }
+    }
+}
+
+fn visit_route_for_inlines(route: &RouteNode, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    visit_view_for_inlines(&route.element, out);
+    for child in &route.children {
+        visit_route_for_inlines(child, out);
+    }
+}
+
+fn visit_view_for_inlines(view: &ViewNodeIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
+    match view {
+        ViewNodeIR::Element(el) => {
+            if let Some(dc) = &el.dynamic_class {
+                visit_expr_for_inlines(dc, out);
+            }
+            for (_, v) in &el.dynamic_style {
+                visit_expr_for_inlines(v, out);
+            }
+            if let Some(k) = &el.key {
+                visit_expr_for_inlines(k, out);
+            }
+            for (_, attr) in &el.attrs {
+                if let AttrValue::Dynamic(e) = attr {
+                    visit_expr_for_inlines(e, out);
+                }
+            }
+            for ev in &el.events {
+                visit_expr_for_inlines(&ev.handler, out);
+            }
+            for child in &el.children {
+                visit_view_for_inlines(child, out);
+            }
+        }
+        ViewNodeIR::ExprText(e) => visit_expr_for_inlines(e, out),
+        ViewNodeIR::ComponentCall {
+            props,
+            children,
+            key,
+            ..
+        } => {
+            for (_, e) in props {
+                visit_expr_for_inlines(e, out);
+            }
+            if let Some(k) = key {
+                visit_expr_for_inlines(k, out);
+            }
+            for child in children {
+                visit_view_for_inlines(child, out);
+            }
+        }
+        ViewNodeIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            visit_expr_for_inlines(test, out);
+            visit_view_for_inlines(consequent, out);
+            if let Some(alt) = alternate {
+                visit_view_for_inlines(alt, out);
+            }
+        }
+        ViewNodeIR::List {
+            iterable,
+            key_expr,
+            item_stmts,
+            item_view,
+            ..
+        } => {
+            visit_expr_for_inlines(iterable, out);
+            if let Some(k) = key_expr {
+                visit_expr_for_inlines(k, out);
+            }
+            for s in item_stmts {
+                visit_stmt_for_inlines(s, out);
+            }
+            visit_view_for_inlines(item_view, out);
+        }
+        ViewNodeIR::Block { stmts, view } => {
+            for s in stmts {
+                visit_stmt_for_inlines(s, out);
+            }
+            visit_view_for_inlines(view, out);
+        }
+        ViewNodeIR::Fragment(children) | ViewNodeIR::Router { children } => {
+            for child in children {
+                visit_view_for_inlines(child, out);
+            }
+        }
+        ViewNodeIR::Routes { routes } => {
+            for r in routes {
+                visit_route_for_inlines(r, out);
+            }
+        }
+        ViewNodeIR::Link {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        }
+        | ViewNodeIR::NavLink {
+            to,
+            dynamic_class,
+            dynamic_style,
+            children,
+            ..
+        } => {
+            visit_expr_for_inlines(to, out);
+            if let Some(dc) = dynamic_class {
+                visit_expr_for_inlines(dc, out);
+            }
+            for (_, v) in dynamic_style {
+                visit_expr_for_inlines(v, out);
+            }
+            for child in children {
+                visit_view_for_inlines(child, out);
+            }
+        }
+        ViewNodeIR::ContextProvider {
+            value, children, ..
+        } => {
+            visit_expr_for_inlines(value, out);
+            for child in children {
+                visit_view_for_inlines(child, out);
+            }
+        }
+        ViewNodeIR::Navigate { to, .. } => visit_expr_for_inlines(to, out),
+        ViewNodeIR::Canvas3D(c) => {
+            if let Some(dc) = &c.dynamic_class {
+                visit_expr_for_inlines(dc, out);
+            }
+            for (_, v) in &c.dynamic_style {
+                visit_expr_for_inlines(v, out);
+            }
+            if let Some(fov) = &c.camera.fov {
+                visit_expr_for_inlines(fov, out);
+            }
+            if let Some(p) = &c.camera.position {
+                visit_vec3_for_inlines(p, out);
+            }
+            if let Some(t) = &c.camera.target {
+                visit_vec3_for_inlines(t, out);
+            }
+            for child in &c.children {
+                visit_scene_node_for_inlines(child, out);
+            }
+        }
+        ViewNodeIR::WgslCanvas(w) => {
+            if let Some(dc) = &w.dynamic_class {
+                visit_expr_for_inlines(dc, out);
+            }
+            for (_, v) in &w.dynamic_style {
+                visit_expr_for_inlines(v, out);
+            }
+            visit_expr_for_inlines(&w.wgsl, out);
+            for (_, u) in &w.uniforms {
+                visit_expr_for_inlines(u, out);
+            }
+        }
+        ViewNodeIR::Text(_)
+        | ViewNodeIR::Outlet
+        | ViewNodeIR::EscapeHatch { .. }
+        | ViewNodeIR::Empty => {}
+    }
+}
+
 /// Collect all inline object structs occurring anywhere in `app` (deduplicated by canonical name).
 pub fn collect_inline_structs(app: &AppIR) -> BTreeMap<String, Vec<FieldDef>> {
     let mut out = BTreeMap::new();
-    fn visit_type(ty: &TypeIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
-        match ty {
-            TypeIR::Array(inner) | TypeIR::Option(inner) => visit_type(inner, out),
-            TypeIR::Tuple(elems) => {
-                for e in elems {
-                    visit_type(e, out);
-                }
-            }
-            TypeIR::Map(k, v) => {
-                visit_type(k, out);
-                visit_type(v, out);
-            }
-            TypeIR::Callback { params, ret } => {
-                for p in params {
-                    visit_type(p, out);
-                }
-                visit_type(ret, out);
-            }
-            TypeIR::InlineStruct(fields) => {
-                for f in fields {
-                    visit_type(&f.ty, out);
-                }
-                let name = inline_struct_name(fields);
-                out.entry(name).or_insert_with(|| fields.clone());
-            }
-            _ => {}
-        }
-    }
-    fn visit_stmt(stmt: &rusty_ir::StmtIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
-        match stmt {
-            rusty_ir::StmtIR::Let { ty: Some(t), .. } => {
-                visit_type(t, out);
-            }
-            rusty_ir::StmtIR::If {
-                consequent,
-                alternate,
-                ..
-            } => {
-                for s in consequent {
-                    visit_stmt(s, out);
-                }
-                if let Some(alt) = alternate {
-                    for s in alt {
-                        visit_stmt(s, out);
-                    }
-                }
-            }
-            rusty_ir::StmtIR::While { body, .. } | rusty_ir::StmtIR::ForOf { body, .. } => {
-                for s in body {
-                    visit_stmt(s, out);
-                }
-            }
-            rusty_ir::StmtIR::For { init, body, .. } => {
-                if let Some(i) = init {
-                    visit_stmt(i, out);
-                }
-                for s in body {
-                    visit_stmt(s, out);
-                }
-            }
-            rusty_ir::StmtIR::Switch { cases, .. } => {
-                for c in cases {
-                    for s in &c.body {
-                        visit_stmt(s, out);
-                    }
-                }
-            }
-            rusty_ir::StmtIR::TryCatch {
-                try_body,
-                catch_body,
-                finally_body,
-                ..
-            } => {
-                for s in try_body {
-                    visit_stmt(s, out);
-                }
-                for s in catch_body {
-                    visit_stmt(s, out);
-                }
-                for s in finally_body {
-                    visit_stmt(s, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
     for td in &app.types {
         match td {
             TypeDef::Struct { fields, .. } => {
                 for f in fields {
-                    visit_type(&f.ty, &mut out);
+                    visit_type_for_inlines(&f.ty, &mut out);
                 }
             }
-            TypeDef::Alias { target, .. } => visit_type(target, &mut out),
+            TypeDef::Alias { target, .. } => visit_type_for_inlines(target, &mut out),
             TypeDef::Enum { .. } => {}
         }
     }
     for c in &app.constants {
         if let Some(t) = &c.ty {
-            visit_type(t, &mut out);
+            visit_type_for_inlines(t, &mut out);
         }
+        visit_expr_for_inlines(&c.init, &mut out);
+    }
+    for ctx_def in &app.contexts {
+        visit_type_for_inlines(&ctx_def.value_type, &mut out);
+        visit_expr_for_inlines(&ctx_def.default_value, &mut out);
     }
     for h in &app.helpers {
         for p in &h.params {
-            if let Some(t) = &p.ty {
-                visit_type(t, &mut out);
-            }
+            visit_param_for_inlines(p, &mut out);
         }
         if let Some(rt) = &h.return_type {
-            visit_type(rt, &mut out);
+            visit_type_for_inlines(rt, &mut out);
         }
         for s in &h.body {
-            visit_stmt(s, &mut out);
+            visit_stmt_for_inlines(s, &mut out);
         }
     }
     for cls in &app.classes {
         for f in &cls.fields {
-            visit_type(&f.ty, &mut out);
+            visit_type_for_inlines(&f.ty, &mut out);
+            if let Some(init) = &f.initial {
+                visit_expr_for_inlines(init, &mut out);
+            }
         }
         for p in &cls.constructor_params {
-            if let Some(t) = &p.ty {
-                visit_type(t, &mut out);
-            }
+            visit_param_for_inlines(p, &mut out);
+        }
+        for s in &cls.constructor_body {
+            visit_stmt_for_inlines(s, &mut out);
         }
         for m in &cls.methods {
             for p in &m.params {
-                if let Some(t) = &p.ty {
-                    visit_type(t, &mut out);
-                }
+                visit_param_for_inlines(p, &mut out);
             }
             if let Some(rt) = &m.return_type {
-                visit_type(rt, &mut out);
+                visit_type_for_inlines(rt, &mut out);
             }
             for s in &m.body {
-                visit_stmt(s, &mut out);
+                visit_stmt_for_inlines(s, &mut out);
             }
         }
     }
     for comp in &app.components {
         for p in &comp.props {
-            visit_type(&p.ty, &mut out);
+            visit_type_for_inlines(&p.ty, &mut out);
+            if let Some(d) = &p.default_value {
+                visit_expr_for_inlines(d, &mut out);
+            }
+        }
+        for hook in &comp.hooks {
+            visit_hook_for_inlines(hook, &mut out);
         }
         for l in &comp.locals {
             if let Some(t) = &l.ty {
-                visit_type(t, &mut out);
+                visit_type_for_inlines(t, &mut out);
             }
+            visit_expr_for_inlines(&l.init, &mut out);
         }
         for h in &comp.handlers {
             for p in &h.params {
-                if let Some(t) = &p.ty {
-                    visit_type(t, &mut out);
-                }
+                visit_param_for_inlines(p, &mut out);
             }
             if let Some(rt) = &h.return_type {
-                visit_type(rt, &mut out);
+                visit_type_for_inlines(rt, &mut out);
+            }
+            for s in &h.body {
+                visit_stmt_for_inlines(s, &mut out);
             }
         }
+        visit_view_for_inlines(&comp.body, &mut out);
     }
     for m in &app.modules {
         collect_inline_structs_from_module(m, &mut out);
@@ -225,164 +940,91 @@ pub(crate) fn collect_inline_structs_from_module(
     module: &rusty_ir::ModuleIR,
     out: &mut BTreeMap<String, Vec<FieldDef>>,
 ) {
-    fn visit_type(ty: &TypeIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
-        match ty {
-            TypeIR::Array(inner) | TypeIR::Option(inner) => visit_type(inner, out),
-            TypeIR::Tuple(elems) => {
-                for e in elems {
-                    visit_type(e, out);
-                }
-            }
-            TypeIR::Map(k, v) => {
-                visit_type(k, out);
-                visit_type(v, out);
-            }
-            TypeIR::Callback { params, ret } => {
-                for p in params {
-                    visit_type(p, out);
-                }
-                visit_type(ret, out);
-            }
-            TypeIR::InlineStruct(fields) => {
-                for f in fields {
-                    visit_type(&f.ty, out);
-                }
-                let name = inline_struct_name(fields);
-                out.entry(name).or_insert_with(|| fields.clone());
-            }
-            _ => {}
-        }
-    }
-    fn visit_stmt(stmt: &rusty_ir::StmtIR, out: &mut BTreeMap<String, Vec<FieldDef>>) {
-        match stmt {
-            rusty_ir::StmtIR::Let { ty: Some(t), .. } => {
-                visit_type(t, out);
-            }
-            rusty_ir::StmtIR::If {
-                consequent,
-                alternate,
-                ..
-            } => {
-                for s in consequent {
-                    visit_stmt(s, out);
-                }
-                if let Some(alt) = alternate {
-                    for s in alt {
-                        visit_stmt(s, out);
-                    }
-                }
-            }
-            rusty_ir::StmtIR::While { body, .. } | rusty_ir::StmtIR::ForOf { body, .. } => {
-                for s in body {
-                    visit_stmt(s, out);
-                }
-            }
-            rusty_ir::StmtIR::For { init, body, .. } => {
-                if let Some(i) = init {
-                    visit_stmt(i, out);
-                }
-                for s in body {
-                    visit_stmt(s, out);
-                }
-            }
-            rusty_ir::StmtIR::Switch { cases, .. } => {
-                for c in cases {
-                    for s in &c.body {
-                        visit_stmt(s, out);
-                    }
-                }
-            }
-            rusty_ir::StmtIR::TryCatch {
-                try_body,
-                catch_body,
-                finally_body,
-                ..
-            } => {
-                for s in try_body {
-                    visit_stmt(s, out);
-                }
-                for s in catch_body {
-                    visit_stmt(s, out);
-                }
-                for s in finally_body {
-                    visit_stmt(s, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
     for td in &module.types {
         match td {
             TypeDef::Struct { fields, .. } => {
                 for f in fields {
-                    visit_type(&f.ty, out);
+                    visit_type_for_inlines(&f.ty, out);
                 }
             }
-            TypeDef::Alias { target, .. } => visit_type(target, out),
+            TypeDef::Alias { target, .. } => visit_type_for_inlines(target, out),
             TypeDef::Enum { .. } => {}
         }
     }
     for c in &module.constants {
         if let Some(t) = &c.ty {
-            visit_type(t, out);
+            visit_type_for_inlines(t, out);
         }
+        visit_expr_for_inlines(&c.init, out);
+    }
+    for ctx_def in &module.contexts {
+        visit_type_for_inlines(&ctx_def.value_type, out);
+        visit_expr_for_inlines(&ctx_def.default_value, out);
     }
     for h in &module.helpers {
         for p in &h.params {
-            if let Some(t) = &p.ty {
-                visit_type(t, out);
-            }
+            visit_param_for_inlines(p, out);
         }
         if let Some(rt) = &h.return_type {
-            visit_type(rt, out);
+            visit_type_for_inlines(rt, out);
         }
         for s in &h.body {
-            visit_stmt(s, out);
+            visit_stmt_for_inlines(s, out);
         }
     }
     for cls in &module.classes {
         for f in &cls.fields {
-            visit_type(&f.ty, out);
+            visit_type_for_inlines(&f.ty, out);
+            if let Some(init) = &f.initial {
+                visit_expr_for_inlines(init, out);
+            }
         }
         for p in &cls.constructor_params {
-            if let Some(t) = &p.ty {
-                visit_type(t, out);
-            }
+            visit_param_for_inlines(p, out);
+        }
+        for s in &cls.constructor_body {
+            visit_stmt_for_inlines(s, out);
         }
         for m in &cls.methods {
             for p in &m.params {
-                if let Some(t) = &p.ty {
-                    visit_type(t, out);
-                }
+                visit_param_for_inlines(p, out);
             }
             if let Some(rt) = &m.return_type {
-                visit_type(rt, out);
+                visit_type_for_inlines(rt, out);
             }
             for s in &m.body {
-                visit_stmt(s, out);
+                visit_stmt_for_inlines(s, out);
             }
         }
     }
     for comp in &module.components {
         for p in &comp.props {
-            visit_type(&p.ty, out);
+            visit_type_for_inlines(&p.ty, out);
+            if let Some(d) = &p.default_value {
+                visit_expr_for_inlines(d, out);
+            }
+        }
+        for hook in &comp.hooks {
+            visit_hook_for_inlines(hook, out);
         }
         for l in &comp.locals {
             if let Some(t) = &l.ty {
-                visit_type(t, out);
+                visit_type_for_inlines(t, out);
             }
+            visit_expr_for_inlines(&l.init, out);
         }
         for h in &comp.handlers {
             for p in &h.params {
-                if let Some(t) = &p.ty {
-                    visit_type(t, out);
-                }
+                visit_param_for_inlines(p, out);
             }
             if let Some(rt) = &h.return_type {
-                visit_type(rt, out);
+                visit_type_for_inlines(rt, out);
+            }
+            for s in &h.body {
+                visit_stmt_for_inlines(s, out);
             }
         }
+        visit_view_for_inlines(&comp.body, out);
     }
 }
 
@@ -562,6 +1204,180 @@ pub fn type_ir_to_rust(ty: &TypeIR) -> String {
                     "Object3D" | "Group" | "Mesh" | "Points" | "Line" | "LineSegments"
                     | "Sprite" | "AmbientLight" | "DirectionalLight" | "PointLight"
                     | "HemisphereLight" | "SpotLight" => "Object3D".to_string(),
+                    // Zod runtime types
+                    "z.infer" | "z_infer" | "z.input" | "z_input" | "z.output" | "z_output"
+                    | "zod.infer" | "zod_infer" | "zod.input" | "zod.output" => {
+                        "serde_json::Value".to_string()
+                    }
+                    "Zod" => "Zod".to_string(),
+                    "ZodCoerce" => "ZodCoerce".to_string(),
+                    "ZodIssueCode" | "z.ZodIssueCode" | "z_ZodIssueCode" => {
+                        "ZodIssueCode".to_string()
+                    }
+                    "ZodSafeParseResult" => "ZodSafeParseResult".to_string(),
+                    "ZodError" | "z.ZodError" | "z_ZodError" => "ZodError".to_string(),
+                    "ZodIssue" | "z.ZodIssue" | "z_ZodIssue" => "ZodIssue".to_string(),
+                    "ZodRawShape" | "z.ZodRawShape" | "z_ZodRawShape" => {
+                        "HashMap<String, ZodSchema>".to_string()
+                    }
+                    "ZodSchema"
+                    | "z.ZodSchema"
+                    | "z_ZodSchema"
+                    | "ZodType"
+                    | "z.ZodType"
+                    | "z_ZodType"
+                    | "ZodTypeAny"
+                    | "z.ZodTypeAny"
+                    | "z_ZodTypeAny"
+                    | "ZodObject"
+                    | "z.ZodObject"
+                    | "z_ZodObject"
+                    | "ZodString"
+                    | "z.ZodString"
+                    | "z_ZodString"
+                    | "ZodNumber"
+                    | "z.ZodNumber"
+                    | "z_ZodNumber"
+                    | "ZodBoolean"
+                    | "z.ZodBoolean"
+                    | "z_ZodBoolean"
+                    | "ZodArray"
+                    | "z.ZodArray"
+                    | "z_ZodArray"
+                    | "ZodEnum"
+                    | "z.ZodEnum"
+                    | "z_ZodEnum"
+                    | "ZodEffects"
+                    | "z.ZodEffects"
+                    | "z_ZodEffects"
+                    | "ZodOptional"
+                    | "z.ZodOptional"
+                    | "z_ZodOptional"
+                    | "ZodNullable"
+                    | "z.ZodNullable"
+                    | "z_ZodNullable"
+                    | "ZodUnion"
+                    | "z.ZodUnion"
+                    | "z_ZodUnion"
+                    | "ZodDiscriminatedUnion"
+                    | "z.ZodDiscriminatedUnion"
+                    | "z_ZodDiscriminatedUnion"
+                    | "ZodRecord"
+                    | "z.ZodRecord"
+                    | "z_ZodRecord"
+                    | "ZodTuple"
+                    | "z.ZodTuple"
+                    | "z_ZodTuple"
+                    | "ZodLiteral"
+                    | "z.ZodLiteral"
+                    | "z_ZodLiteral"
+                    | "ZodDefault"
+                    | "z.ZodDefault"
+                    | "z_ZodDefault"
+                    | "ZodCatch"
+                    | "z.ZodCatch"
+                    | "z_ZodCatch" => "ZodSchema".to_string(),
+                    // Bare TS collection types (when written without type arguments)
+                    "Map" | "ReadonlyMap" | "WeakMap" => {
+                        "HashMap<String, serde_json::Value>".to_string()
+                    }
+                    "Set" | "ReadonlySet" | "Iterable" | "IterableIterator" => {
+                        "Vec<serde_json::Value>".to_string()
+                    }
+                    "String" => "String".to_string(),
+                    "RefObject" | "MutableRefObject" | "ForwardedRef" | "LegacyRef" | "Ref" => {
+                        "RefHandle<serde_json::Value>".to_string()
+                    }
+                    "ComponentType"
+                    | "FC"
+                    | "FunctionComponent"
+                    | "Component"
+                    | "ReactPortal"
+                    | "PropsWithChildren"
+                    | "Dispatch"
+                    | "SetStateAction"
+                    | "ReactEventHandler"
+                    | "ChangeEventHandler"
+                    | "MouseEventHandler"
+                    | "KeyboardEventHandler"
+                    | "FocusEventHandler"
+                    | "FormEventHandler"
+                    | "PointerEventHandler"
+                    | "DragEventHandler"
+                    | "HTMLAttributes"
+                    | "ButtonHTMLAttributes"
+                    | "InputHTMLAttributes"
+                    | "SVGProps"
+                    | "SVGAttributes"
+                    | "ComponentProps"
+                    | "ComponentPropsWithoutRef"
+                    | "ComponentPropsWithRef" => "serde_json::Value".to_string(),
+                    "ArrayLike" | "ReadonlyArray" | "WeakSet" => {
+                        "Vec<serde_json::Value>".to_string()
+                    }
+                    "ArrayBufferView"
+                    | "ArrayBufferLike"
+                    | "Transferable"
+                    | "RequestInit"
+                    | "ResponseInit"
+                    | "HeadersInit"
+                    | "BodyInit"
+                    | "AddEventListenerOptions"
+                    | "EventListenerOptions"
+                    | "EventListener"
+                    | "ScrollBehavior"
+                    | "ScrollIntoViewOptions"
+                    | "CanvasImageSource"
+                    | "CanvasTextAlign"
+                    | "CanvasTextBaseline"
+                    | "CanvasLineCap"
+                    | "CanvasLineJoin"
+                    | "GlobalCompositeOperation"
+                    | "ImageBitmap"
+                    | "OffscreenCanvas"
+                    | "DOMMatrix"
+                    | "DOMPoint"
+                    | "DataTransfer"
+                    | "FileList"
+                    | "PromiseLike"
+                    | "IArguments"
+                    | "PropertyKey"
+                    | "WebAssembly.Module"
+                    | "WebAssembly_Module"
+                    | "WebAssembly.Instance"
+                    | "WebAssembly_Instance"
+                    | "WebAssembly.Memory"
+                    | "WebAssembly_Memory"
+                    | "EncodedVideoChunk"
+                    | "EncodedVideoChunkMetadata"
+                    | "VideoEncoder"
+                    | "VideoDecoder"
+                    | "VideoFrame"
+                    | "AudioData"
+                    | "IntersectionObserver"
+                    | "MutationObserver"
+                    | "PerformanceObserver"
+                    | "ResizeObserverEntry"
+                    | "LucideIcon"
+                    | "LucideProps"
+                    | "OrbitControls"
+                    | "MapLibre_Map"
+                    | "MapLibre.Map"
+                    | "MapboxGeoJSONFeature" => "serde_json::Value".to_string(),
+                    "MediaQueryList" => "MediaQueryList".to_string(),
+                    "ImageData" => "ImageData".to_string(),
+                    "UseBoundStore" | "StoreApi" | "StateCreator" => "ZustandStore".to_string(),
+                    "WebGPURenderer" => "WebGLRenderer".to_string(),
+                    "QuadMesh" => "Object3D".to_string(),
+                    "UniformNode" => "UniformNode".to_string(),
+                    "TextureNode" => "TextureNode".to_string(),
+                    "Texture3DNode" => "Texture3DNode".to_string(),
+                    "ShaderNodeObject" => "ShaderNodeObject".to_string(),
+                    s if (s.starts_with("HTML") || s.starts_with("SVG"))
+                        && s.ends_with("Element") =>
+                    {
+                        "HTMLElement".to_string()
+                    }
                     other if other.starts_with("JsSet<") => other.to_string(),
                     _ => type_ident(stripped),
                 }
@@ -621,11 +1437,11 @@ pub fn type_contains_callback(ty: &TypeIR, callback_types: &HashSet<String>) -> 
             type_contains_callback(k, callback_types) || type_contains_callback(v, callback_types)
         }
         TypeIR::Named(name) => {
-            callback_types.contains(name)
-                || matches!(
-                    name.strip_prefix("React.").unwrap_or(name.as_str()),
-                    "ReactNode" | "JSX.Element"
-                )
+            let stripped = name
+                .strip_prefix("React.")
+                .or_else(|| name.strip_prefix("THREE."))
+                .unwrap_or(name.as_str());
+            callback_types.contains(name) || is_non_serializable_type_name(stripped)
         }
         TypeIR::String
         | TypeIR::Number
@@ -671,6 +1487,214 @@ pub(crate) fn collect_callback_types_from_defs(types: &[TypeDef]) -> HashSet<Str
     set
 }
 
+fn is_non_serializable_type_name(stripped: &str) -> bool {
+    if (stripped.starts_with("HTML") || stripped.starts_with("SVG"))
+        && stripped.ends_with("Element")
+    {
+        return true;
+    }
+    matches!(
+        stripped,
+        "ReactNode"
+            | "JSX.Element"
+            | "ReactElement"
+            | "WebGL2RenderingContext"
+            | "WebGLRenderingContext"
+            | "WebGLBuffer"
+            | "WebGLFramebuffer"
+            | "WebGLProgram"
+            | "WebGLQuery"
+            | "WebGLRenderbuffer"
+            | "WebGLSampler"
+            | "WebGLShader"
+            | "WebGLSync"
+            | "WebGLTexture"
+            | "WebGLTransformFeedback"
+            | "WebGLUniformLocation"
+            | "WebGLVertexArrayObject"
+            | "GPU"
+            | "GPUAdapter"
+            | "GPUBindGroup"
+            | "GPUBindGroupLayout"
+            | "GPUBuffer"
+            | "GPUBufferUsage"
+            | "GPUCanvasContext"
+            | "GPUColorWrite"
+            | "GPUCommandBuffer"
+            | "GPUCommandEncoder"
+            | "GPUComputePassEncoder"
+            | "GPUComputePipeline"
+            | "GPUDevice"
+            | "GPUMapMode"
+            | "GPUPipelineLayout"
+            | "GPUQuerySet"
+            | "GPUQueue"
+            | "GPURenderBundle"
+            | "GPURenderBundleEncoder"
+            | "GPURenderPassEncoder"
+            | "GPURenderPipeline"
+            | "GPUSampler"
+            | "GPUShaderModule"
+            | "GPUShaderStage"
+            | "GPUTexture"
+            | "GPUTextureUsage"
+            | "GPUTextureView"
+            | "Object3D"
+            | "Group"
+            | "Mesh"
+            | "Points"
+            | "Line"
+            | "LineSegments"
+            | "Sprite"
+            | "AmbientLight"
+            | "DirectionalLight"
+            | "PointLight"
+            | "HemisphereLight"
+            | "SpotLight"
+            | "Camera"
+            | "PerspectiveCamera"
+            | "OrthographicCamera"
+            | "Scene"
+            | "WebGLRenderer"
+            | "WebGPURenderer"
+            | "WebGLRenderTarget"
+            | "BufferGeometry"
+            | "BoxGeometry"
+            | "SphereGeometry"
+            | "PlaneGeometry"
+            | "CylinderGeometry"
+            | "TorusGeometry"
+            | "CircleGeometry"
+            | "RingGeometry"
+            | "ConeGeometry"
+            | "IcosahedronGeometry"
+            | "InstancedBufferGeometry"
+            | "BufferAttribute"
+            | "Float32BufferAttribute"
+            | "Uint16BufferAttribute"
+            | "Uint32BufferAttribute"
+            | "InstancedBufferAttribute"
+            | "Texture"
+            | "DataTexture"
+            | "Data3DTexture"
+            | "DataArrayTexture"
+            | "CanvasTexture"
+            | "CubeTexture"
+            | "DepthTexture"
+            | "Material"
+            | "MeshBasicMaterial"
+            | "MeshStandardMaterial"
+            | "MeshPhysicalMaterial"
+            | "MeshLambertMaterial"
+            | "MeshPhongMaterial"
+            | "ShaderMaterial"
+            | "RawShaderMaterial"
+            | "NodeMaterial"
+            | "MeshBasicNodeMaterial"
+            | "MeshStandardNodeMaterial"
+            | "MeshPhysicalNodeMaterial"
+            | "PointsMaterial"
+            | "LineBasicMaterial"
+            | "SpriteMaterial"
+            | "InstancedMesh"
+            | "QuadMesh"
+            | "Element"
+            | "Node"
+            | "Image"
+            | "CanvasRenderingContext2D"
+            | "Path2D"
+            | "AbortController"
+            | "AbortSignal"
+            | "ResizeObserver"
+            | "AudioContext"
+            | "AudioBuffer"
+            | "MediaStream"
+            | "MediaStreamAudioSourceNode"
+            | "AnalyserNode"
+            | "ScriptProcessorNode"
+            | "GainNode"
+            | "JsWorker"
+            | "Worker"
+            | "JsDocument"
+            | "Document"
+            | "JsEventTarget"
+            | "EventTarget"
+            | "FontFace"
+            | "FontFaceSet"
+            | "Blob"
+            | "File"
+            | "ArrayBuffer"
+            | "DataView"
+            | "TextDecoder"
+            | "TextEncoder"
+            | "ZodSchema"
+            | "z.ZodSchema"
+            | "z_ZodSchema"
+            | "ZodType"
+            | "z.ZodType"
+            | "z_ZodType"
+            | "ZodTypeAny"
+            | "z.ZodTypeAny"
+            | "z_ZodTypeAny"
+            | "ZodObject"
+            | "z.ZodObject"
+            | "z_ZodObject"
+            | "ZodString"
+            | "z.ZodString"
+            | "z_ZodString"
+            | "ZodNumber"
+            | "z.ZodNumber"
+            | "z_ZodNumber"
+            | "ZodBoolean"
+            | "z.ZodBoolean"
+            | "z_ZodBoolean"
+            | "ZodArray"
+            | "z.ZodArray"
+            | "z_ZodArray"
+            | "ZodEnum"
+            | "z.ZodEnum"
+            | "z_ZodEnum"
+            | "ZodEffects"
+            | "z.ZodEffects"
+            | "z_ZodEffects"
+            | "ZodOptional"
+            | "z.ZodOptional"
+            | "z_ZodOptional"
+            | "ZodNullable"
+            | "z.ZodNullable"
+            | "z_ZodNullable"
+            | "ZodUnion"
+            | "z.ZodUnion"
+            | "z_ZodUnion"
+            | "ZodDiscriminatedUnion"
+            | "z.ZodDiscriminatedUnion"
+            | "z_ZodDiscriminatedUnion"
+            | "ZodRecord"
+            | "z.ZodRecord"
+            | "z_ZodRecord"
+            | "ZodTuple"
+            | "z.ZodTuple"
+            | "z_ZodTuple"
+            | "ZodLiteral"
+            | "z.ZodLiteral"
+            | "z_ZodLiteral"
+            | "ZodDefault"
+            | "z.ZodDefault"
+            | "z_ZodDefault"
+            | "ZodCatch"
+            | "z.ZodCatch"
+            | "z_ZodCatch"
+            | "ZodRawShape"
+            | "z.ZodRawShape"
+            | "z_ZodRawShape"
+            | "RefObject"
+            | "MutableRefObject"
+            | "ForwardedRef"
+            | "LegacyRef"
+            | "Ref"
+    )
+}
+
 /// Emit a single [`TypeDef`] (`struct`, `enum`, or `type` alias).
 pub(crate) fn emit_type_def(
     td: &TypeDef,
@@ -684,7 +1708,13 @@ pub(crate) fn emit_type_def(
                 && !fields.iter().any(|f| f.name == "children");
             let has_cb =
                 ctx.callback_types.contains(name) || props_with_children.contains(&rust_type_name);
-            let code = emit_struct_def(&rust_type_name, fields, has_cb, has_children);
+            let code = emit_struct_def(
+                &rust_type_name,
+                fields,
+                has_cb,
+                has_children,
+                &ctx.boxed_fields,
+            );
             (rust_type_name, code)
         }
         TypeDef::Enum { name, variants, .. } => {
@@ -753,6 +1783,7 @@ pub(crate) fn emit_const_fn(binding: &LocalBindingIR, ctx: &CodegenCtx) -> Strin
 pub(crate) fn emit_inline_structs_only(
     inline_structs: &BTreeMap<String, Vec<FieldDef>>,
     callback_types: &HashSet<String>,
+    boxed_fields: &HashSet<(String, String)>,
 ) -> String {
     if inline_structs.is_empty() {
         return "// Shared inline structs (none required for this project).\n".to_string();
@@ -761,7 +1792,7 @@ pub(crate) fn emit_inline_structs_only(
     let needs_serde = inline_structs.values().any(|fields| {
         fields
             .iter()
-            .any(|f| !type_contains_callback(&f.ty, callback_types))
+            .all(|f| !type_contains_callback(&f.ty, callback_types))
     });
     let mut imports = vec!["use rusty_runtime::prelude::*;".to_string()];
     if needs_serde {
@@ -772,7 +1803,7 @@ pub(crate) fn emit_inline_structs_only(
         let has_cb = fields
             .iter()
             .any(|f| type_contains_callback(&f.ty, callback_types));
-        sections.push(emit_struct_def(name, fields, has_cb, false));
+        sections.push(emit_struct_def(name, fields, has_cb, false, boxed_fields));
     }
     format!("{}\n", sections.join("\n\n"))
 }
@@ -782,11 +1813,12 @@ pub(crate) fn emit_inline_struct_def(
     name: &str,
     fields: &[FieldDef],
     callback_types: &HashSet<String>,
+    boxed_fields: &HashSet<(String, String)>,
 ) -> String {
     let has_cb = fields
         .iter()
         .any(|f| type_contains_callback(&f.ty, callback_types));
-    emit_struct_def(name, fields, has_cb, false)
+    emit_struct_def(name, fields, has_cb, false, boxed_fields)
 }
 
 /// Return `true` if `ty` can be referenced directly from `src/types.rs` without importing any
@@ -825,12 +1857,110 @@ pub(crate) fn is_portable_inline_type(ty: &TypeIR) -> bool {
 }
 
 fn is_builtin_runtime_type_name(stripped: &str) -> bool {
+    if (stripped.starts_with("HTML") || stripped.starts_with("SVG"))
+        && stripped.ends_with("Element")
+    {
+        return true;
+    }
     matches!(
         stripped,
-        "ReactNode"
+        "String"
+            | "ReactNode"
             | "JSX.Element"
             | "ReactElement"
             | "CSSProperties"
+            | "RefObject"
+            | "MutableRefObject"
+            | "ForwardedRef"
+            | "LegacyRef"
+            | "Ref"
+            | "ComponentType"
+            | "FC"
+            | "FunctionComponent"
+            | "Component"
+            | "ReactPortal"
+            | "PropsWithChildren"
+            | "Dispatch"
+            | "SetStateAction"
+            | "ReactEventHandler"
+            | "ChangeEventHandler"
+            | "MouseEventHandler"
+            | "KeyboardEventHandler"
+            | "FocusEventHandler"
+            | "FormEventHandler"
+            | "PointerEventHandler"
+            | "DragEventHandler"
+            | "HTMLAttributes"
+            | "ButtonHTMLAttributes"
+            | "InputHTMLAttributes"
+            | "SVGProps"
+            | "SVGAttributes"
+            | "ComponentProps"
+            | "ComponentPropsWithoutRef"
+            | "ComponentPropsWithRef"
+            | "ArrayLike"
+            | "ReadonlyArray"
+            | "WeakSet"
+            | "ArrayBufferView"
+            | "ArrayBufferLike"
+            | "Transferable"
+            | "RequestInit"
+            | "ResponseInit"
+            | "HeadersInit"
+            | "BodyInit"
+            | "AddEventListenerOptions"
+            | "EventListenerOptions"
+            | "EventListener"
+            | "ScrollBehavior"
+            | "ScrollIntoViewOptions"
+            | "CanvasImageSource"
+            | "CanvasTextAlign"
+            | "CanvasTextBaseline"
+            | "CanvasLineCap"
+            | "CanvasLineJoin"
+            | "GlobalCompositeOperation"
+            | "ImageBitmap"
+            | "OffscreenCanvas"
+            | "DOMMatrix"
+            | "DOMPoint"
+            | "DataTransfer"
+            | "FileList"
+            | "PromiseLike"
+            | "IArguments"
+            | "PropertyKey"
+            | "WebAssembly.Module"
+            | "WebAssembly_Module"
+            | "WebAssembly.Instance"
+            | "WebAssembly_Instance"
+            | "WebAssembly.Memory"
+            | "WebAssembly_Memory"
+            | "EncodedVideoChunk"
+            | "EncodedVideoChunkMetadata"
+            | "VideoEncoder"
+            | "VideoDecoder"
+            | "VideoFrame"
+            | "AudioData"
+            | "IntersectionObserver"
+            | "MutationObserver"
+            | "PerformanceObserver"
+            | "ResizeObserverEntry"
+            | "LucideIcon"
+            | "LucideProps"
+            | "OrbitControls"
+            | "MapLibre_Map"
+            | "MapLibre.Map"
+            | "MapboxGeoJSONFeature"
+            | "MediaQueryList"
+            | "ImageData"
+            | "UseBoundStore"
+            | "StoreApi"
+            | "StateCreator"
+            | "WebGPURenderer"
+            | "QuadMesh"
+            | "UniformNode"
+            | "TextureNode"
+            | "Texture3DNode"
+            | "ShaderNodeObject"
             | "JsError"
             | "Error"
             | "TypeError"
@@ -1016,7 +2146,11 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
     let mut emitted_names: HashSet<String> = HashSet::new();
 
     let inline_structs = collect_inline_structs(app);
-    let mut needs_serde = !inline_structs.is_empty();
+    let mut needs_serde = inline_structs.values().any(|fields| {
+        fields
+            .iter()
+            .all(|f| !type_contains_callback(&f.ty, &ctx.callback_types))
+    });
     for td in &app.types {
         match td {
             TypeDef::Struct { name, .. } => {
@@ -1056,7 +2190,13 @@ pub fn emit_types_rs(app: &AppIR, ctx: &CodegenCtx) -> String {
             let has_cb = fields
                 .iter()
                 .any(|f| type_contains_callback(&f.ty, &ctx.callback_types));
-            sections.push(emit_struct_def(name, fields, has_cb, false));
+            sections.push(emit_struct_def(
+                name,
+                fields,
+                has_cb,
+                false,
+                &ctx.boxed_fields,
+            ));
         }
     }
 
@@ -1193,6 +2333,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
     // Constructor `pub fn new(...) -> Self`
     let mut ctor_scope = Scope::new();
     ctor_scope.in_class = Some(cls.name.clone());
+    ctor_scope.class_self_ident = Some("this".to_string());
     let ctor_params = cls
         .constructor_params
         .iter()
@@ -1247,6 +2388,8 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
         init_fields.push(format!("            base: {base_init},"));
     }
 
+    let mut hoisted_ctor_fields: HashSet<String> = HashSet::new();
+    let mut deferred_field_inits: Vec<String> = Vec::new();
     for f in &cls.fields {
         let fname = if f.rust_name.is_empty() {
             var_ident(&f.name)
@@ -1255,7 +2398,15 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
         };
         let init_code = if let Some(init_expr) = &f.initial {
             let fscope = ctor_scope.with_expected_type(Some(f.ty.clone()));
-            emit_expr_owned(init_expr, ctx, &fscope)
+            let code = emit_expr_owned(init_expr, ctx, &fscope);
+            if expr_references_this(init_expr) {
+                deferred_field_inits.push(format!(
+                    "        this.inner.lock().unwrap().{fname} = {code};"
+                ));
+                "Default::default()".to_string()
+            } else {
+                code
+            }
         } else {
             let assigned_in_ctor = cls.constructor_body.iter().find_map(|s| {
                 if let rusty_ir::StmtIR::Assign {
@@ -1265,6 +2416,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
                 } = s
                     && matches!(object.as_ref(), ExprIR::Ident(id) if id == "this")
                     && property == &f.name
+                    && !expr_references_this(value)
                 {
                     Some(value)
                 } else {
@@ -1272,6 +2424,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
                 }
             });
             if let Some(val) = assigned_in_ctor {
+                hoisted_ctor_fields.insert(f.name.clone());
                 let fscope = ctor_scope.with_expected_type(Some(f.ty.clone()));
                 emit_expr_owned(val, ctx, &fscope)
             } else {
@@ -1292,7 +2445,7 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
                         target: ExprIR::Member { object, property },
                         ..
                     } if matches!(object.as_ref(), ExprIR::Ident(id) if id == "this")
-                        && cls.fields.iter().any(|f| f.name == *property && f.initial.is_none())
+                        && hoisted_ctor_fields.contains(property)
                 )
         })
         .cloned()
@@ -1303,10 +2456,13 @@ pub(crate) fn emit_class_def(cls: &ClassDefIR, ctx: &CodegenCtx) -> String {
         "        let this = Self {{\n            inner: Arc::new(std::sync::Mutex::new({inner_name} {{\n{}\n            }})),\n        }};",
         init_fields.join("\n")
     ));
+    for line in deferred_field_inits {
+        impl_lines.push(line);
+    }
     if !ctor_extra_stmts.is_empty() {
         let mutables = find_reassigned_locals(&ctor_extra_stmts);
         let extra = emit_stmts(&ctor_extra_stmts, ctx, &mut ctor_scope, &mutables, 2);
-        impl_lines.push(extra.replace("self.inner", "this.inner"));
+        impl_lines.push(extra);
     }
     impl_lines.push("        this".to_string());
     impl_lines.push("    }".to_string());
@@ -1431,6 +2587,7 @@ fn emit_struct_def(
     fields: &[FieldDef],
     has_callback: bool,
     has_children: bool,
+    boxed_fields: &HashSet<(String, String)>,
 ) -> String {
     let mut lines = Vec::new();
     if has_callback {
@@ -1469,6 +2626,16 @@ fn emit_struct_def(
                     )
             ) {
             "Vec<VNode>".to_string()
+        } else if boxed_fields.contains(&(name.to_string(), rust_name.clone())) {
+            if field.optional || matches!(&field.ty, TypeIR::Option(_)) {
+                let inner = match &field.ty {
+                    TypeIR::Option(inner) => type_ir_to_rust(inner),
+                    other => type_ir_to_rust(other),
+                };
+                format!("Option<Box<{inner}>>")
+            } else {
+                format!("Box<{}>", type_ir_to_rust(&field.ty))
+            }
         } else {
             field_type_to_rust(&field.ty, field.optional)
         };

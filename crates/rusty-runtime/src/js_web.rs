@@ -3183,6 +3183,20 @@ fn perf_start() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+/// Typed `MediaQueryList` bridge returned by `matchMedia(query)`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaQueryList {
+    pub matches: bool,
+    pub media: String,
+}
+
+impl MediaQueryList {
+    pub fn add_event_listener<F>(&self, _event: impl AsRef<str>, _cb: F) {}
+    pub fn remove_event_listener<F>(&self, _event: impl AsRef<str>, _cb: F) {}
+    pub fn add_listener<F>(&self, _cb: F) {}
+    pub fn remove_listener<F>(&self, _cb: F) {}
+}
+
 /// Typed `window` bridge.
 #[derive(Debug, Clone)]
 pub struct JsWindow {
@@ -3228,6 +3242,13 @@ impl JsWindow {
         perf_start().elapsed().as_secs_f64() * 1000.0
     }
 
+    pub fn match_media(&self, query: impl Into<String>) -> MediaQueryList {
+        MediaQueryList {
+            matches: false,
+            media: query.into(),
+        }
+    }
+
     pub fn add_event_listener<F>(&self, _event: String, _cb: F) {}
     pub fn remove_event_listener<F>(&self, _event: String, _cb: F) {}
 }
@@ -3235,6 +3256,20 @@ impl JsWindow {
 pub fn js_window() -> JsWindow {
     JsWindow::default()
 }
+
+/// Bridge for global `matchMedia(query)`.
+pub fn match_media(query: impl Into<String>) -> MediaQueryList {
+    MediaQueryList {
+        matches: false,
+        media: query.into(),
+    }
+}
+
+/// Bridge for global `addEventListener(event, cb)`.
+pub fn add_event_listener<F>(_event: impl Into<String>, _cb: F) {}
+
+/// Bridge for global `removeEventListener(event, cb)`.
+pub fn remove_event_listener<F>(_event: impl Into<String>, _cb: F) {}
 
 /// Bridge for `requestAnimationFrame(cb)` returning a numeric handle.
 pub fn request_animation_frame<F>(_cb: F) -> f64 {
@@ -3251,4 +3286,259 @@ pub fn js_epoch_now_ms() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)
         .unwrap_or(0.0)
+}
+
+/// Typed `performance` global bridge (`performance.now()`, marks, measures, entries).
+#[derive(Debug, Clone)]
+pub struct JsPerformance {
+    pub time_origin: f64,
+}
+
+impl Default for JsPerformance {
+    fn default() -> Self {
+        Self {
+            time_origin: js_epoch_now_ms(),
+        }
+    }
+}
+
+impl JsPerformance {
+    pub fn now(&self) -> f64 {
+        perf_start().elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub fn mark(&self, _name: impl Into<String>) {}
+
+    pub fn measure(
+        &self,
+        _name: impl Into<String>,
+        _start: impl Into<String>,
+        _end: impl Into<String>,
+    ) {
+    }
+
+    pub fn clear_marks(&self) {}
+    pub fn clear_measures(&self) {}
+
+    pub fn get_entries(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    pub fn get_entries_by_type(&self, _entry_type: impl AsRef<str>) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    pub fn get_entries_by_name(&self, _name: impl AsRef<str>) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+}
+
+pub fn js_performance() -> JsPerformance {
+    JsPerformance::default()
+}
+
+/// Typed `location` global bridge (`location.href`, `.search`, `.pathname`, `.assign()`, etc.).
+#[derive(Debug, Clone)]
+pub struct JsLocation {
+    pub href: String,
+    pub origin: String,
+    pub protocol: String,
+    pub host: String,
+    pub hostname: String,
+    pub port: String,
+    pub pathname: String,
+    pub search: String,
+    pub hash: String,
+}
+
+impl Default for JsLocation {
+    fn default() -> Self {
+        Self {
+            href: "http://localhost/".to_string(),
+            origin: "http://localhost".to_string(),
+            protocol: "http:".to_string(),
+            host: "localhost".to_string(),
+            hostname: "localhost".to_string(),
+            port: String::new(),
+            pathname: "/".to_string(),
+            search: String::new(),
+            hash: String::new(),
+        }
+    }
+}
+
+impl JsLocation {
+    pub fn assign(&self, _url: impl Into<String>) {}
+    pub fn replace(&self, _url: impl Into<String>) {}
+    pub fn reload(&self) {}
+}
+
+pub fn js_location() -> JsLocation {
+    JsLocation::default()
+}
+
+fn is_uri_component_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
+}
+
+fn is_uri_unreserved(b: u8) -> bool {
+    is_uri_component_unreserved(b)
+        || matches!(
+            b,
+            b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+        )
+}
+
+fn percent_encode(s: &str, keep: fn(u8) -> bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if keep(b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Pure-Rust `encodeURIComponent(s)`.
+pub fn js_encode_uri_component(s: &str) -> String {
+    percent_encode(s, is_uri_component_unreserved)
+}
+
+/// Pure-Rust `decodeURIComponent(s)`.
+pub fn js_decode_uri_component(s: &str) -> String {
+    percent_decode(s)
+}
+
+/// Pure-Rust `encodeURI(s)`.
+pub fn js_encode_uri(s: &str) -> String {
+    percent_encode(s, is_uri_unreserved)
+}
+
+/// Pure-Rust `decodeURI(s)`.
+pub fn js_decode_uri(s: &str) -> String {
+    percent_decode(s)
+}
+
+/// Pure-Rust `btoa(s)` (standard base64 encoding).
+pub fn js_btoa(s: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+}
+
+/// Pure-Rust `atob(s)` (standard base64 decoding).
+pub fn js_atob(s: &str) -> String {
+    use base64::Engine as _;
+    let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+/// Bridge for `queueMicrotask(cb)` (executes callback immediately).
+pub fn js_queue_microtask<F: FnOnce()>(cb: F) {
+    cb();
+}
+
+/// Bridge for `getComputedStyle(el)`.
+pub fn js_get_computed_style<T>(_el: &T) -> CSSStyleDeclaration {
+    CSSStyleDeclaration::default()
+}
+
+/// Async helper for `await Promise.all(items)`.
+pub async fn js_promise_all<T>(items: Vec<T>) -> Vec<T> {
+    items
+}
+
+/// Async helper for `await Promise.allSettled(items)`.
+pub async fn js_promise_all_settled<T: serde::Serialize>(items: Vec<T>) -> Vec<serde_json::Value> {
+    items
+        .into_iter()
+        .map(|v| {
+            let mut map = serde_json::Map::with_capacity(2);
+            map.insert(
+                "status".to_string(),
+                serde_json::Value::String("fulfilled".to_string()),
+            );
+            map.insert(
+                "value".to_string(),
+                serde_json::to_value(v).unwrap_or(serde_json::Value::Null),
+            );
+            serde_json::Value::Object(map)
+        })
+        .collect()
+}
+
+/// Async helper for `await Promise.race(items)`.
+pub async fn js_promise_race<T: Default>(items: Vec<T>) -> T {
+    items.into_iter().next().unwrap_or_default()
+}
+
+/// Namespace marker for `import * as THREE from 'three'`.
+#[derive(Clone, Debug, Default)]
+pub struct ThreeNamespace;
+
+/// Returns a [`ThreeNamespace`] handle for namespace references to `three`.
+pub fn js_three() -> ThreeNamespace {
+    ThreeNamespace
+}
+
+/// Stub bridge for `React.lazy(loader)`.
+pub fn js_lazy<F>(_loader: F) -> serde_json::Value {
+    serde_json::Value::Null
+}
+
+/// Stub bridge for CommonJS `require(module)`.
+pub fn js_require(_module: impl Into<String>) -> serde_json::Value {
+    serde_json::Value::Null
+}
+
+/// Stub bridge for `ReactDOM.createPortal(children, container)`.
+pub fn create_portal<C, T>(children: C, _container: T) -> C {
+    children
+}
+
+/// Stub bridge for `React.useSyncExternalStore(subscribe, getSnapshot)`.
+pub fn use_sync_external_store<S, G, R>(_subscribe: S, get_snapshot: G) -> R
+where
+    G: FnOnce() -> R,
+{
+    get_snapshot()
+}
+
+/// Stub bridge for 3-arg `React.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)`.
+pub fn use_sync_external_store_3<S, G, H, R>(
+    _subscribe: S,
+    get_snapshot: G,
+    _get_server_snapshot: H,
+) -> R
+where
+    G: FnOnce() -> R,
+{
+    get_snapshot()
 }

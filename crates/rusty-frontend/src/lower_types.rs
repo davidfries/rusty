@@ -1,10 +1,322 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
     BindingPatternKind, PropertyKey, TSEnumDeclaration, TSInterfaceDeclaration, TSLiteral,
-    TSSignature, TSType, TSTypeAliasDeclaration, TSTypeName,
+    TSSignature, TSType, TSTypeAliasDeclaration, TSTypeName, TSTypeParameterDeclaration,
 };
-use rusty_ir::{ExprIR, FieldDef, TypeDef, TypeIR, sanitize_rust_ident, to_snake_case};
+use rusty_ir::{
+    ArrowBody, ExprIR, FieldDef, OptionalChainOp, SpreadItem, StmtIR, SwitchCaseIR, TemplatePart,
+    TypeDef, TypeIR, sanitize_rust_ident, to_snake_case,
+};
+
+/// Collect declared TypeScript generic type parameter names (e.g. `<T, K>`).
+pub fn collect_ts_type_params<'a>(
+    decl: Option<&'a TSTypeParameterDeclaration<'a>>,
+) -> HashSet<&'a str> {
+    decl.map(|tp| tp.params.iter().map(|p| p.name.name.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Replace references to declared TS generic type parameters with `TypeIR::JsonValue`
+/// since generated Rust functions/structs do not emit generic parameter lists.
+pub fn erase_type_params(ty: TypeIR, params: &HashSet<&str>) -> TypeIR {
+    if params.is_empty() {
+        return ty;
+    }
+    match ty {
+        TypeIR::Named(ref name) if params.contains(name.as_str()) => TypeIR::JsonValue,
+        TypeIR::Array(inner) => TypeIR::Array(Box::new(erase_type_params(*inner, params))),
+        TypeIR::Tuple(items) => TypeIR::Tuple(
+            items
+                .into_iter()
+                .map(|t| erase_type_params(t, params))
+                .collect(),
+        ),
+        TypeIR::Option(inner) => TypeIR::Option(Box::new(erase_type_params(*inner, params))),
+        TypeIR::Map(k, v) => TypeIR::Map(
+            Box::new(erase_type_params(*k, params)),
+            Box::new(erase_type_params(*v, params)),
+        ),
+        TypeIR::Callback {
+            params: cb_params,
+            ret,
+        } => TypeIR::Callback {
+            params: cb_params
+                .into_iter()
+                .map(|p| erase_type_params(p, params))
+                .collect(),
+            ret: Box::new(erase_type_params(*ret, params)),
+        },
+        TypeIR::InlineStruct(fields) => TypeIR::InlineStruct(
+            fields
+                .into_iter()
+                .map(|mut f| {
+                    f.ty = erase_type_params(f.ty, params);
+                    f
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Recursively erase declared TS generic type parameters across a sequence of statements.
+pub fn erase_type_params_in_stmts(stmts: &mut [StmtIR], params: &HashSet<&str>) {
+    if params.is_empty() {
+        return;
+    }
+    for stmt in stmts {
+        erase_type_params_in_stmt(stmt, params);
+    }
+}
+
+/// Recursively erase declared TS generic type parameters inside a single statement.
+pub fn erase_type_params_in_stmt(stmt: &mut StmtIR, params: &HashSet<&str>) {
+    if params.is_empty() {
+        return;
+    }
+    match stmt {
+        StmtIR::Let { ty, init, .. } => {
+            if let Some(existing) = ty.take() {
+                *ty = Some(erase_type_params(existing, params));
+            }
+            erase_type_params_in_expr(init, params);
+        }
+        StmtIR::Assign { target, value, .. } => {
+            erase_type_params_in_expr(target, params);
+            erase_type_params_in_expr(value, params);
+        }
+        StmtIR::Expr(expr) | StmtIR::Return(Some(expr)) | StmtIR::Throw(expr) => {
+            erase_type_params_in_expr(expr, params);
+        }
+        StmtIR::If {
+            test,
+            consequent,
+            alternate,
+        } => {
+            erase_type_params_in_expr(test, params);
+            erase_type_params_in_stmts(consequent, params);
+            if let Some(alt) = alternate {
+                erase_type_params_in_stmts(alt, params);
+            }
+        }
+        StmtIR::While { test, body } => {
+            erase_type_params_in_expr(test, params);
+            erase_type_params_in_stmts(body, params);
+        }
+        StmtIR::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(init_stmt) = init {
+                erase_type_params_in_stmt(init_stmt, params);
+            }
+            if let Some(test_expr) = test {
+                erase_type_params_in_expr(test_expr, params);
+            }
+            if let Some(update_stmt) = update {
+                erase_type_params_in_stmt(update_stmt, params);
+            }
+            erase_type_params_in_stmts(body, params);
+        }
+        StmtIR::ForOf { iterable, body, .. } => {
+            erase_type_params_in_expr(iterable, params);
+            erase_type_params_in_stmts(body, params);
+        }
+        StmtIR::Switch {
+            discriminant,
+            cases,
+        } => {
+            erase_type_params_in_expr(discriminant, params);
+            for SwitchCaseIR { test, body } in cases {
+                if let Some(test_expr) = test {
+                    erase_type_params_in_expr(test_expr, params);
+                }
+                erase_type_params_in_stmts(body, params);
+            }
+        }
+        StmtIR::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            erase_type_params_in_stmts(try_body, params);
+            erase_type_params_in_stmts(catch_body, params);
+            erase_type_params_in_stmts(finally_body, params);
+        }
+        StmtIR::Return(None)
+        | StmtIR::Break
+        | StmtIR::Continue
+        | StmtIR::PreventDefault
+        | StmtIR::NativeRust(_) => {}
+    }
+}
+
+/// Recursively erase declared TS generic type parameters inside an expression.
+pub fn erase_type_params_in_expr(expr: &mut ExprIR, params: &HashSet<&str>) {
+    if params.is_empty() {
+        return;
+    }
+    match expr {
+        ExprIR::Member { object, .. } => erase_type_params_in_expr(object, params),
+        ExprIR::Index { object, index } => {
+            erase_type_params_in_expr(object, params);
+            erase_type_params_in_expr(index, params);
+        }
+        ExprIR::Binary { left, right, .. }
+        | ExprIR::Assign {
+            target: left,
+            value: right,
+            ..
+        } => {
+            erase_type_params_in_expr(left, params);
+            erase_type_params_in_expr(right, params);
+        }
+        ExprIR::Unary { operand: inner, .. }
+        | ExprIR::Spread(inner)
+        | ExprIR::InstanceOf { expr: inner, .. }
+        | ExprIR::Await(inner)
+        | ExprIR::Update { target: inner, .. }
+        | ExprIR::Delete(inner) => erase_type_params_in_expr(inner, params),
+        ExprIR::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            erase_type_params_in_expr(test, params);
+            erase_type_params_in_expr(consequent, params);
+            erase_type_params_in_expr(alternate, params);
+        }
+        ExprIR::Template(parts) => {
+            for part in parts {
+                if let TemplatePart::Expr(e) = part {
+                    erase_type_params_in_expr(e, params);
+                }
+            }
+        }
+        ExprIR::ArrayLit(items) => {
+            for item in items {
+                match item {
+                    SpreadItem::Item(e) | SpreadItem::Spread(e) => {
+                        erase_type_params_in_expr(e, params);
+                    }
+                }
+            }
+        }
+        ExprIR::ObjectLit {
+            type_hint,
+            spread,
+            extra_spreads,
+            fields,
+            computed_fields,
+        } => {
+            if let Some(hint) = type_hint.as_deref()
+                && params.contains(hint)
+            {
+                *type_hint = None;
+            }
+            if let Some(s) = spread {
+                erase_type_params_in_expr(s, params);
+            }
+            for s in extra_spreads {
+                erase_type_params_in_expr(s, params);
+            }
+            for f in fields {
+                erase_type_params_in_expr(&mut f.value, params);
+            }
+            for (k, v) in computed_fields {
+                erase_type_params_in_expr(k, params);
+                erase_type_params_in_expr(v, params);
+            }
+        }
+        ExprIR::Call { callee, args } | ExprIR::New { callee, args } => {
+            erase_type_params_in_expr(callee, params);
+            for arg in args {
+                erase_type_params_in_expr(arg, params);
+            }
+        }
+        ExprIR::MethodCall { receiver, args, .. } => {
+            erase_type_params_in_expr(receiver, params);
+            for arg in args {
+                erase_type_params_in_expr(arg, params);
+            }
+        }
+        ExprIR::ArrowFn {
+            params: fn_params,
+            body,
+            ..
+        } => {
+            for p in fn_params {
+                if let Some(existing) = p.ty.take() {
+                    p.ty = Some(erase_type_params(existing, params));
+                }
+                if let Some(default_val) = &mut p.default_value {
+                    erase_type_params_in_expr(default_val, params);
+                }
+            }
+            match body {
+                ArrowBody::Expr(e) => erase_type_params_in_expr(e, params),
+                ArrowBody::Block(stmts) => erase_type_params_in_stmts(stmts, params),
+            }
+        }
+        ExprIR::Fetch {
+            url, headers, body, ..
+        } => {
+            erase_type_params_in_expr(url, params);
+            if let Some(h) = headers {
+                erase_type_params_in_expr(h, params);
+            }
+            if let Some(b) = body {
+                erase_type_params_in_expr(b, params);
+            }
+        }
+        ExprIR::OptionalChain { object, op } => {
+            erase_type_params_in_expr(object, params);
+            match op {
+                OptionalChainOp::Member(_) => {}
+                OptionalChainOp::Index(idx) => erase_type_params_in_expr(idx, params),
+                OptionalChainOp::Call(args) | OptionalChainOp::MethodCall { args, .. } => {
+                    for arg in args {
+                        erase_type_params_in_expr(arg, params);
+                    }
+                }
+            }
+        }
+        ExprIR::SuperCall(args) => {
+            for arg in args {
+                erase_type_params_in_expr(arg, params);
+            }
+        }
+        ExprIR::StringLit(_)
+        | ExprIR::NumberLit(_)
+        | ExprIR::BoolLit(_)
+        | ExprIR::NullLit
+        | ExprIR::Ident(_)
+        | ExprIR::EventTargetValue
+        | ExprIR::EventTargetChecked
+        | ExprIR::EventKey
+        | ExprIR::StopPropagation
+        | ExprIR::Jsx(_)
+        | ExprIR::NativeRust(_)
+        | ExprIR::RegExpLit { .. }
+        | ExprIR::ImportMeta
+        | ExprIR::SuperMember(_)
+        | ExprIR::Unsupported { .. } => {}
+    }
+}
+
+/// Return `true` if `ty` is the TypeScript `const` type assertion marker (`as const`).
+pub fn is_ts_const_type(ty: &TSType<'_>) -> bool {
+    matches!(
+        ty,
+        TSType::TSTypeReference(type_ref)
+            if type_ref.type_parameters.is_none()
+                && ts_type_name(&type_ref.type_name) == "const"
+    )
+}
 
 /// Lower a TypeScript `interface` declaration into a `TypeDef::Struct`.
 pub fn lower_interface(decl: &TSInterfaceDeclaration<'_>, exported: bool) -> TypeDef {
@@ -18,7 +330,14 @@ pub fn lower_interface_with_extends(
     exported: bool,
     known_structs: &HashMap<String, Vec<FieldDef>>,
 ) -> TypeDef {
-    let own_fields = lower_signatures(&decl.body.body);
+    let tp = collect_ts_type_params(decl.type_parameters.as_deref());
+    let own_fields: Vec<FieldDef> = lower_signatures(&decl.body.body)
+        .into_iter()
+        .map(|mut f| {
+            f.ty = erase_type_params(f.ty, &tp);
+            f
+        })
+        .collect();
     let Some(extends) = decl.extends.as_deref().filter(|e| !e.is_empty()) else {
         return TypeDef::Struct {
             name: decl.id.name.to_string(),
@@ -84,11 +403,18 @@ pub fn lower_enum(decl: &TSEnumDeclaration<'_>, exported: bool) -> TypeDef {
 /// Lower a TypeScript `type` alias declaration into `Struct`, `Enum`, or `Alias`.
 pub fn lower_type_alias(decl: &TSTypeAliasDeclaration<'_>, exported: bool) -> TypeDef {
     let name = decl.id.name.to_string();
+    let tp = collect_ts_type_params(decl.type_parameters.as_deref());
 
     match &decl.type_annotation {
         TSType::TSTypeLiteral(lit) => TypeDef::Struct {
             name,
-            fields: lower_signatures(&lit.members),
+            fields: lower_signatures(&lit.members)
+                .into_iter()
+                .map(|mut f| {
+                    f.ty = erase_type_params(f.ty, &tp);
+                    f
+                })
+                .collect(),
             exported,
         },
         TSType::TSUnionType(union) => {
@@ -111,14 +437,14 @@ pub fn lower_type_alias(decl: &TSTypeAliasDeclaration<'_>, exported: bool) -> Ty
             } else {
                 TypeDef::Alias {
                     name,
-                    target: lower_ts_type(&decl.type_annotation),
+                    target: erase_type_params(lower_ts_type(&decl.type_annotation), &tp),
                     exported,
                 }
             }
         }
         other => TypeDef::Alias {
             name,
-            target: lower_ts_type(other),
+            target: erase_type_params(lower_ts_type(other), &tp),
             exported,
         },
     }
@@ -245,21 +571,85 @@ pub fn lower_ts_type(ty: &TSType<'_>) -> TypeIR {
                 .unwrap_or_default();
 
             match (name.as_str(), args.as_slice()) {
-                ("Array" | "ReadonlyArray" | "Set", [elem]) => {
-                    TypeIR::Array(Box::new(lower_ts_type(elem)))
-                }
-                ("Record" | "Map", [key, val]) => {
+                (
+                    "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Iterable"
+                    | "IterableIterator",
+                    [elem],
+                ) => TypeIR::Array(Box::new(lower_ts_type(elem))),
+                ("Record" | "Map" | "ReadonlyMap" | "WeakMap", [key, val]) => {
                     TypeIR::Map(Box::new(lower_ts_type(key)), Box::new(lower_ts_type(val)))
                 }
-                ("Partial" | "Required" | "Readonly" | "NonNullable" | "Promise", [inner]) => {
-                    lower_ts_type(inner)
-                }
-                ("Pick" | "Omit", [inner, ..]) => lower_ts_type(inner),
+                (
+                    "Partial" | "Required" | "Readonly" | "NonNullable" | "Promise" | "Awaited",
+                    [inner],
+                ) => lower_ts_type(inner),
+                ("Pick" | "Omit" | "Exclude" | "Extract", [inner, ..]) => lower_ts_type(inner),
+                (
+                    "z.infer"
+                    | "z.input"
+                    | "z.output"
+                    | "zod.infer"
+                    | "zod.input"
+                    | "zod.output"
+                    | "ReturnType"
+                    | "Parameters"
+                    | "ConstructorParameters"
+                    | "InstanceType",
+                    _,
+                ) => TypeIR::JsonValue,
+                (
+                    "z.ZodType"
+                    | "z.ZodTypeAny"
+                    | "z.ZodSchema"
+                    | "z.ZodObject"
+                    | "z.ZodString"
+                    | "z.ZodNumber"
+                    | "z.ZodBoolean"
+                    | "z.ZodArray"
+                    | "z.ZodEnum"
+                    | "z.ZodEffects"
+                    | "z.ZodOptional"
+                    | "z.ZodNullable"
+                    | "z.ZodUnion"
+                    | "z.ZodDiscriminatedUnion"
+                    | "z.ZodRecord"
+                    | "z.ZodTuple"
+                    | "z.ZodLiteral"
+                    | "z.ZodDefault"
+                    | "z.ZodCatch"
+                    | "ZodType"
+                    | "ZodTypeAny"
+                    | "ZodSchema"
+                    | "ZodObject"
+                    | "ZodString"
+                    | "ZodNumber"
+                    | "ZodBoolean"
+                    | "ZodArray"
+                    | "ZodEnum"
+                    | "ZodEffects"
+                    | "ZodOptional"
+                    | "ZodNullable"
+                    | "ZodUnion"
+                    | "ZodDiscriminatedUnion"
+                    | "ZodRecord"
+                    | "ZodTuple"
+                    | "ZodLiteral"
+                    | "ZodDefault"
+                    | "ZodCatch",
+                    _,
+                ) => TypeIR::Named("ZodSchema".to_string()),
+                ("z.ZodRawShape" | "ZodRawShape", _) => TypeIR::Map(
+                    Box::new(TypeIR::String),
+                    Box::new(TypeIR::Named("ZodSchema".to_string())),
+                ),
+                ("z.ZodError" | "ZodError", _) => TypeIR::Named("ZodError".to_string()),
+                ("z.ZodIssue" | "ZodIssue", _) => TypeIR::Named("ZodIssue".to_string()),
                 (
                     "ReactNode" | "React.ReactNode" | "JSX.Element" | "ReactElement"
                     | "React.ReactElement",
                     [],
                 ) => TypeIR::Named("ReactNode".to_string()),
+                ("const", []) => TypeIR::Any,
                 _ => TypeIR::Named(name),
             }
         }
@@ -421,7 +811,13 @@ pub fn infer_type_from_expr(expr: &ExprIR, type_env: &HashMap<String, TypeIR>) -
         ExprIR::NumberLit(_) => TypeIR::Number,
         ExprIR::BoolLit(_) => TypeIR::Bool,
         ExprIR::NullLit => TypeIR::Null,
-        ExprIR::Ident(name) => type_env.get(name).cloned().unwrap_or(TypeIR::Any),
+        ExprIR::Ident(name) => type_env.get(name).cloned().unwrap_or_else(|| {
+            if name == "z" {
+                TypeIR::Named("Zod".to_string())
+            } else {
+                TypeIR::Any
+            }
+        }),
         ExprIR::ArrayLit(items) => {
             if let Some(first) = items.first() {
                 let elem_ty = match first {
@@ -447,20 +843,43 @@ pub fn infer_type_from_expr(expr: &ExprIR, type_env: &HashMap<String, TypeIR>) -
             if property == "current" {
                 return infer_type_from_expr(object, type_env);
             }
+            if property == "coerce"
+                && infer_type_from_expr(object, type_env) == TypeIR::Named("Zod".to_string())
+            {
+                return TypeIR::Named("ZodCoerce".to_string());
+            }
             TypeIR::Any
         }
         ExprIR::MethodCall {
             receiver, method, ..
-        } => match method.as_str() {
-            "filter" | "slice" => infer_type_from_expr(receiver, type_env),
-            "find" => match infer_type_from_expr(receiver, type_env) {
-                TypeIR::Array(inner) => TypeIR::Option(inner),
+        } => {
+            let recv_ty = infer_type_from_expr(receiver, type_env);
+            if matches!(
+                &recv_ty,
+                TypeIR::Named(n) if n == "Zod" || n == "ZodCoerce"
+            ) {
+                return TypeIR::Named("ZodSchema".to_string());
+            }
+            if matches!(&recv_ty, TypeIR::Named(n) if n == "ZodSchema") {
+                return match method.as_str() {
+                    "safeParse" | "safeParseAsync" => {
+                        TypeIR::Named("ZodSafeParseResult".to_string())
+                    }
+                    "parse" | "parseAsync" => TypeIR::JsonValue,
+                    _ => TypeIR::Named("ZodSchema".to_string()),
+                };
+            }
+            match method.as_str() {
+                "filter" | "slice" => recv_ty,
+                "find" => match recv_ty {
+                    TypeIR::Array(inner) => TypeIR::Option(inner),
+                    _ => TypeIR::Any,
+                },
+                "trim" | "toUpperCase" | "toLowerCase" | "join" | "toISOString" => TypeIR::String,
+                "includes" | "some" | "every" | "has" => TypeIR::Bool,
                 _ => TypeIR::Any,
-            },
-            "trim" | "toUpperCase" | "toLowerCase" | "join" | "toISOString" => TypeIR::String,
-            "includes" | "some" | "every" | "has" => TypeIR::Bool,
-            _ => TypeIR::Any,
-        },
+            }
+        }
         ExprIR::Index { object, .. } => match infer_type_from_expr(object, type_env) {
             TypeIR::Array(inner) => *inner,
             TypeIR::Map(_, val) => *val,

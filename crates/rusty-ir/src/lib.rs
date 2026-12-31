@@ -272,6 +272,7 @@ mod tests {
                 ],
                 is_async: false,
             }],
+            body_order: vec![],
             native_directives: vec![],
             body: ViewNodeIR::Router {
                 children: vec![
@@ -405,6 +406,7 @@ mod tests {
             }],
             locals: vec![],
             handlers: vec![],
+            body_order: vec![],
             native_directives: vec![],
             body: ViewNodeIR::EscapeHatch {
                 label: "HeaderWidget".to_string(),

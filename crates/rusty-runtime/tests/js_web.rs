@@ -550,3 +550,274 @@ fn worker_image_document_import_meta_event_target_window_and_delete() {
     assert!(!js_delete_json_key(&mut obj, "a"));
     assert_eq!(obj, serde_json::json!({ "b": 2 }));
 }
+
+#[test]
+fn performance_location_uri_base64_microtask_and_promise_helpers() {
+    let perf = js_performance();
+    assert!(perf.now() >= 0.0);
+    perf.mark("start");
+    assert!(perf.get_entries_by_type("mark").is_empty());
+
+    let loc = js_location();
+    assert_eq!(loc.pathname, "/");
+    assert_eq!(loc.origin, "http://localhost");
+
+    let encoded = js_encode_uri_component("hello world/a?b=1&c=2");
+    assert_eq!(encoded, "hello%20world%2Fa%3Fb%3D1%26c%3D2");
+    assert_eq!(js_decode_uri_component(&encoded), "hello world/a?b=1&c=2");
+    assert_eq!(
+        js_encode_uri("https://example.com/a b?q=1"),
+        "https://example.com/a%20b?q=1"
+    );
+
+    let b64 = js_btoa("rusty!");
+    assert_eq!(b64, "cnVzdHkh");
+    assert_eq!(js_atob(&b64), "rusty!");
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_clone = ran.clone();
+    js_queue_microtask(move || {
+        ran_clone.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+    let style = js_get_computed_style(&HTMLElement::new("div"));
+    assert!(style.get_property_value("display").is_empty());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let all = rt.block_on(js_promise_all(vec![1.0_f64, 2.0_f64]));
+    assert_eq!(all, vec![1.0_f64, 2.0_f64]);
+    let settled = rt.block_on(js_promise_all_settled(vec!["ok".to_string()]));
+    assert_eq!(settled[0]["status"], "fulfilled");
+    assert_eq!(settled[0]["value"], "ok");
+    let raced = rt.block_on(js_promise_race(vec![42.0_f64, 99.0_f64]));
+    assert_eq!(raced, 42.0_f64);
+}
+
+#[test]
+fn zustand_store_merge_replace_select_subscribe_and_serde() {
+    let selector = |s: serde_json::Value| s["count"].as_i64().unwrap_or(0);
+    assert_eq!(use_shallow(selector)(serde_json::json!({ "count": 7 })), 7);
+
+    let store0 = zustand_create_0(|| serde_json::json!({ "count": 1, "label": "a" }));
+    assert_eq!(
+        store0.get_state(),
+        serde_json::json!({ "count": 1, "label": "a" })
+    );
+    store0.set_state(serde_json::json!({ "count": 2, "extra": true }));
+    assert_eq!(
+        store0.get_state(),
+        serde_json::json!({ "count": 2, "label": "a", "extra": true })
+    );
+    assert_eq!(store0.select(|s| s["count"].as_i64()), Some(2));
+
+    let mut unsub = store0.subscribe(|_| {});
+    unsub();
+
+    // Non-object replaces object state.
+    store0.set_state(serde_json::json!(42));
+    assert_eq!(store0.get_state(), serde_json::json!(42));
+
+    let serialized = serde_json::to_string(&store0).expect("serialize ZustandStore");
+    let roundtrip: ZustandStore =
+        serde_json::from_str(&serialized).expect("deserialize ZustandStore");
+    assert_eq!(roundtrip.get_state(), serde_json::json!(42));
+
+    // Object replaces non-object state.
+    roundtrip.set_state(serde_json::json!({ "ok": true }));
+    assert_eq!(roundtrip.get_state(), serde_json::json!({ "ok": true }));
+
+    let store1 = zustand_create_1(|set: ZustandSet| {
+        set.call(serde_json::json!({ "from_init": true }));
+        serde_json::json!({ "count": 10 })
+    });
+    assert_eq!(
+        store1.get_state(),
+        serde_json::json!({ "from_init": true, "count": 10 })
+    );
+
+    let store2 = zustand_create_2(|set: ZustandSet, get: ZustandGet| {
+        set.call(serde_json::json!({ "step": 1 }));
+        assert_eq!(get.call(), serde_json::json!({ "step": 1 }));
+        serde_json::json!({ "done": true })
+    });
+    assert_eq!(
+        store2.get_state(),
+        serde_json::json!({ "step": 1, "done": true })
+    );
+
+    let fallback = create(|| serde_json::json!({ "ignored": true }));
+    assert_eq!(fallback.get_state(), serde_json::Value::Null);
+}
+
+#[test]
+fn tsl_nodes_conversions_methods_and_free_functions() {
+    let n = TslNode::from_f64(1.5);
+    assert_eq!(n.value, serde_json::json!(1.5));
+    assert_eq!(TslNode::from_f64(f64::NAN).value, serde_json::Value::Null);
+    assert_eq!(TslNode::from(true).value, serde_json::json!(true));
+    assert_eq!(TslNode::from("uv").value, serde_json::json!("uv"));
+    assert_eq!(
+        TslNode::from(String::from("pos")).value,
+        serde_json::json!("pos")
+    );
+    assert_eq!(
+        TslNode::from(Vector2::new(1.0, 2.0)).value,
+        serde_json::json!([1.0, 2.0])
+    );
+    assert_eq!(
+        TslNode::from(Vector3::new(1.0, 2.0, 3.0)).value,
+        serde_json::json!([1.0, 2.0, 3.0])
+    );
+    assert_eq!(
+        TslNode::from(Vector4::new(1.0, 2.0, 3.0, 4.0)).value,
+        serde_json::json!([1.0, 2.0, 3.0, 4.0])
+    );
+    assert_eq!(
+        TslNode::from(ThreeColor {
+            r: 0.25,
+            g: 0.5,
+            b: 0.75
+        })
+        .value,
+        serde_json::json!([0.25, 0.5, 0.75])
+    );
+
+    let chained: ShaderNodeObject = n
+        .add(1.0)
+        .sub(0.5)
+        .mul(2.0)
+        .div(1.0)
+        .mod_(3.0)
+        .pow(2.0)
+        .min(5.0)
+        .max(0.0)
+        .clamp(0.0, 1.0)
+        .mix(0.5, 0.25)
+        .step(0.1)
+        .smoothstep(0.0, 1.0)
+        .abs()
+        .floor()
+        .ceil()
+        .fract()
+        .round()
+        .sin()
+        .cos()
+        .tan()
+        .sqrt()
+        .exp()
+        .log()
+        .negate()
+        .one_minus()
+        .saturate()
+        .dot(n.clone())
+        .length()
+        .normalize()
+        .equal(1.0)
+        .not_equal(0.0)
+        .less_than(2.0)
+        .greater_than(0.0)
+        .less_than_equal(2.0)
+        .greater_than_equal(0.0)
+        .and(true)
+        .or(false)
+        .not()
+        .assign(0.0)
+        .add_assign(1.0)
+        .sub_assign(1.0)
+        .mul_assign(2.0)
+        .div_assign(2.0)
+        .to_var()
+        .to_const()
+        .to_float()
+        .to_int()
+        .to_vec2()
+        .to_vec3()
+        .to_vec4()
+        .sample(vec2(0.0, 0.0))
+        .level(0.0)
+        .bias(0.0)
+        .grad(0.0, 0.0)
+        .size()
+        .context("ctx")
+        .bypass(n.clone())
+        .element(0);
+    assert_eq!(chained.value, serde_json::json!(1.5));
+
+    let _u: UniformNode = uniform(1.0);
+    let _t: TextureNode = texture(TslNode::default(), vec2(0.0, 0.0));
+    let _t3: Texture3DNode = texture3_d(TslNode::default(), vec3(0.0, 0.0, 0.0));
+    let nodes = [float(1.0), int(2), uint(3), tsl_bool(true)];
+    let _ = (
+        tsl_vec2(&nodes),
+        tsl_vec2_1(1.0),
+        tsl_vec2_2(1.0, 2.0),
+        tsl_vec3(&nodes),
+        tsl_vec3_1(1.0),
+        tsl_vec3_2(1.0, 2.0),
+        tsl_vec3_3(1.0, 2.0, 3.0),
+        tsl_vec4(&nodes),
+        tsl_vec4_1(1.0),
+        tsl_vec4_2(1.0, 2.0),
+        tsl_vec4_3(1.0, 2.0, 3.0),
+        tsl_vec4_4(1.0, 2.0, 3.0, 4.0),
+        vec4(1.0, 2.0, 3.0, 4.0),
+        tsl_texture(&nodes),
+        tsl_texture_1(0),
+        tsl_texture_2(0, 1),
+        tsl_texture_3(0, 1, 2),
+        tsl_texture3d(&nodes),
+        tsl_texture3d_1(0),
+        tsl_texture3d_2(0, 1),
+        tsl_texture3d_3(0, 1, 2),
+        select(true, 1.0, 0.0),
+        if_(true, || {}),
+        fn_(|| 1.0),
+        break_(),
+        continue_(),
+        loop_(10, || {}),
+        exp(1.0),
+        log(1.0),
+        floor(1.0),
+        ceil(1.0),
+        abs(-1.0),
+        sqrt(4.0),
+        sin(0.0),
+        cos(0.0),
+        pow(2.0, 3.0),
+        min(1.0, 2.0),
+        max(1.0, 2.0),
+        clamp(0.5, 0.0, 1.0),
+        mix(0.0, 1.0, 0.5),
+        step(0.5, 0.6),
+        smoothstep(0.0, 1.0, 0.5),
+        attribute("position", "vec3"),
+        working_to_color_space(n.clone(), "srgb"),
+        color_space_to_working(n.clone(), "srgb"),
+        node_object(n),
+        tsl_position_local(),
+    );
+}
+
+#[test]
+fn match_media_global_listeners_three_lazy_and_require_shims() {
+    let win = js_window();
+    let mql_win: MediaQueryList = win.match_media("(prefers-color-scheme: dark)");
+    assert!(!mql_win.matches);
+    assert_eq!(mql_win.media, "(prefers-color-scheme: dark)");
+    mql_win.add_event_listener("change", || {});
+    mql_win.remove_event_listener("change", || {});
+    mql_win.add_listener(|| {});
+    mql_win.remove_listener(|| {});
+
+    let mql = match_media("(min-width: 768px)");
+    assert!(!mql.matches);
+    assert_eq!(mql.media, "(min-width: 768px)");
+
+    add_event_listener("resize", || {});
+    remove_event_listener("resize", || {});
+
+    let _three: ThreeNamespace = js_three();
+    assert_eq!(js_lazy(|| ()), serde_json::Value::Null);
+    assert_eq!(js_require("fs"), serde_json::Value::Null);
+}

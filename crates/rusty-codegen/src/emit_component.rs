@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use rusty_ir::{
-    AppIR, ArrowBody, ComponentIR, ContextDefIR, ExprIR, HelperFnIR, HookIR, StmtIR, TypeIR,
+    AppIR, ArrowBody, ComponentBodyItem, ComponentIR, ContextDefIR, ExprIR, HelperFnIR, HookIR,
+    LocalBindingIR, StmtIR, TypeIR,
 };
 
 use crate::emit_expr::{
@@ -441,6 +442,43 @@ pub(crate) fn emit_component_fn(comp: &ComponentIR, ctx: &CodegenCtx) -> String 
         }
     }
 
+    // If the component took a non-destructured props identifier (e.g. `function Foo(p: Props)`),
+    // clone `props` into `p` before individual prop fields move out of `props`.
+    let mut pre_emitted_locals = HashSet::new();
+    for (idx, local) in comp.locals.iter().enumerate() {
+        if matches!(&local.init, ExprIR::Ident(id) if id == "props") && local.ty.is_none() {
+            let rust_name = var_ident(&local.name);
+            let props_struct_name = sig.and_then(|s| s.props_struct_name.clone());
+            if let Some(pn) = props_struct_name {
+                body_lines.push(format!("{}let {rust_name} = props.clone();", indent(2)));
+                scope.insert(
+                    local.name.clone(),
+                    BindingInfo {
+                        rust_name,
+                        kind: VarKind::Prop,
+                        ty: Some(TypeIR::Named(pn)),
+                        is_fetch_response: false,
+                    },
+                );
+            } else {
+                body_lines.push(format!(
+                    "{}let {rust_name} = serde_json::Value::Null;",
+                    indent(2)
+                ));
+                scope.insert(
+                    local.name.clone(),
+                    BindingInfo {
+                        rust_name,
+                        kind: VarKind::Prop,
+                        ty: Some(TypeIR::JsonValue),
+                        is_fetch_response: false,
+                    },
+                );
+            }
+            pre_emitted_locals.insert(idx);
+        }
+    }
+
     // Bind component props into local variables (unwrapping optional defaults).
     if let Some(sig) = sig {
         for prop in &sig.props {
@@ -516,50 +554,13 @@ pub(crate) fn emit_component_fn(comp: &ComponentIR, ctx: &CodegenCtx) -> String 
         }
     }
 
-    // Emit hooks in declaration order.
-    for hook in &comp.hooks {
-        body_lines.push(emit_hook(hook, ctx, &mut scope, 2));
-    }
-
-    // Emit derived local bindings (marking any binding mutated by a later local init as `mut`).
+    // Detect locals mutated by synchronous initializers/deps before emitting bindings.
     let mut mutated_locals = HashSet::new();
     for local in &comp.locals {
         collect_expr_mutations(&local.init, &mut mutated_locals);
     }
-    for local in &comp.locals {
-        let rust_name = var_ident(&local.name);
-        let init_scope = scope.with_expected_type(local.ty.clone());
-        let init_code = emit_expr_owned(&local.init, ctx, &init_scope);
-        let ty = local
-            .ty
-            .clone()
-            .filter(|t| !matches!(t, TypeIR::Any))
-            .or_else(|| infer_expr_type(&local.init, ctx, &scope));
-        let ty_ann = local
-            .ty
-            .as_ref()
-            .filter(|t| !matches!(t, TypeIR::Any))
-            .map(|t| format!(": {}", type_ir_to_rust(t)))
-            .unwrap_or_default();
-        let mut_kw = if mutated_locals.contains(&local.name) || mutated_locals.contains(&rust_name)
-        {
-            "mut "
-        } else {
-            ""
-        };
-        body_lines.push(format!(
-            "{}let {mut_kw}{rust_name}{ty_ann} = {init_code};",
-            indent(2)
-        ));
-        scope.insert(
-            local.name.clone(),
-            BindingInfo {
-                rust_name,
-                kind: VarKind::Local,
-                ty,
-                is_fetch_response: false,
-            },
-        );
+    for hook in &comp.hooks {
+        collect_hook_mutations(hook, &mut mutated_locals);
     }
 
     // Identify handlers bound to zero-arg DOM events (Submit/Click) so event params lower cleanly.
@@ -598,9 +599,85 @@ pub(crate) fn emit_component_fn(comp: &ComponentIR, ctx: &CodegenCtx) -> String 
         );
     }
 
-    for handler in &comp.handlers {
-        let is_event = handler_is_zero_arg_event(handler, &zero_arg_handlers);
-        body_lines.push(emit_handler(handler, is_event, ctx, &scope, 2));
+    if !comp.body_order.is_empty() {
+        let mut emitted_hooks = HashSet::new();
+        let mut emitted_locals = pre_emitted_locals.clone();
+        let mut emitted_handlers = HashSet::new();
+
+        for item in &comp.body_order {
+            match *item {
+                ComponentBodyItem::Hook(idx) => {
+                    if let Some(hook) = comp.hooks.get(idx)
+                        && emitted_hooks.insert(idx)
+                    {
+                        body_lines.push(emit_hook(hook, ctx, &mut scope, 2));
+                    }
+                }
+                ComponentBodyItem::Local(idx) => {
+                    if let Some(local) = comp.locals.get(idx)
+                        && emitted_locals.insert(idx)
+                    {
+                        body_lines.push(emit_local_binding(
+                            local,
+                            ctx,
+                            &mut scope,
+                            &mutated_locals,
+                            2,
+                        ));
+                    }
+                }
+                ComponentBodyItem::Handler(idx) => {
+                    if let Some(handler) = comp.handlers.get(idx)
+                        && emitted_handlers.insert(idx)
+                    {
+                        let is_event = handler_is_zero_arg_event(handler, &zero_arg_handlers);
+                        body_lines.push(emit_handler(handler, is_event, ctx, &scope, 2));
+                    }
+                }
+            }
+        }
+
+        for (idx, hook) in comp.hooks.iter().enumerate() {
+            if emitted_hooks.insert(idx) {
+                body_lines.push(emit_hook(hook, ctx, &mut scope, 2));
+            }
+        }
+        for (idx, local) in comp.locals.iter().enumerate() {
+            if emitted_locals.insert(idx) {
+                body_lines.push(emit_local_binding(
+                    local,
+                    ctx,
+                    &mut scope,
+                    &mutated_locals,
+                    2,
+                ));
+            }
+        }
+        for (idx, handler) in comp.handlers.iter().enumerate() {
+            if emitted_handlers.insert(idx) {
+                let is_event = handler_is_zero_arg_event(handler, &zero_arg_handlers);
+                body_lines.push(emit_handler(handler, is_event, ctx, &scope, 2));
+            }
+        }
+    } else {
+        for hook in &comp.hooks {
+            body_lines.push(emit_hook(hook, ctx, &mut scope, 2));
+        }
+        for (idx, local) in comp.locals.iter().enumerate() {
+            if !pre_emitted_locals.contains(&idx) {
+                body_lines.push(emit_local_binding(
+                    local,
+                    ctx,
+                    &mut scope,
+                    &mutated_locals,
+                    2,
+                ));
+            }
+        }
+        for handler in &comp.handlers {
+            let is_event = handler_is_zero_arg_event(handler, &zero_arg_handlers);
+            body_lines.push(emit_handler(handler, is_event, ctx, &scope, 2));
+        }
     }
 
     let view_code = emit_view(&comp.body, ctx, &scope, 2);
@@ -632,6 +709,89 @@ pub fn emit_component_file(comp: &ComponentIR, ctx: &CodegenCtx) -> String {
 
     format!(
         "use rusty_runtime::prelude::*;\n#[allow(unused_imports)]\nuse crate::types::*;\n{contexts_import}{helpers_import}{shaders_import}\n{func}\n"
+    )
+}
+
+fn collect_hook_mutations(hook: &HookIR, out: &mut HashSet<String>) {
+    match hook {
+        HookIR::UseState { initial, .. } | HookIR::UseRef { initial, .. } => {
+            collect_expr_mutations(initial, out);
+        }
+        HookIR::UseReducer {
+            reducer, initial, ..
+        } => {
+            collect_expr_mutations(reducer, out);
+            collect_expr_mutations(initial, out);
+        }
+        HookIR::UseDeferredValue { value, .. } => {
+            collect_expr_mutations(value, out);
+        }
+        HookIR::UseMemo { deps, .. } | HookIR::UseCallback { deps, .. } => {
+            for dep in deps {
+                collect_expr_mutations(dep, out);
+            }
+        }
+        HookIR::UseEffect {
+            deps: Some(deps), ..
+        }
+        | HookIR::UseLayoutEffect {
+            deps: Some(deps), ..
+        } => {
+            for dep in deps {
+                collect_expr_mutations(dep, out);
+            }
+        }
+        HookIR::UseEffect { deps: None, .. }
+        | HookIR::UseLayoutEffect { deps: None, .. }
+        | HookIR::UseNavigate { .. }
+        | HookIR::UseParams { .. }
+        | HookIR::UseLocation { .. }
+        | HookIR::UseFrame { .. }
+        | HookIR::UseContext { .. }
+        | HookIR::UseId { .. }
+        | HookIR::UseSearchParams { .. }
+        | HookIR::UseTransition { .. } => {}
+    }
+}
+
+fn emit_local_binding(
+    local: &LocalBindingIR,
+    ctx: &CodegenCtx,
+    scope: &mut Scope,
+    mutated_locals: &HashSet<String>,
+    depth: usize,
+) -> String {
+    let rust_name = var_ident(&local.name);
+    let init_scope = scope.with_expected_type(local.ty.clone());
+    let init_code = emit_expr_owned(&local.init, ctx, &init_scope);
+    let ty = local
+        .ty
+        .clone()
+        .filter(|t| !matches!(t, TypeIR::Any))
+        .or_else(|| infer_expr_type(&local.init, ctx, scope));
+    let ty_ann = local
+        .ty
+        .as_ref()
+        .filter(|t| !matches!(t, TypeIR::Any))
+        .map(|t| format!(": {}", type_ir_to_rust(t)))
+        .unwrap_or_default();
+    let mut_kw = if mutated_locals.contains(&local.name) || mutated_locals.contains(&rust_name) {
+        "mut "
+    } else {
+        ""
+    };
+    scope.insert(
+        local.name.clone(),
+        BindingInfo {
+            rust_name: rust_name.clone(),
+            kind: VarKind::Local,
+            ty,
+            is_fetch_response: false,
+        },
+    );
+    format!(
+        "{}let {mut_kw}{rust_name}{ty_ann} = {init_code};",
+        indent(depth)
     )
 }
 

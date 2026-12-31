@@ -59,9 +59,18 @@ pub fn const_fn_name(name: &str) -> String {
     format!("const_{}", var_ident(name))
 }
 
-/// Sanitize a Rust type name while preserving PascalCase casing.
+/// Sanitize a Rust type name while preserving PascalCase casing and escaping std prelude collisions.
 pub fn type_ident(name: &str) -> String {
-    sanitize_rust_ident(name)
+    let s = sanitize_rust_ident(name);
+    match s.as_str() {
+        "Box" | "Option" | "Result" | "Vec" | "String" | "Copy" | "Clone" | "Send" | "Sync"
+        | "Default" | "Debug" | "Drop" | "Fn" | "FnMut" | "FnOnce" | "From" | "Into"
+        | "Iterator" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Sized" | "Unpin" | "AsRef"
+        | "AsMut" | "ToOwned" | "ToString" | "TryFrom" | "TryInto" | "Future" => {
+            format!("{s}_")
+        }
+        _ => s,
+    }
 }
 
 /// Escape text so it can be placed inside a standard Rust double-quoted string literal.
