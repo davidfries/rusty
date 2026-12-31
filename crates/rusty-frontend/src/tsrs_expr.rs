@@ -40,7 +40,7 @@ use oxc_ast::ast::{
 };
 use oxc_span::GetSpan;
 use rusty_ir::TypeIR;
-use rusty_tsrs::{NodeTypeMatch, ResolvedType, TsrsProject, TypeKind};
+use rusty_tsrs::{NodeTypeMatch, ResolvedType, TsrsProject, TypeKind, TypeSummary, is_user_named_reference};
 
 /// Spans per upstream `types_at_spans` batch call. Smaller than the provider's internal position chunk so a
 /// partially failed response array cannot silently misalign more results than necessary (misalignment is
@@ -71,6 +71,9 @@ pub struct TsrsExprContext {
     pending: RefCell<Vec<(u32, u32)>>,
     pending_seen: RefCell<HashSet<(u32, u32)>>,
     query_errors: Cell<usize>,
+    /// Remaining lazy full-structural span lookups allowed for this file. Summary pre-batching is
+    /// cheap and does not consume this budget; only explicit `expr_type_ir` cache misses do.
+    lazy_budget: Cell<usize>,
 }
 
 impl TsrsExprContext {
@@ -90,6 +93,7 @@ impl TsrsExprContext {
             pending: RefCell::new(Vec::new()),
             pending_seen: RefCell::new(HashSet::new()),
             query_errors: Cell::new(0),
+            lazy_budget: Cell::new(default_lazy_budget()),
         }
     }
 
@@ -103,7 +107,13 @@ impl TsrsExprContext {
         ];
         for candidate in candidates {
             if candidate.is_file()
-                && let Ok(project) = TsrsProject::open_tsconfig(&candidate)
+                && let Ok(project) = TsrsProject::open(rusty_tsrs::ProjectOptions {
+                    max_depth: 3,
+                    max_nodes_per_type: 120,
+                    max_properties: 64,
+                    max_signatures: 4,
+                    ..rusty_tsrs::ProjectOptions::for_tsconfig(&candidate)
+                })
             {
                 return Some(Arc::new(project));
             }
@@ -185,7 +195,40 @@ impl TsrsExprContext {
         if pending.is_empty() {
             return;
         }
-        self.query_spans(&pending);
+        self.query_summaries(&pending);
+    }
+
+    /// Fast summary pre-batch: resolves `type_summaries_at_spans` (no deep `ResolvedType` property
+    /// expansion — milliseconds per file even at 7,000 spans) and caches only spans whose summary
+    /// converts confidently to `TypeIR` (primitives, simple array/optional unions, named user types).
+    /// Unresolved/inconclusive spans stay UN-cached so an explicit later `expr_type_ir` lookup can still
+    /// fetch the full structural type on demand (subject to `lazy_budget`).
+    pub fn query_summaries(&self, spans: &[(u32, u32)]) {
+        const SUMMARY_CHUNK: usize = 2_000;
+        let mut unique = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            let mut seen = HashSet::new();
+            for &sp in spans {
+                if !cache.contains_key(&sp) && seen.insert(sp) {
+                    unique.push(sp);
+                }
+            }
+        }
+        for chunk in unique.chunks(SUMMARY_CHUNK) {
+            let Ok(sums) = self.project.type_summaries_at_spans(&self.file, chunk) else {
+                continue;
+            };
+            if sums.len() != chunk.len() {
+                continue;
+            }
+            let mut cache = self.cache.borrow_mut();
+            for (&sp, sum) in chunk.iter().zip(sums.iter()) {
+                if let Some(ir) = summary_to_type_ir(sum) {
+                    cache.insert(sp, Some(ir));
+                }
+            }
+        }
     }
 
     /// Resolved `TypeIR` for the exact byte span `start..end`, or `None` when tsrs cannot supply a usable
@@ -201,6 +244,11 @@ impl TsrsExprContext {
                 return hit.clone();
             }
         }
+        if self.lazy_budget.get() == 0 {
+            self.cache.borrow_mut().insert((start, end), None);
+            return None;
+        }
+        self.lazy_budget.set(self.lazy_budget.get() - 1);
         let fetched = self.fetch_spans(&[(start, end)]);
         let result = fetched.get(&(start, end)).and_then(|entry| entry.clone());
         self.cache.borrow_mut().insert((start, end), result.clone());
@@ -229,7 +277,7 @@ impl TsrsExprContext {
                 }
                 Ok(_) | Err(_) => {
                     for &span in chunk {
-                        match self.project.type_at_span(&self.file, span.0, span.1) {
+                        match self.project.type_at_span_with_budget(&self.file, span.0, span.1, 80, 3) {
                             Ok(m) => {
                                 out.insert(span, self.convert_match(&m));
                             }
@@ -743,5 +791,91 @@ fn ensure_named_type_index(project: &TsrsProject) {
     for file in files {
         // Per-file isolation: one unreadable/odd file must not abort indexing for the rest.
         let _ = project.index_named_types_in_files([file.as_path()]);
+    }
+}
+
+
+fn default_lazy_budget() -> usize {
+    std::env::var("RUSTY_TSRS_LAZY_LIMIT")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(120)
+}
+
+/// Conservative conversion from a cheap `TypeSummary` into `TypeIR`. Returns `None` when a full
+/// structural lookup is needed to know exact fields/callback signatures.
+fn summary_to_type_ir(sum: &TypeSummary) -> Option<TypeIR> {
+    match sum.kind {
+        TypeKind::Number | TypeKind::NumberLiteral => return Some(TypeIR::Number),
+        TypeKind::String | TypeKind::StringLiteral => return Some(TypeIR::String),
+        TypeKind::Boolean | TypeKind::BooleanLiteral => return Some(TypeIR::Bool),
+        TypeKind::Void => return Some(TypeIR::Void),
+        TypeKind::Null | TypeKind::Undefined | TypeKind::Any | TypeKind::Unknown => return None,
+        _ => {}
+    }
+    // Runtime-shimmed stdlib classes named in summary.
+    if let Some(sym) = sum.symbol_name.as_deref() {
+        match sym {
+            "Date" => return Some(TypeIR::Named("JsDate".to_string())),
+            "RegExp" => return Some(TypeIR::Named("JsRegExp".to_string())),
+            _ => {}
+        }
+        if sym.starts_with("Zod") || sym == "__function" || sym == "__object" {
+            return None;
+        }
+    }
+    if sum.kind == TypeKind::Array {
+        if let Some(elem) = sum.text.strip_suffix("[]") {
+            return simple_named_or_prim(elem.trim()).map(|t| TypeIR::Array(Box::new(t)));
+        }
+        if let Some(inner) = sum.text.strip_prefix("Array<").and_then(|s| s.strip_suffix('>')) {
+            return simple_named_or_prim(inner.trim()).map(|t| TypeIR::Array(Box::new(t)));
+        }
+        return None;
+    }
+    if sum.kind == TypeKind::Union {
+        let parts: Vec<&str> = sum.text.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 && parts.len() <= 16 {
+            let non_null: Vec<&&str> = parts.iter().filter(|p| !matches!(**p, "undefined" | "null")).collect();
+            if non_null.len() + 1 == parts.len() {
+                if non_null.len() == 1
+                    && let Some(inner) = simple_named_or_prim(non_null[0])
+                {
+                    return Some(TypeIR::Option(Box::new(inner)));
+                }
+            } else if non_null.len() == parts.len()
+                && parts.iter().all(|p| p.starts_with('"') || p.starts_with('\''))
+            {
+                return Some(TypeIR::String);
+            }
+        }
+        return None;
+    }
+    if let Some(alias) = sum.alias_name.as_deref()
+        && is_user_named_reference(alias)
+        && !alias.starts_with("Zod")
+        && !alias.starts_with("Promise")
+    {
+        return Some(TypeIR::Named(alias.to_string()));
+    }
+    None
+}
+
+fn simple_named_or_prim(s: &str) -> Option<TypeIR> {
+    match s {
+        "number" => Some(TypeIR::Number),
+        "string" => Some(TypeIR::String),
+        "boolean" => Some(TypeIR::Bool),
+        _ if is_user_named_reference(s) && !s.starts_with("Zod") => Some(TypeIR::Named(s.to_string())),
+        _ => None,
+    }
+}
+
+/// Whether a tsrs-derived `TypeIR` is concrete enough to replace a missing/inferred `Any` fallback.
+pub fn is_concrete_tsrs_type(t: &TypeIR) -> bool {
+    match t {
+        TypeIR::Any | TypeIR::JsonValue | TypeIR::Void => false,
+        TypeIR::Option(inner) => is_concrete_tsrs_type(inner),
+        _ => true,
     }
 }

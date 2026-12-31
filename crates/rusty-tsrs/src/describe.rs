@@ -18,6 +18,7 @@ pub(crate) struct DescribeContext {
     budget: usize,
     /// Types currently on the active recursion stack (for cycle-breaking).
     visiting: HashSet<u32>,
+    max_depth: Option<usize>,
 }
 
 impl DescribeContext {
@@ -25,6 +26,15 @@ impl DescribeContext {
         Self {
             budget,
             visiting: HashSet::new(),
+            max_depth: None,
+        }
+    }
+
+    pub(crate) fn with_budget_and_depth(budget: usize, max_depth: usize) -> Self {
+        Self {
+            budget,
+            visiting: HashSet::new(),
+            max_depth: Some(max_depth),
         }
     }
 }
@@ -98,7 +108,7 @@ impl TsrsProject {
         let kind = TypeKind::from_type_flags(flags);
 
         let is_cycle_or_cutoff = ctx.budget == 0
-            || depth >= self.max_depth
+            || depth >= ctx.max_depth.unwrap_or(self.max_depth)
             || (type_id != 0 && ctx.visiting.contains(&type_id));
         if is_cycle_or_cutoff {
             let text = if type_id != 0 {

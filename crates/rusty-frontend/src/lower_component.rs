@@ -37,6 +37,10 @@ pub struct ModuleImportContext<'a> {
     pub known_shaders: &'a HashMap<String, String>,
     pub known_css_modules: &'a HashMap<String, HashMap<String, String>>,
     pub project_dir: Option<&'a Path>,
+    /// Shared tsrs project for checker-resolved types (None = legacy inference only).
+    pub tsrs_project: Option<std::sync::Arc<rusty_tsrs::TsrsProject>>,
+    /// Absolute source path of the file currently being lowered (for per-file tsrs context).
+    pub tsrs_abs_file: Option<PathBuf>,
     pub assets: Vec<AssetIR>,
     seen_assets: HashMap<String, String>,
     used_asset_dests: HashSet<String>,
@@ -53,6 +57,8 @@ impl<'a> ModuleImportContext<'a> {
             known_shaders,
             known_css_modules,
             project_dir,
+            tsrs_project: None,
+            tsrs_abs_file: None,
             assets: Vec::new(),
             seen_assets: HashMap::new(),
             used_asset_dests: HashSet::new(),
@@ -61,8 +67,9 @@ impl<'a> ModuleImportContext<'a> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct FileImports {
+    tsrs_expr: Option<crate::tsrs_expr::TsrsExprContext>,
     shader_imports: HashMap<String, String>,
     css_modules: HashMap<String, HashMap<String, String>>,
     asset_imports: HashMap<String, String>,
@@ -71,6 +78,7 @@ struct FileImports {
 impl FileImports {
     fn apply_expr<'a, 'b>(&'b self, lowerer: ExprLowerer<'a, 'b>) -> ExprLowerer<'a, 'b> {
         lowerer
+            .with_tsrs_expr(self.tsrs_expr.as_ref())
             .with_shader_imports(&self.shader_imports)
             .with_css_modules(&self.css_modules)
             .with_asset_imports(&self.asset_imports)
@@ -152,7 +160,22 @@ pub fn lower_program_with_context<'a>(
     let mut types = Vec::new();
     let mut classes = Vec::new();
     let mut local_structs = known_types.clone();
-    let mut file_imports = FileImports::default();
+    let tsrs_expr = match (&import_ctx.tsrs_project, &import_ctx.tsrs_abs_file) {
+        (Some(proj), Some(abs))
+            if proj.is_file_in_project(abs)
+                && std::env::var("RUSTY_TSRS").as_deref() != Ok("0") =>
+        {
+            let ctx = crate::tsrs_expr::TsrsExprContext::new(proj.clone(), abs.clone());
+            ctx.collect_from_program(program);
+            ctx.flush_pending();
+            Some(ctx)
+        }
+        _ => None,
+    };
+    let mut file_imports = FileImports {
+        tsrs_expr,
+        ..FileImports::default()
+    };
     let mut constants = Vec::new();
     let mut const_types: HashMap<String, TypeIR> = HashMap::new();
     let mut helpers = Vec::new();

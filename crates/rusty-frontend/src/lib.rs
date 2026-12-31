@@ -253,6 +253,28 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
         collect_struct_defs(program, &mut global_structs);
     }
 
+    // tsrs Phase 1: resolve type declarations (interfaces, aliases, z.infer shapes) through the
+    // TypeScript checker once per project. Skipped entirely when RUSTY_TSRS=0 or no tsconfig found.
+    let tsrs_enabled = std::env::var("RUSTY_TSRS").as_deref() != Ok("0");
+    let tsrs_types_enabled = tsrs_enabled && std::env::var("RUSTY_TSRS_TYPES").as_deref() != Ok("0");
+    let mut tsrs_index = if tsrs_types_enabled {
+        tsrs_types::TsrsTypeIndex::try_open(project_dir)
+    } else {
+        None
+    };
+    if let Some(idx) = tsrs_index.as_mut() {
+        let units: Vec<(&Path, &oxc_ast::ast::Program<'_>)> = scanned
+            .source_files
+            .iter()
+            .map(|(_, abs)| abs.as_path())
+            .zip(parsed.iter().map(|(_, program, _)| program))
+            .collect();
+        idx.collect_from_programs(&units);
+        for (name, fields) in idx.struct_field_map() {
+            global_structs.insert(name, fields);
+        }
+    }
+
     let mut types = Vec::new();
     let mut classes = Vec::new();
     let mut constants = Vec::new();
@@ -290,10 +312,23 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
 
     let mut import_ctx =
         ModuleImportContext::new(&shader_const_names, &known_css_modules, Some(project_dir));
+    import_ctx.tsrs_project = if let Some(idx) = tsrs_index.as_ref() {
+        Some(idx.shared())
+    } else if tsrs_enabled && std::env::var("RUSTY_TSRS_EXPR").as_deref() != Ok("0") {
+        tsrs_expr::TsrsExprContext::for_project(project_dir)
+    } else {
+        None
+    };
+    let rel_to_abs: HashMap<&str, &Path> = scanned
+        .source_files
+        .iter()
+        .map(|(rel, abs)| (rel.as_str(), abs.as_path()))
+        .collect();
 
     for (source_file, program, parse_diags) in parsed {
         diagnostics.extend(parse_diags);
 
+        import_ctx.tsrs_abs_file = rel_to_abs.get(source_file.path).map(|p| p.to_path_buf());
         let module = lower_program_with_context(
             &program,
             source_file,
@@ -334,16 +369,29 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
             })
             .collect();
 
+        let resolve_tsrs_td = |td: &TypeDef| -> TypeDef {
+            let name = match td {
+                TypeDef::Struct { name, .. }
+                | TypeDef::Enum { name, .. }
+                | TypeDef::Alias { name, .. } => name.as_str(),
+            };
+            tsrs_index
+                .as_ref()
+                .and_then(|ix| ix.get(name))
+                .cloned()
+                .unwrap_or_else(|| td.clone())
+        };
         let mut mod_seen_types = HashSet::new();
         let mut mod_types = Vec::new();
         for td in &module.types {
-            let tname = match td {
+            let td_eff = resolve_tsrs_td(td);
+            let tname = match &td_eff {
                 TypeDef::Struct { name, .. }
                 | TypeDef::Enum { name, .. }
                 | TypeDef::Alias { name, .. } => name.clone(),
             };
             if mod_seen_types.insert(tname) {
-                mod_types.push(td.clone());
+                mod_types.push(td_eff);
             }
         }
         let mut mod_seen_classes = HashSet::new();
@@ -400,14 +448,15 @@ pub fn parse_project(project_dir: &Path) -> Result<AppIR> {
             components: mod_components,
         });
 
-        for td in module.types {
-            let tname = match &td {
+        for td in &module.types {
+            let td_eff = resolve_tsrs_td(td);
+            let tname = match &td_eff {
                 TypeDef::Struct { name, .. }
                 | TypeDef::Enum { name, .. }
                 | TypeDef::Alias { name, .. } => name.clone(),
             };
             if seen_type_names.insert(tname) {
-                types.push(td);
+                types.push(td_eff);
             }
         }
         for cls in module.classes {

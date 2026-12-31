@@ -481,7 +481,27 @@ impl TsrsProject {
         start_byte: u32,
         end_byte: u32,
     ) -> Result<NodeTypeMatch> {
-        self.type_at_span_inner(file, start_byte, end_byte, false)
+        self.type_at_span_inner(file, start_byte, end_byte, false, None)
+    }
+
+    /// Like [`Self::type_at_span`], but with an explicit per-lookup expansion budget
+    /// (`max_nodes`, `max_depth`) so high-volume callers cannot trigger deep expansion of
+    /// complex generic types (e.g. Zod method chains) on a single span.
+    pub fn type_at_span_with_budget(
+        &self,
+        file: &Path,
+        start_byte: u32,
+        end_byte: u32,
+        max_nodes: usize,
+        max_depth: usize,
+    ) -> Result<NodeTypeMatch> {
+        self.type_at_span_inner(
+            file,
+            start_byte,
+            end_byte,
+            false,
+            Some((max_nodes, max_depth)),
+        )
     }
 
     /// Resolved type of a TypeScript *type node* span (e.g. `TSTypeReference` `Point`,
@@ -492,7 +512,7 @@ impl TsrsProject {
         start_byte: u32,
         end_byte: u32,
     ) -> Result<NodeTypeMatch> {
-        self.type_at_span_inner(file, start_byte, end_byte, true)
+        self.type_at_span_inner(file, start_byte, end_byte, true, None)
     }
 
     /// Batch resolved types for many `(start_byte, end_byte)` spans in one file.
@@ -612,7 +632,15 @@ impl TsrsProject {
         start_byte: u32,
         end_byte: u32,
         prefer_type_node: bool,
+        budget: Option<(usize, usize)>,
     ) -> Result<NodeTypeMatch> {
+        let describe_one = |resp: &Value| -> Result<ResolvedType> {
+            let mut ctx = match budget {
+                Some((n, d)) => describe::DescribeContext::with_budget_and_depth(n, d),
+                None => describe::DescribeContext::with_budget(self.max_nodes_per_type),
+            };
+            self.describe_type(&mut ctx, resp, 0)
+        };
         let file_key = self.normalize_file_key(file);
         let utf16_pos = self.utf16_position(file, start_byte)?;
         if let Some(index) = self.span_index(&file_key)?
@@ -634,7 +662,7 @@ impl TsrsProject {
                     method,
                     &self.make_params(&[("location", json!(req_handle))]),
                 )?;
-                let ty = self.describe_single_response(&ty_resp)?;
+                let ty = describe_one(&ty_resp)?;
                 return Ok(NodeTypeMatch {
                     ty,
                     exact_span_match: true,
@@ -644,7 +672,7 @@ impl TsrsProject {
             }
         }
         let ty_resp = self.type_response_at_utf16(&file_key, utf16_pos)?;
-        let ty = self.describe_single_response(&ty_resp)?;
+        let ty = describe_one(&ty_resp)?;
         Ok(NodeTypeMatch {
             ty,
             exact_span_match: false,

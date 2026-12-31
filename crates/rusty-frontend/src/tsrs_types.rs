@@ -35,7 +35,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, Program, Statement, TSInterfaceDeclaration, TSTypeAliasDeclaration};
 use oxc_span::GetSpan;
 use rusty_ir::{FieldDef, TypeDef, TypeIR};
-use rusty_tsrs::{ResolvedType, TsrsProject, TypeKind};
+use rusty_tsrs::{ProjectOptions, ResolvedType, TsrsProject, TypeKind};
 
 use crate::lower_types::lower_enum;
 use crate::parser::{SourceFile, parse_ast};
@@ -66,7 +66,13 @@ impl TsrsTypeIndex {
             project_dir.join("frontend/tsconfig.json"),
         ] {
             if candidate.is_file()
-                && let Ok(project) = TsrsProject::open_tsconfig(&candidate)
+                && let Ok(project) = TsrsProject::open(ProjectOptions {
+                    max_depth: 4,
+                    max_nodes_per_type: 800,
+                    max_properties: 64,
+                    max_signatures: 4,
+                    ..ProjectOptions::for_tsconfig(&candidate)
+                })
             {
                 return Some(Self::from_project(project));
             }
@@ -393,6 +399,9 @@ enum ShimAction {
 }
 
 fn shim_action(ty: &ResolvedType) -> Option<ShimAction> {
+    if matches!(ty.kind, TypeKind::Any | TypeKind::Unknown | TypeKind::Never) {
+        return None;
+    }
     let name = ty.symbol_name.as_deref().or(ty.alias_name.as_deref())?;
     Some(match name {
         "Date" => ShimAction::Named("JsDate"),
@@ -510,11 +519,11 @@ fn rewrite_for_shim(ty: &mut ResolvedType, action: ShimAction) {
     match action {
         ShimAction::Named(name) => {
             // Minimal named node: `to_type_ir` turns an unexpanded, nameless-property object with
-            // an alias name into `TypeIR::Named(alias)`.
+            // an alias name into `TypeIR::Named(alias)`. Clear BEFORE setting names.
+            clear_structural_payload(ty);
             ty.kind = TypeKind::Object;
             ty.text = (*name).to_string();
             ty.alias_name = Some((*name).to_string());
-            clear_structural_payload(ty);
             ty.expanded = false;
         }
         ShimAction::UnwrapFirstArg => {
@@ -557,6 +566,7 @@ fn rewrite_for_shim(ty: &mut ResolvedType, action: ShimAction) {
 /// there, so lookups safely fall through to the alias name set by the shim rewrite).
 fn clear_structural_payload(ty: &mut ResolvedType) {
     ty.symbol_name = None;
+    ty.alias_name = None;
     ty.literal = None;
     ty.properties.clear();
     ty.element = None;
@@ -567,11 +577,9 @@ fn clear_structural_payload(ty: &mut ResolvedType) {
     ty.index_value_type = None;
 }
 
-fn any_node(base: &ResolvedType) -> ResolvedType {
-    let mut node = base.clone();
-    node.kind = TypeKind::Any;
-    node.text = "any".to_string();
-    clear_structural_payload(&mut node);
+fn any_node(_base: &ResolvedType) -> ResolvedType {
+    let mut node = ResolvedType::shallow("any".to_string(), TypeKind::Any, 1, 0);
+    node.alias_name = None;
     node.expanded = false;
     node
 }

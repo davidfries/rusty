@@ -26,6 +26,7 @@ pub struct ExprLowerer<'a, 'b> {
     shader_imports: Option<&'b HashMap<String, String>>,
     css_modules: Option<&'b HashMap<String, HashMap<String, String>>>,
     asset_imports: Option<&'b HashMap<String, String>>,
+    tsrs_expr: Option<&'b crate::tsrs_expr::TsrsExprContext>,
     keydown_param: Option<String>,
     destruct_counter: usize,
 }
@@ -38,6 +39,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
             shader_imports: None,
             css_modules: None,
             asset_imports: None,
+            tsrs_expr: None,
             keydown_param: None,
             destruct_counter: 0,
         }
@@ -56,6 +58,19 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
     ) -> Self {
         self.css_modules = Some(modules);
         self
+    }
+
+    /// Attach tsrs-resolved per-file type context for unannotated params/locals.
+    pub fn with_tsrs_expr(mut self, tsrs: Option<&'b crate::tsrs_expr::TsrsExprContext>) -> Self {
+        self.tsrs_expr = tsrs;
+        self
+    }
+
+    /// Query tsrs for an exact AST span type when cached/pre-batched or within lazy budget.
+    pub fn tsrs_type_at(&self, start: u32, end: u32) -> Option<TypeIR> {
+        self.tsrs_expr
+            .and_then(|ctx| ctx.expr_type_ir(start, end))
+            .filter(crate::tsrs_expr::is_concrete_tsrs_type)
     }
 
     /// Attach imported static asset identifier mappings (`local_ident -> "assets/<file>"`).
@@ -425,6 +440,11 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     {
                         ty = Some(asserted_ty);
                     }
+                    if ty.as_ref().is_none_or(|t| !crate::tsrs_expr::is_concrete_tsrs_type(t))
+                        && let Some(t) = self.tsrs_type_at(expr.span().start, expr.span().end)
+                    {
+                        ty = Some(t);
+                    }
                     self.lower_expr_with_hint(expr, type_hint.as_deref())
                 }
                 None => {
@@ -481,9 +501,15 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                     };
                     match &prop.value.kind {
                         BindingPatternKind::BindingIdentifier(id) => {
+                            let mut ty = binding_pattern_type(&prop.value);
+                            if ty.as_ref().is_none_or(|t| !crate::tsrs_expr::is_concrete_tsrs_type(t))
+                                && let Some(t) = self.tsrs_type_at(id.span.start, id.span.end)
+                            {
+                                ty = Some(t);
+                            }
                             out.push(StmtIR::Let {
                                 name: id.name.to_string(),
-                                ty: binding_pattern_type(&prop.value),
+                                ty,
                                 init: member_expr,
                                 mutable,
                             });
@@ -558,7 +584,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         let unwrapped = unwrap_expr(expr);
         match unwrapped {
             Expression::ArrowFunctionExpression(arrow) => {
-                let params = lower_formal_params(&arrow.params);
+                let params = self.lower_formal_params_desugared(&arrow.params).0;
                 let body = if arrow.expression
                     && let Some(Statement::ExpressionStatement(stmt)) =
                         arrow.body.statements.first()
@@ -574,7 +600,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::FunctionExpression(func) => {
-                let params = lower_formal_params(&func.params);
+                let params = self.lower_formal_params_desugared(&func.params).0;
                 let body = func
                     .body
                     .as_ref()
@@ -1319,6 +1345,11 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                         } else {
                             TypeIR::Option(Box::new(inner))
                         });
+                    }
+                    if ty.as_ref().is_none_or(|t| !crate::tsrs_expr::is_concrete_tsrs_type(t))
+                        && let Some(t) = self.tsrs_type_at(id.span.start, id.span.end)
+                    {
+                        ty = Some(t);
                     }
                     out_params.push(ParamIR {
                         name: id.name.to_string(),

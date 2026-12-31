@@ -273,7 +273,7 @@ pub struct ResolvedType {
 
 impl ResolvedType {
     /// Minimal placeholder for a cycle back-edge or depth cutoff.
-    pub(crate) fn shallow(
+    pub fn shallow(
         resp_text: String,
         kind: TypeKind,
         flags: u32,
