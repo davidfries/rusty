@@ -659,6 +659,10 @@ impl<T: Eq + Hash> JsSet<T> {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+
+    pub fn iter(&self) -> std::collections::hash_set::Iter<'_, T> {
+        self.0.iter()
+    }
 }
 
 /// Pure-Rust `crypto` namespace polyfill supporting `randomUUID()`.
@@ -1290,6 +1294,587 @@ pub fn js_val_len(val: &serde_json::Value) -> f64 {
 /// Mirror JavaScript's `Number.isFinite` / `isFinite` on `f64`.
 pub fn js_is_finite(val: f64) -> bool {
     val.is_finite()
+}
+
+// ---------------------------------------------------------------------------
+// JS Map / Set / iterable method compatibility on standard Rust collections
+// ---------------------------------------------------------------------------
+
+/// JavaScript `Map` method compatibility for `std::collections::HashMap`.
+pub trait JsMapExt<K, V, S> {
+    /// JavaScript `Map.delete(key)`. Accepts an owned key or a reference to a key.
+    fn delete<Q>(&mut self, key: Q) -> bool
+    where
+        Q: Borrow<K>;
+
+    /// JavaScript `Map.has(key)`.
+    fn has<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized;
+}
+
+impl<K, V, S> JsMapExt<K, V, S> for HashMap<K, V, S>
+where
+    K: Eq + Hash,
+    S: std::hash::BuildHasher,
+{
+    fn delete<Q>(&mut self, key: Q) -> bool
+    where
+        Q: Borrow<K>,
+    {
+        self.remove(key.borrow()).is_some()
+    }
+
+    fn has<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.contains_key(key)
+    }
+}
+
+/// Compatibility for generated `map.keys().iter()` / `map.values().iter()` chains.
+///
+/// `std::collections::hash_map::Keys` and `Values` are already iterators; calling
+/// `.iter()` on them returns a clone of the iterator so downstream `.map(...)`,
+/// `.cloned()`, and `for ... in` loops continue to work unchanged.
+pub trait JsMapIterExt: Clone {
+    fn iter(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl<K, V> JsMapIterExt for std::collections::hash_map::Keys<'_, K, V> {}
+impl<K, V> JsMapIterExt for std::collections::hash_map::Values<'_, K, V> {}
+
+/// JavaScript `Array`/`Set`-style helpers on `Vec` that do not exist in `std`.
+pub trait JsArrayExt<T> {
+    /// JavaScript `Set.has` / `.includes` equivalent emitted as `.has(&value)`.
+    fn has<Q: ?Sized>(&self, value: &Q) -> bool
+    where
+        T: PartialEq<Q>;
+}
+
+impl<T> JsArrayExt<T> for Vec<T> {
+    fn has<Q: ?Sized>(&self, value: &Q) -> bool
+    where
+        T: PartialEq<Q>,
+    {
+        self.iter().any(|item| item == value)
+    }
+}
+
+/// Key iterator returned by [`JsValueExt::keys`].
+///
+/// Wraps `serde_json::map::Keys` and adds a clone-returning `.iter()` method so
+/// both `keys().cloned().collect()` and `keys().iter()` compile on JSON values.
+#[derive(Clone, Debug)]
+pub struct JsValueKeys<'a> {
+    inner: serde_json::map::Keys<'a>,
+}
+
+impl<'a> JsValueKeys<'a> {
+    pub fn iter(&self) -> Self {
+        self.clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.len() == 0
+    }
+}
+
+impl<'a> Iterator for JsValueKeys<'a> {
+    type Item = &'a String;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for JsValueKeys<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}
+
+impl ExactSizeIterator for JsValueKeys<'_> {}
+impl std::iter::FusedIterator for JsValueKeys<'_> {}
+
+/// Value iterator returned by [`JsValueExt::values`], supporting `.iter()` as well.
+#[derive(Clone, Debug)]
+pub struct JsValueValues<'a> {
+    inner: serde_json::map::Values<'a>,
+}
+
+impl<'a> JsValueValues<'a> {
+    pub fn iter(&self) -> Self {
+        self.clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.len() == 0
+    }
+}
+
+impl<'a> Iterator for JsValueValues<'a> {
+    type Item = &'a serde_json::Value;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for JsValueValues<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}
+
+impl ExactSizeIterator for JsValueValues<'_> {}
+impl std::iter::FusedIterator for JsValueValues<'_> {}
+
+fn empty_json_map() -> &'static serde_json::Map<String, serde_json::Value> {
+    static EMPTY: OnceLock<serde_json::Map<String, serde_json::Value>> = OnceLock::new();
+    EMPTY.get_or_init(serde_json::Map::new)
+}
+
+fn json_param_f64<T: Serialize>(value: T) -> f64 {
+    serde_json::to_value(value)
+        .map(|v| js_as_f64(&v))
+        .unwrap_or(f64::NAN)
+}
+
+/// Prelude extension trait adding JavaScript / JSON ergonomic methods to
+/// `serde_json::Value` for generated code that holds dynamically typed values.
+pub trait JsValueExt {
+    /// Non-null view of the value for optional chaining (`null`/`undefined` -> `None`).
+    fn as_ref(&self) -> Option<&serde_json::Value>;
+
+    /// Iterate array elements (`slice::Iter`). Non-array values yield an empty iterator.
+    ///
+    /// Note: JSON objects do not yield `(key, value)` pairs from this method; the
+    /// `Object.entries` codegen pattern is handled separately by codegen work.
+    fn iter(&self) -> std::slice::Iter<'_, serde_json::Value>;
+
+    /// Object entries as owned `(key, value)` pairs (or array index/value pairs).
+    fn entries(&self) -> Vec<(String, serde_json::Value)>;
+
+    /// Length of an array, string (character count), or object key set; `0` otherwise.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool;
+
+    fn keys(&self) -> JsValueKeys<'_>;
+
+    fn values(&self) -> JsValueValues<'_>;
+
+    /// Convert an array into a `Vec` of elements (empty for non-arrays).
+    fn to_vec(&self) -> Vec<serde_json::Value>;
+
+    /// Return the current state snapshot (`self` cloned).
+    fn get_state(&self) -> serde_json::Value;
+
+    /// JS `Array.includes` / string substring / `Set` membership check.
+    fn contains<T: Serialize + ?Sized>(&self, needle: &T) -> bool;
+
+    /// JS `Set.has` / `Map.has` / key membership on JSON values.
+    fn has<T: Serialize + ?Sized>(&self, key: &T) -> bool;
+
+    /// Optional-style presence: `true` when not `null`.
+    fn is_some(&self) -> bool;
+
+    /// Optional-style absence: `true` when `null`.
+    fn is_none(&self) -> bool;
+
+    fn abs(&self) -> f64;
+    fn round(&self) -> f64;
+    fn floor(&self) -> f64;
+    fn ceil(&self) -> f64;
+    fn sqrt(&self) -> f64;
+    fn ln(&self) -> f64;
+    fn log2(&self) -> f64;
+    fn log10(&self) -> f64;
+    fn signum(&self) -> f64;
+    fn hypot<T: Serialize>(&self, other: T) -> f64;
+    fn min<T: Serialize>(&self, other: T) -> f64;
+    fn max<T: Serialize>(&self, other: T) -> f64;
+
+    fn trim(&self) -> String;
+    fn trim_start(&self) -> String;
+    fn trim_end(&self) -> String;
+    fn to_lowercase(&self) -> String;
+    fn to_uppercase(&self) -> String;
+    fn starts_with<P: AsRef<str>>(&self, prefix: P) -> bool;
+    fn ends_with<P: AsRef<str>>(&self, suffix: P) -> bool;
+    fn join(&self, sep: &str) -> String;
+    fn split<'s, 'p>(&'s self, sep: &'p str) -> std::str::Split<'s, &'p str>;
+    fn replacen(&self, from: &str, to: &str, count: usize) -> String;
+    fn chars(&self) -> std::vec::IntoIter<char>;
+    fn close(&self) -> serde_json::Value;
+    fn delete<K: Serialize>(&self, key: K) -> bool;
+    fn unwrap_or(&self, default: f64) -> f64;
+
+    /// State/store snapshot setters on JSON values. Because generated snapshots are
+    /// frequently immutable `let` bindings or temporaries, these take `&self` and
+    /// return the merged/updated `Value` snapshot.
+    fn set<P: Serialize>(&self, partial: P) -> serde_json::Value;
+    fn set_state<P: Serialize>(&self, partial: P) -> serde_json::Value;
+    fn patch<P: Serialize>(&self, partial: P) -> serde_json::Value;
+    fn update_doc<P: Serialize>(&self, partial: P) -> serde_json::Value;
+
+    /// Set.add / classList.add compatibility: returns an array including `item`.
+    fn add<T: Serialize>(&self, item: T) -> serde_json::Value;
+
+    /// Map.insert-shaped statement compatibility on JSON values (no-op on shared
+    /// snapshots so it never requires `&mut` bindings in generated closures).
+    fn insert<K: Serialize, V: Serialize>(&self, key: K, value: V);
+
+    /// Remove-shaped lookup returning the targeted value (`Null` when absent).
+    fn remove<K: Serialize>(&self, key: K) -> serde_json::Value;
+
+    /// Append to a JSON array in place, returning the new length.
+    fn push<T: Serialize>(&mut self, item: T) -> usize;
+
+    fn reverse(&mut self);
+    fn sort(&mut self);
+}
+
+fn shallow_merge_json(base: &serde_json::Value, partial: serde_json::Value) -> serde_json::Value {
+    match (base, partial) {
+        (serde_json::Value::Object(current), serde_json::Value::Object(updates)) => {
+            let mut merged = current.clone();
+            for (k, v) in updates {
+                merged.insert(k, v);
+            }
+            serde_json::Value::Object(merged)
+        }
+        (_, next) => next,
+    }
+}
+
+impl JsValueExt for serde_json::Value {
+    fn as_ref(&self) -> Option<&serde_json::Value> {
+        if self.is_null() { None } else { Some(self) }
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, serde_json::Value> {
+        js_iter(self).iter()
+    }
+
+    fn entries(&self) -> Vec<(String, serde_json::Value)> {
+        match self {
+            serde_json::Value::Object(map) => {
+                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+            serde_json::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            serde_json::Value::Array(items) => items.len(),
+            serde_json::Value::String(s) => s.chars().count(),
+            serde_json::Value::Object(map) => map.len(),
+            _ => 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            serde_json::Value::Array(items) => items.is_empty(),
+            serde_json::Value::String(s) => s.is_empty(),
+            serde_json::Value::Object(map) => map.is_empty(),
+            serde_json::Value::Null => true,
+            _ => false,
+        }
+    }
+
+    fn keys(&self) -> JsValueKeys<'_> {
+        let map: &serde_json::Map<String, serde_json::Value> = match self.as_object() {
+            Some(map) => map,
+            None => empty_json_map(),
+        };
+        JsValueKeys { inner: map.keys() }
+    }
+
+    fn values(&self) -> JsValueValues<'_> {
+        let map: &serde_json::Map<String, serde_json::Value> = match self.as_object() {
+            Some(map) => map,
+            None => empty_json_map(),
+        };
+        JsValueValues {
+            inner: map.values(),
+        }
+    }
+
+    fn to_vec(&self) -> Vec<serde_json::Value> {
+        self.as_array().cloned().unwrap_or_default()
+    }
+
+    fn get_state(&self) -> serde_json::Value {
+        self.clone()
+    }
+
+    fn contains<T: Serialize + ?Sized>(&self, needle: &T) -> bool {
+        let target = serde_json::to_value(needle).unwrap_or(serde_json::Value::Null);
+        match self {
+            serde_json::Value::Array(items) => items.contains(&target),
+            serde_json::Value::String(s) => s.contains(js_as_string(&target).as_str()),
+            serde_json::Value::Object(map) => match &target {
+                serde_json::Value::String(k) => map.contains_key(k),
+                other => map.values().any(|v| v == other),
+            },
+            _ => false,
+        }
+    }
+
+    fn has<T: Serialize + ?Sized>(&self, key: &T) -> bool {
+        self.contains(key)
+    }
+
+    fn is_some(&self) -> bool {
+        !self.is_null()
+    }
+
+    fn is_none(&self) -> bool {
+        self.is_null()
+    }
+
+    fn abs(&self) -> f64 {
+        js_as_f64(self).abs()
+    }
+
+    fn round(&self) -> f64 {
+        js_as_f64(self).round()
+    }
+
+    fn floor(&self) -> f64 {
+        js_as_f64(self).floor()
+    }
+
+    fn ceil(&self) -> f64 {
+        js_as_f64(self).ceil()
+    }
+
+    fn sqrt(&self) -> f64 {
+        js_as_f64(self).sqrt()
+    }
+
+    fn ln(&self) -> f64 {
+        js_as_f64(self).ln()
+    }
+
+    fn log2(&self) -> f64 {
+        js_as_f64(self).log2()
+    }
+
+    fn log10(&self) -> f64 {
+        js_as_f64(self).log10()
+    }
+
+    fn signum(&self) -> f64 {
+        js_as_f64(self).signum()
+    }
+
+    fn hypot<T: Serialize>(&self, other: T) -> f64 {
+        js_as_f64(self).hypot(json_param_f64(other))
+    }
+
+    fn min<T: Serialize>(&self, other: T) -> f64 {
+        js_as_f64(self).min(json_param_f64(other))
+    }
+
+    fn max<T: Serialize>(&self, other: T) -> f64 {
+        js_as_f64(self).max(json_param_f64(other))
+    }
+
+    fn trim(&self) -> String {
+        js_as_string(self).trim().to_string()
+    }
+
+    fn trim_start(&self) -> String {
+        js_as_string(self).trim_start().to_string()
+    }
+
+    fn trim_end(&self) -> String {
+        js_as_string(self).trim_end().to_string()
+    }
+
+    fn to_lowercase(&self) -> String {
+        js_as_string(self).to_lowercase()
+    }
+
+    fn to_uppercase(&self) -> String {
+        js_as_string(self).to_uppercase()
+    }
+
+    fn starts_with<P: AsRef<str>>(&self, prefix: P) -> bool {
+        js_as_string(self).starts_with(prefix.as_ref())
+    }
+
+    fn ends_with<P: AsRef<str>>(&self, suffix: P) -> bool {
+        js_as_string(self).ends_with(suffix.as_ref())
+    }
+
+    fn join(&self, sep: &str) -> String {
+        match self {
+            serde_json::Value::Array(items) => {
+                items.iter().map(js_as_string).collect::<Vec<_>>().join(sep)
+            }
+            serde_json::Value::String(s) => s.clone(),
+            other => js_as_string(other),
+        }
+    }
+
+    fn split<'s, 'p>(&'s self, sep: &'p str) -> std::str::Split<'s, &'p str> {
+        match self.as_str() {
+            Some(s) => s.split(sep),
+            None => "".split(sep),
+        }
+    }
+
+    fn replacen(&self, from: &str, to: &str, count: usize) -> String {
+        js_as_string(self).replacen(from, to, count)
+    }
+
+    fn chars(&self) -> std::vec::IntoIter<char> {
+        js_as_string(self).chars().collect::<Vec<_>>().into_iter()
+    }
+
+    fn close(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    fn delete<K: Serialize>(&self, key: K) -> bool {
+        let key_str = serde_json::to_value(key)
+            .map(|v| js_as_string(&v))
+            .unwrap_or_default();
+        self.as_object().is_some_and(|m| m.contains_key(&key_str))
+    }
+
+    fn unwrap_or(&self, default: f64) -> f64 {
+        if self.is_null() {
+            default
+        } else {
+            js_as_f64(self)
+        }
+    }
+
+    fn set<P: Serialize>(&self, partial: P) -> serde_json::Value {
+        self.set_state(partial)
+    }
+
+    fn set_state<P: Serialize>(&self, partial: P) -> serde_json::Value {
+        let next = serde_json::to_value(partial).unwrap_or(serde_json::Value::Null);
+        shallow_merge_json(self, next)
+    }
+
+    fn patch<P: Serialize>(&self, partial: P) -> serde_json::Value {
+        self.set_state(partial)
+    }
+
+    fn update_doc<P: Serialize>(&self, partial: P) -> serde_json::Value {
+        let next = serde_json::to_value(partial).unwrap_or(serde_json::Value::Null);
+        if let (serde_json::Value::Object(obj), serde_json::Value::Object(updates)) = (self, &next)
+            && let Some(serde_json::Value::Object(doc)) = obj.get("doc")
+        {
+            let mut merged_doc = doc.clone();
+            for (k, v) in updates {
+                merged_doc.insert(k.clone(), v.clone());
+            }
+            let mut merged = obj.clone();
+            merged.insert("doc".to_string(), serde_json::Value::Object(merged_doc));
+            return serde_json::Value::Object(merged);
+        }
+        shallow_merge_json(self, next)
+    }
+
+    fn add<T: Serialize>(&self, item: T) -> serde_json::Value {
+        let value = serde_json::to_value(item).unwrap_or(serde_json::Value::Null);
+        let mut arr = self.as_array().cloned().unwrap_or_default();
+        if !arr.contains(&value) {
+            arr.push(value);
+        }
+        serde_json::Value::Array(arr)
+    }
+
+    fn insert<K: Serialize, V: Serialize>(&self, _key: K, _value: V) {}
+
+    fn remove<K: Serialize>(&self, key: K) -> serde_json::Value {
+        let key_val = serde_json::to_value(key).unwrap_or(serde_json::Value::Null);
+        match self {
+            serde_json::Value::Array(items) => {
+                if let Some(idx) = key_val.as_u64() {
+                    return items
+                        .get(idx as usize)
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                }
+                let text = js_as_string(&key_val);
+                items
+                    .iter()
+                    .find(|v| js_as_string(v) == text)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            }
+            serde_json::Value::Object(map) => map
+                .get(js_as_string(&key_val).as_str())
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            _ => serde_json::Value::Null,
+        }
+    }
+
+    fn push<T: Serialize>(&mut self, item: T) -> usize {
+        if self.is_null() {
+            *self = serde_json::Value::Array(Vec::new());
+        }
+        if let Some(arr) = self.as_array_mut() {
+            let value = serde_json::to_value(item).unwrap_or(serde_json::Value::Null);
+            arr.push(value);
+            arr.len()
+        } else {
+            0
+        }
+    }
+
+    fn reverse(&mut self) {
+        if let Some(arr) = self.as_array_mut() {
+            arr.reverse();
+        }
+    }
+
+    fn sort(&mut self) {
+        if let Some(arr) = self.as_array_mut() {
+            arr.sort_by(|a, b| match (a.as_f64(), b.as_f64()) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                _ => js_as_string(a).cmp(&js_as_string(b)),
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

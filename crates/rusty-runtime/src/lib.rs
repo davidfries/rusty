@@ -84,7 +84,7 @@ pub mod prelude {
         three_const,
     };
     pub use crate::headless::HeadlessApp;
-    pub use crate::hooks::{Callback, Cx, EffectCleanup, RefHandle, StateSetter};
+    pub use crate::hooks::{Callback, Cx, EffectCleanup, RefAsMut, RefHandle, RefMut, StateSetter};
     pub use crate::http::{FetchOptions, FetchResponse, Response, fetch, fetch_with, spawn_async};
     pub use crate::js_web::{
         AbortController, AbortSignal, AnalyserNode, ArrayBuffer, AudioBuffer, AudioContext,
@@ -92,9 +92,10 @@ pub mod prelude {
         CanvasGradient, CanvasRenderingContext2D, ChangeEvent, DOMRect, DataView, DomEvent,
         ErrorInfo, File, Float32Array, FontFace, FontFaceSet, GainNode, HTMLAudioElement,
         HTMLCanvasElement, HTMLElement, HTMLImageElement, HTMLInputElement, IUniform, ImageData,
-        IntlDateTimeFormat, IntlNumberFormat, JsCrypto, JsCss, JsDate, JsDocument, JsEventTarget,
-        JsImportMeta, JsIntl, JsLocation, JsNavigator, JsPerformance, JsPromiseStub, JsRegExp,
-        JsSet, JsUrl, JsWebAssembly, JsWindow, JsWorker, KeyboardEvent, MediaDevices,
+        IntlDateTimeFormat, IntlNumberFormat, JsArrayExt, JsCrypto, JsCss, JsDate, JsDocument,
+        JsEventTarget, JsImportMeta, JsIntl, JsLocation, JsMapExt, JsMapIterExt, JsNavigator,
+        JsPerformance, JsPromiseStub, JsRegExp, JsSet, JsUrl, JsValueExt, JsValueKeys,
+        JsValueValues, JsWebAssembly, JsWindow, JsWorker, KeyboardEvent, MediaDevices,
         MediaQueryList, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack, Path2D, Promise,
         ResizeObserver, ScriptProcessorNode, TextDecoder, TextEncoder, TextMetrics, ThreeDataUtils,
         ThreeNamespace, URLSearchParams, Uint8Array, WebSocket, Window, add_event_listener,

@@ -1,5 +1,6 @@
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -139,6 +140,108 @@ impl<T: Send + Sync + 'static> RefHandle<T> {
     pub fn update(&self, f: impl FnOnce(&mut T)) {
         let mut guard = self.slot.lock().expect("ref mutex poisoned");
         f(&mut guard);
+    }
+}
+
+impl<T: RefAsMut> RefHandle<T> {
+    /// Mutably borrow the payload inside this ref (`as_mut().unwrap()`).
+    ///
+    /// For `RefHandle<Option<U>>` this mirrors JavaScript's non-null assertion on
+    /// an optional `ref.current` and returns `None` when the ref holds `None`. For
+    /// direct payloads such as `RefHandle<serde_json::Value>` it borrows the value
+    /// itself. Mutations are written back to the shared slot when the returned
+    /// [`RefMut`] guard is dropped (typically at the end of the statement).
+    pub fn as_mut(&self) -> Option<RefMut<T>> {
+        let target = {
+            let guard = self.slot.lock().expect("ref mutex poisoned");
+            guard.clone_target()?
+        };
+        Some(RefMut {
+            slot: Arc::clone(&self.slot),
+            value: Some(target),
+        })
+    }
+}
+
+/// Inner payload types that can be exposed through [`RefHandle::as_mut`].
+pub trait RefAsMut: Clone {
+    type Target;
+
+    fn clone_target(&self) -> Option<Self::Target>;
+    fn write_target(&mut self, target: Self::Target);
+}
+
+impl<T: Clone> RefAsMut for Option<T> {
+    type Target = T;
+
+    fn clone_target(&self) -> Option<Self::Target> {
+        self.clone()
+    }
+
+    fn write_target(&mut self, target: Self::Target) {
+        *self = Some(target);
+    }
+}
+
+impl RefAsMut for serde_json::Value {
+    type Target = serde_json::Value;
+
+    fn clone_target(&self) -> Option<Self::Target> {
+        Some(self.clone())
+    }
+
+    fn write_target(&mut self, target: Self::Target) {
+        *self = target;
+    }
+}
+
+/// Mutable borrow handle returned by [`RefHandle::as_mut`].
+///
+/// Because `RefHandle` is backed by `Arc<Mutex<_>>`, a plain `&mut T` cannot be
+/// returned safely after releasing the lock. `RefMut` snapshots the target value
+/// without holding the lock and commits it back on drop. This lets callers mutate
+/// fields (`handle.as_mut().unwrap().field = ...`) on `&self` handles — including
+/// handles captured by `Fn` callbacks — while avoiding reentrant lock deadlocks
+/// when the same statement also reads the ref via `get()`.
+pub struct RefMut<T: RefAsMut> {
+    slot: Arc<Mutex<T>>,
+    value: Option<T::Target>,
+}
+
+impl<T: RefAsMut> Deref for RefMut<T> {
+    type Target = T::Target;
+
+    fn deref(&self) -> &Self::Target {
+        self.value
+            .as_ref()
+            .expect("RefMut value must be present before drop")
+    }
+}
+
+impl<T: RefAsMut> DerefMut for RefMut<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value
+            .as_mut()
+            .expect("RefMut value must be present before drop")
+    }
+}
+
+impl<T> std::fmt::Debug for RefMut<T>
+where
+    T: RefAsMut,
+    T::Target: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RefMut").field(&self.value).finish()
+    }
+}
+
+impl<T: RefAsMut> Drop for RefMut<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            let mut guard = self.slot.lock().expect("ref mutex poisoned");
+            guard.write_target(value);
+        }
     }
 }
 
@@ -805,6 +908,62 @@ impl Cx {
 mod tests {
     use super::*;
     use crate::vdom::{empty, text};
+
+    #[test]
+    fn ref_handle_as_mut_updates_some_and_skips_none() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct Drag {
+            width: f64,
+            frame: u32,
+        }
+
+        let empty_ref: RefHandle<Option<Drag>> = RefHandle::new(None);
+        assert!(empty_ref.as_mut().is_none());
+        assert_eq!(empty_ref.get(), None);
+
+        let handle: RefHandle<Option<Drag>> = RefHandle::new(Some(Drag {
+            width: 120.0,
+            frame: 0,
+        }));
+
+        // Field assignment through `as_mut().unwrap()` persists after statement end.
+        handle.as_mut().unwrap().width = 240.0;
+        assert_eq!(handle.get().as_ref().unwrap().width, 240.0);
+
+        // Reading the same ref inside the mutation RHS must not deadlock.
+        handle.as_mut().unwrap().frame = handle.get().as_ref().unwrap().frame + 1;
+        assert_eq!(handle.get().as_ref().unwrap().frame, 1);
+
+        // Captured by value inside an `Fn` callback (`&self` method).
+        let cb_handle = handle.clone();
+        let bump = Callback::new(move |_: ()| {
+            cb_handle.as_mut().unwrap().width += 10.0;
+        });
+        bump.call(());
+        bump.call(());
+        assert_eq!(handle.get().as_ref().unwrap().width, 260.0);
+
+        // `RefMut` derefs to the payload and commits once on drop.
+        {
+            let mut guard = handle.as_mut().unwrap();
+            guard.width = 300.0;
+            guard.frame = 9;
+            // Still uncommitted in the slot until the guard drops.
+            assert_eq!(handle.get().as_ref().unwrap().width, 260.0);
+        }
+        assert_eq!(
+            handle.get(),
+            Some(Drag {
+                width: 300.0,
+                frame: 9
+            })
+        );
+
+        // Direct Value payload refs also support `as_mut().unwrap()`.
+        let heap: RefHandle<serde_json::Value> = RefHandle::new(serde_json::json!([1, 2, 3]));
+        heap.as_mut().unwrap()[1] = serde_json::json!(42);
+        assert_eq!(heap.get(), serde_json::json!([1, 42, 3]));
+    }
 
     #[test]
     fn use_state_ref_and_sibling_scoping() {

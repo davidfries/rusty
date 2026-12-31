@@ -112,6 +112,187 @@ fn audio_context_decodes_16bit_pcm_wav() {
 }
 
 #[test]
+fn js_map_array_and_set_method_compatibility() {
+    // HashMap.delete and HashMap.has via prelude-exported JsMapExt.
+    let mut map: HashMap<String, serde_json::Value> = HashMap::new();
+    map.insert("alpha".to_string(), serde_json::json!(1));
+    map.insert("beta".to_string(), serde_json::json!(2));
+    assert!(map.has(&"alpha".to_string()));
+    assert!(map.has("beta")); // &str lookup via Borrow
+    assert!(!map.has("missing"));
+    assert!(map.delete("alpha".to_string()));
+    assert!(!map.delete("alpha".to_string()));
+    let beta_key = "beta".to_string();
+    let beta_ref = &beta_key;
+    assert!(map.delete(beta_ref)); // &String reference accepted via Borrow
+    assert!(map.is_empty());
+
+    // HashMap keys()/values() .iter() compatibility via JsMapIterExt.
+    let mut other = HashMap::new();
+    other.insert("x".to_string(), 10);
+    other.insert("y".to_string(), 20);
+    let mut keys: Vec<String> = other.keys().iter().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, vec!["x".to_string(), "y".to_string()]);
+    let mut vals: Vec<i32> = other.values().iter().copied().collect();
+    vals.sort();
+    assert_eq!(vals, vec![10, 20]);
+    let mut seen = 0;
+    for _k in other.keys().iter() {
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+
+    // JsSet.iter and Vec.has.
+    let set = JsSet::new(vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(set.iter().count(), 2);
+    assert!(set.iter().any(|s| s == "b"));
+    let items = vec!["a".to_string(), "b".to_string()];
+    assert!(items.has("a"));
+    assert!(!items.has("z"));
+    let values = vec![serde_json::json!(1), serde_json::json!(2)];
+    assert!(values.has(&serde_json::json!(2)));
+    assert!(!values.has("not-there"));
+}
+
+#[test]
+fn js_value_extension_methods_cover_generated_shapes() {
+    use serde_json::{Value, json};
+
+    // as_ref: non-null -> Some(&Value), null -> None.
+    let obj = json!({"theme": "dark", "id": "abc"});
+    assert_eq!(
+        obj.as_ref().map(|opt| opt["theme"].clone()),
+        Some(json!("dark"))
+    );
+    assert_eq!(Value::Null.as_ref(), None);
+    let via_and_then = json!([10, 20]).as_ref().and_then(|opt| opt.get(1).cloned());
+    assert_eq!(via_and_then, Some(json!(20)));
+    assert!(obj.as_ref().is_some());
+    assert!(Value::Null.is_none());
+    assert!(!Value::Null.is_some());
+    assert!(obj.is_some());
+
+    // len / is_empty / to_vec / iter array shapes.
+    let arr = json!([3, 1, 2]);
+    assert_eq!(arr.len(), 3);
+    assert_eq!((arr.len() as f64), 3.0_f64);
+    assert_eq!(json!("héllo").len(), 5);
+    assert_eq!(obj.len(), 2);
+    assert_eq!(Value::Null.len(), 0);
+    assert!(Value::Null.is_empty());
+    assert!(!arr.is_empty());
+    assert_eq!(arr.to_vec(), vec![json!(3), json!(1), json!(2)]);
+    let doubled: Vec<Value> = arr.iter().map(|v| json!(js_as_f64(v) * 2.0)).collect();
+    assert_eq!(doubled, vec![json!(6.0), json!(2.0), json!(4.0)]);
+    let enumerated: Vec<usize> = arr.iter().enumerate().map(|(i, _)| i).collect();
+    assert_eq!(enumerated, vec![0, 1, 2]);
+    let mut sum = 0.0;
+    for v in arr.iter() {
+        sum += js_as_f64(v);
+    }
+    assert_eq!(sum, 6.0);
+    assert_eq!(obj.iter().count(), 0);
+
+    // keys / values (both .cloned() and .iter() chains).
+    let mut keys: Vec<String> = obj.keys().cloned().collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, vec!["id".to_string(), "theme".to_string()]);
+    assert_eq!(obj.keys().len(), 2);
+    assert_eq!(obj.keys().iter().count(), 2);
+    assert_eq!(Value::Null.keys().count(), 0);
+    assert_eq!(obj.values().count(), 2);
+    assert_eq!(obj.values().iter().count(), 2);
+    let vals: Vec<Value> = obj.values().cloned().collect();
+    assert_eq!(vals.len(), 2);
+
+    // contains / has with references to String, &str, and Value.
+    let tags = json!(["radar", "mrms"]);
+    let id = "radar".to_string();
+    assert!(tags.contains(&id));
+    assert!(tags.has(&id));
+    assert!(tags.has("mrms"));
+    assert!(!tags.contains(&"hail".to_string()));
+    assert!(json!({"radar": true}).has("radar"));
+    assert!(json!("hello world").contains("lo w"));
+    assert_eq!(arr.get_state(), arr);
+
+    // Numeric helpers.
+    assert_eq!(json!(-4.5).abs(), 4.5);
+    assert_eq!(json!(4.5).round(), 5.0);
+    assert_eq!(json!(4.5).floor(), 4.0);
+    assert_eq!(json!(4.2).ceil(), 5.0);
+    assert_eq!(json!(9.0).sqrt(), 3.0);
+    assert_eq!(json!(3.0).hypot(4.0_f64), 5.0);
+    assert_eq!(json!(10.0).min(4.0_f64), 4.0);
+    assert_eq!(json!(2.0).min(json!(5.0)), 2.0);
+    assert_eq!(json!(2.0).max(5.0_f64), 5.0);
+    assert_eq!(json!(std::f64::consts::E).ln().round(), 1.0);
+
+    // String helpers.
+    assert_eq!(json!("  Hello \n").trim(), "Hello");
+    assert_eq!(json!("  Hello ").trim_start(), "Hello ");
+    assert_eq!(json!("  Hello ").trim_end(), "  Hello");
+    assert_eq!(json!("AbC").to_lowercase(), "abc");
+    assert_eq!(json!("AbC").to_uppercase(), "ABC");
+    assert!(json!("station:123").starts_with("station:"));
+    assert!(json!("hello.rs").ends_with(".rs"));
+    assert_eq!(json!(["a", "b", "c"]).join(", "), "a, b, c");
+    let parts: Vec<String> = json!("a/b/c").split("/").map(|s| s.to_string()).collect();
+    assert_eq!(
+        parts,
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
+    assert_eq!(json!("a b b").replacen(" ", "_", 1), "a_b b");
+    assert_eq!(json!(-3.0).signum(), -1.0);
+    assert_eq!(
+        json!("abc").chars().nth(1).map(|c| c.to_string()),
+        Some("b".to_string())
+    );
+    assert_eq!(obj.close(), Value::Null);
+    assert!(obj.delete("theme"));
+    assert!(!obj.delete("missing"));
+    assert_eq!(Value::Null.unwrap_or(2.5), 2.5);
+    assert_eq!(json!(4.0).unwrap_or(2.5), 4.0);
+
+    // Store snapshot updates on immutable bindings, temporaries, and Fn callbacks.
+    let immutable_state = json!({"playing": true, "count": 1});
+    let next_state = immutable_state.patch(json!({"playing": false}));
+    assert_eq!(next_state["playing"], json!(false));
+    assert_eq!(next_state["count"], json!(1));
+    immutable_state.set(json!({"count": 2}));
+    immutable_state.set_state(json!({"count": 3}));
+
+    let state_with_doc = json!({"doc": {"title": "Old", "scenes": []}, "playing": false});
+    let updated = state_with_doc.update_doc(json!({"title": "New"}));
+    assert_eq!(updated["doc"]["title"], json!("New"));
+    assert_eq!(updated["playing"], json!(false));
+
+    let cb_state = immutable_state.clone();
+    let cb: Callback<(), Value> = Callback::new(move |_: ()| cb_state.update_doc(json!({"x": 1})));
+    assert_eq!(cb.call(())["x"], json!(1));
+
+    // Set/add/remove/push/reverse/sort/insert entries.
+    let list = json!(["a"]);
+    let added = list.add("b".to_string()).add("a".to_string());
+    assert_eq!(added, json!(["a", "b"]));
+    assert_eq!(added.remove(0), json!("a"));
+    assert_eq!(obj.remove("theme"), json!("dark"));
+
+    let mut mutable_arr = json!([3, 1, 2]);
+    mutable_arr.push(4);
+    assert_eq!(mutable_arr.len(), 4);
+    mutable_arr.sort();
+    assert_eq!(mutable_arr, json!([1, 2, 3, 4]));
+    mutable_arr.reverse();
+    assert_eq!(mutable_arr, json!([4, 3, 2, 1]));
+    mutable_arr.insert(0, "unused".to_string());
+
+    let entries: Vec<(String, Value)> = obj.entries().into_iter().collect();
+    assert_eq!(entries.len(), 2);
+}
+
+#[test]
 fn ref_handle_new_callback_eq_and_change_event() {
     let r = RefHandle::new(10.0_f64);
     assert_eq!(r.get(), 10.0);
