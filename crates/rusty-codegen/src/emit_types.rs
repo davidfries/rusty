@@ -2829,7 +2829,7 @@ fn emit_enum_def(name: &str, variants: &[String]) -> String {
     lines.join("\n")
 }
 
-fn infer_const_type(expr: &ExprIR, ctx: &CodegenCtx) -> Option<TypeIR> {
+pub(crate) fn infer_const_type(expr: &ExprIR, ctx: &CodegenCtx) -> Option<TypeIR> {
     match expr {
         ExprIR::StringLit(_) | ExprIR::Template(_) => Some(TypeIR::String),
         ExprIR::NumberLit(_) => Some(TypeIR::Number),

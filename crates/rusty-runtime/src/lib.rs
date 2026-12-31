@@ -28,6 +28,9 @@ pub use crate::js_web::{
     Window, js_as_f64, js_as_string, js_css, js_index_value, js_is_finite, js_iter, js_prop,
     js_val_len, js_web_assembly,
 };
+pub use crate::js_web::{
+    js_object_entries, js_object_from_entries, js_object_keys, js_object_values, js_slice_value,
+};
 
 use crate::hooks::Cx;
 use crate::platform::{DesktopPlatform, Platform};
@@ -107,6 +110,10 @@ pub mod prelude {
         js_queue_microtask, js_require, js_three, js_url, js_val_len, js_value_truthy,
         js_web_assembly, js_window, match_media, remove_event_listener, request_animation_frame,
         use_sync_external_store, use_sync_external_store_3,
+    };
+    pub use crate::js_web::{
+        js_object_entries, js_object_from_entries, js_object_keys, js_object_values,
+        js_slice_value,
     };
     pub use crate::router::{
         Location, NavigateFn, Params, SearchParams, match_route, match_route_prefix,

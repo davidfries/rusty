@@ -1287,6 +1287,94 @@ pub fn js_val_len(val: &serde_json::Value) -> f64 {
     }
 }
 
+/// JavaScript `Array.prototype.slice` / `String.prototype.slice` semantics on a dynamic JSON value.
+///
+/// Returns a `Value::Array` for JSON arrays and a `Value::String` for strings. Non-sliceable
+/// values yield an empty array. Negative indices count from the end like JavaScript.
+pub fn js_slice_value(
+    val: &serde_json::Value,
+    start: f64,
+    end: Option<f64>,
+) -> serde_json::Value {
+    match val {
+        serde_json::Value::Array(items) => {
+            let len = items.len();
+            let s = clamp_slice_index(start, len);
+            let e = end
+                .map(|x| clamp_slice_index(x, len))
+                .unwrap_or(len)
+                .max(s);
+            serde_json::Value::Array(items[s..e].to_vec())
+        }
+        serde_json::Value::String(text) => {
+            let chars: Vec<char> = text.chars().collect();
+            let len = chars.len();
+            let s = clamp_slice_index(start, len);
+            let e = end
+                .map(|x| clamp_slice_index(x, len))
+                .unwrap_or(len)
+                .max(s);
+            serde_json::Value::String(chars[s..e].iter().collect())
+        }
+        _ => serde_json::Value::Array(Vec::new()),
+    }
+}
+
+/// JavaScript `Object.keys` over any serializable object, array, or map.
+pub fn js_object_keys<T: Serialize + ?Sized>(val: &T) -> Vec<String> {
+    match serde_json::to_value(val).unwrap_or(serde_json::Value::Null) {
+        serde_json::Value::Object(map) => map.into_iter().map(|(k, _)| k).collect(),
+        serde_json::Value::Array(items) => (0..items.len()).map(|i| i.to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// JavaScript `Object.values` over any serializable object, array, or map.
+pub fn js_object_values<T: Serialize + ?Sized>(val: &T) -> Vec<serde_json::Value> {
+    match serde_json::to_value(val).unwrap_or(serde_json::Value::Null) {
+        serde_json::Value::Object(map) => map.into_iter().map(|(_, v)| v).collect(),
+        serde_json::Value::Array(items) => items,
+        _ => Vec::new(),
+    }
+}
+
+/// JavaScript `Object.entries` returning a `Vec` of `[key, value]` JSON pairs.
+pub fn js_object_entries<T: Serialize + ?Sized>(val: &T) -> Vec<serde_json::Value> {
+    match serde_json::to_value(val).unwrap_or(serde_json::Value::Null) {
+        serde_json::Value::Object(map) => map
+            .into_iter()
+            .map(|(k, v)| serde_json::Value::Array(vec![serde_json::Value::String(k), v]))
+            .collect(),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                serde_json::Value::Array(vec![serde_json::Value::String(i.to_string()), v])
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// JavaScript `Object.fromEntries` returning a JSON object from `[key, value]` pairs or a map.
+pub fn js_object_from_entries<T: Serialize + ?Sized>(val: &T) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let serde_json::Value::Array(items) =
+        serde_json::to_value(val).unwrap_or(serde_json::Value::Null)
+    {
+        for item in items {
+            let key_val = item.get(0).cloned().unwrap_or(serde_json::Value::Null);
+            let key = match &key_val {
+                serde_json::Value::String(s) => s.clone(),
+                other => js_as_string(other),
+            };
+            let entry_val = item.get(1).cloned().unwrap_or(serde_json::Value::Null);
+            map.insert(key, entry_val);
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
 /// Mirror JavaScript's `Number.isFinite` / `isFinite` on `f64`.
 pub fn js_is_finite(val: f64) -> bool {
     val.is_finite()
