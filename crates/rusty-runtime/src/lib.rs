@@ -83,8 +83,8 @@ pub mod prelude {
         Vector2, Vector3, Vector4, Vertex3D, WebGL2RenderingContext, WebGLBuffer, WebGLFramebuffer,
         WebGLProgram, WebGLQuery, WebGLRenderTarget, WebGLRenderbuffer, WebGLRenderer,
         WebGLSampler, WebGLShader, WebGLSync, WebGLTexture, WebGLTransformFeedback,
-        WebGLUniformLocation, WebGLVertexArrayObject, WgslProgram, WgslUniforms, gl_const,
-        three_const,
+        WebGLUniformLocation, WebGLVertexArrayObject, WebGPURenderer, WgslProgram, WgslUniforms,
+        gl_const, three_const,
     };
     pub use crate::headless::HeadlessApp;
     pub use crate::hooks::{Callback, Cx, EffectCleanup, RefAsMut, RefHandle, RefMut, StateSetter};
@@ -92,7 +92,8 @@ pub mod prelude {
     pub use crate::js_web::{
         AbortController, AbortSignal, AnalyserNode, ArrayBuffer, AudioBuffer, AudioContext,
         AudioDestinationNode, AudioParam, AudioProcessingEvent, Blob, CSSStyleDeclaration,
-        CanvasGradient, CanvasRenderingContext2D, ChangeEvent, DOMRect, DataView, DomEvent,
+        CanvasGradient, CanvasRenderingContext2D, ChangeEvent, DOMRect, DOMTokenList, DataView,
+        DomEvent,
         ErrorInfo, File, Float32Array, FontFace, FontFaceSet, GainNode, HTMLAudioElement,
         HTMLCanvasElement, HTMLElement, HTMLImageElement, HTMLInputElement, IUniform, ImageData,
         IntlDateTimeFormat, IntlNumberFormat, JsArrayExt, JsCrypto, JsCss, JsDate, JsDocument,
@@ -102,7 +103,8 @@ pub mod prelude {
         MediaQueryList, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack, Path2D, Promise,
         ResizeObserver, ScriptProcessorNode, TextDecoder, TextEncoder, TextMetrics, ThreeDataUtils,
         ThreeNamespace, URLSearchParams, Uint8Array, WebSocket, Window, add_event_listener,
-        cancel_animation_frame, create_portal, js_array_filled, js_array_len, js_as_f64,
+        cancel_animation_frame, create_image_bitmap, create_portal, js_array_filled, js_array_len,
+        js_as_f64,
         js_as_string, js_atob, js_btoa, js_char_code_at, js_crypto, js_css, js_decode_uri,
         js_decode_uri_component, js_delete_json_key, js_document, js_encode_uri,
         js_encode_uri_component, js_get_computed_style, js_import_meta, js_index_value, js_intl,
@@ -113,9 +115,10 @@ pub mod prelude {
         use_sync_external_store, use_sync_external_store_3,
     };
     pub use crate::js_web::{
-        js_object_entries, js_object_from_entries, js_object_keys, js_object_values,
-        js_slice_value,
+        js_object_entries, js_object_from_entries, js_object_keys, js_object_omit,
+        js_object_values, js_slice_value,
     };
+    pub use crate::storage::{idb_clear, idb_del, idb_get, idb_keys, idb_set};
     pub use crate::router::{
         Location, NavigateFn, Params, SearchParams, match_route, match_route_prefix,
     };

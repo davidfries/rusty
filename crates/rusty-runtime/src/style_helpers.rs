@@ -143,6 +143,22 @@ pub struct JsError {
     pub message: String,
 }
 
+impl JsError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn status(&self) -> f64 {
+        0.0
+    }
+
+    pub fn detail(&self) -> String {
+        String::new()
+    }
+}
+
 impl fmt::Display for JsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

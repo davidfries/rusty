@@ -1524,7 +1524,37 @@ fn emit_handler(
         return lines.join("\n");
     }
 
+    let mut event_param_binding: Option<(String, String)> = None;
     let (cb_arg_ty, param_pat) = if is_event_handler || handler.params.is_empty() {
+        if is_event_handler && handler.params.len() == 1 {
+            let p = &handler.params[0];
+            let rp = var_ident(&p.name);
+            let mut probe_scope = Scope::new();
+            probe_scope.insert(
+                p.name.clone(),
+                BindingInfo {
+                    rust_name: rp.clone(),
+                    kind: VarKind::LambdaParam,
+                    ty: Some(TypeIR::Named("DomEvent".to_string())),
+                    is_fetch_response: false,
+                },
+            );
+            if !collect_free_vars_stmts(&handler.body, ctx, &probe_scope, &HashSet::new()).is_empty()
+            {
+                bound.insert(p.name.clone());
+                bound.insert(rp.clone());
+                inner_scope.insert(
+                    p.name.clone(),
+                    BindingInfo {
+                        rust_name: rp.clone(),
+                        kind: VarKind::LambdaParam,
+                        ty: Some(TypeIR::Named("DomEvent".to_string())),
+                        is_fetch_response: false,
+                    },
+                );
+                event_param_binding = Some((p.name.clone(), rp));
+            }
+        }
         ("()".to_string(), "_: ()".to_string())
     } else if handler.params.len() == 1 {
         let p = &handler.params[0];
@@ -1585,16 +1615,34 @@ fn emit_handler(
     lines.push(format!("{inner_pad}move |{param_pat}| {{"));
     if handler.is_async {
         let async_pad = indent(depth + 2);
+        let body_pad = indent(depth + 3);
         for c in &clones {
             lines.push(format!("{async_pad}{c}"));
         }
         lines.push(format!("{async_pad}spawn_async(async move {{"));
+        if let Some((raw_name, rp)) = &event_param_binding {
+            let mut_kw = if mutables.contains(raw_name) || mutables.contains(rp) {
+                "mut "
+            } else {
+                ""
+            };
+            lines.push(format!("{body_pad}let {mut_kw}{rp} = DomEvent::default();"));
+        }
         let body_code = emit_stmts(&handler.body, ctx, &mut inner_scope, &mutables, depth + 3);
         if !body_code.is_empty() {
             lines.push(body_code);
         }
         lines.push(format!("{async_pad}}});"));
     } else {
+        let body_pad = indent(depth + 2);
+        if let Some((raw_name, rp)) = &event_param_binding {
+            let mut_kw = if mutables.contains(raw_name) || mutables.contains(rp) {
+                "mut "
+            } else {
+                ""
+            };
+            lines.push(format!("{body_pad}let {mut_kw}{rp} = DomEvent::default();"));
+        }
         let body_code = emit_stmts(&handler.body, ctx, &mut inner_scope, &mutables, depth + 2);
         if !body_code.is_empty() {
             lines.push(body_code);

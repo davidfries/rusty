@@ -422,7 +422,7 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         inner
     }
 
-    fn lower_var_declarator(
+    pub(crate) fn lower_var_declarator(
         &mut self,
         pattern: &BindingPattern<'a>,
         init_opt: Option<&Expression<'a>>,
@@ -491,10 +491,12 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
     ) {
         match &pattern.kind {
             BindingPatternKind::ObjectPattern(obj) => {
+                let mut excluded_keys = Vec::new();
                 for prop in &obj.properties {
                     let Some(key) = property_key_name(&prop.key) else {
                         continue;
                     };
+                    excluded_keys.push(SpreadItem::Item(ExprIR::StringLit(key.clone())));
                     let member_expr = ExprIR::Member {
                         object: Box::new(source.clone()),
                         property: key,
@@ -515,23 +517,68 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                             });
                         }
                         BindingPatternKind::AssignmentPattern(assign) => {
+                            let default_val = self.lower_expr(&assign.right);
+                            let coalesced = ExprIR::Binary {
+                                op: BinaryOp::NullishCoalesce,
+                                left: Box::new(member_expr),
+                                right: Box::new(default_val),
+                            };
                             if let Some(name) = binding_ident_name(&assign.left) {
-                                let default_val = self.lower_expr(&assign.right);
                                 out.push(StmtIR::Let {
                                     name,
                                     ty: binding_pattern_type(&assign.left),
-                                    init: ExprIR::Binary {
-                                        op: BinaryOp::NullishCoalesce,
-                                        left: Box::new(member_expr),
-                                        right: Box::new(default_val),
-                                    },
+                                    init: coalesced,
                                     mutable,
                                 });
+                            } else {
+                                let temp = format!("__destruct_{}", self.destruct_counter);
+                                self.destruct_counter += 1;
+                                out.push(StmtIR::Let {
+                                    name: temp.clone(),
+                                    ty: binding_pattern_type(&assign.left),
+                                    init: coalesced,
+                                    mutable: false,
+                                });
+                                self.desugar_binding_pattern(
+                                    &assign.left,
+                                    &ExprIR::Ident(temp),
+                                    mutable,
+                                    out,
+                                );
                             }
                         }
                         _ => {
                             self.desugar_binding_pattern(&prop.value, &member_expr, mutable, out);
                         }
+                    }
+                }
+                if let Some(rest) = &obj.rest {
+                    let omit_expr = ExprIR::Call {
+                        callee: Box::new(ExprIR::Ident("__rusty_object_omit".to_string())),
+                        args: vec![source.clone(), ExprIR::ArrayLit(excluded_keys)],
+                    };
+                    if let Some(name) = binding_ident_name(&rest.argument) {
+                        out.push(StmtIR::Let {
+                            name,
+                            ty: Some(TypeIR::JsonValue),
+                            init: omit_expr,
+                            mutable,
+                        });
+                    } else {
+                        let temp = format!("__destruct_{}", self.destruct_counter);
+                        self.destruct_counter += 1;
+                        out.push(StmtIR::Let {
+                            name: temp.clone(),
+                            ty: Some(TypeIR::JsonValue),
+                            init: omit_expr,
+                            mutable: false,
+                        });
+                        self.desugar_binding_pattern(
+                            &rest.argument,
+                            &ExprIR::Ident(temp),
+                            mutable,
+                            out,
+                        );
                     }
                 }
             }
@@ -554,23 +601,69 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                             });
                         }
                         BindingPatternKind::AssignmentPattern(assign) => {
+                            let default_val = self.lower_expr(&assign.right);
+                            let coalesced = ExprIR::Binary {
+                                op: BinaryOp::NullishCoalesce,
+                                left: Box::new(index_expr),
+                                right: Box::new(default_val),
+                            };
                             if let Some(name) = binding_ident_name(&assign.left) {
-                                let default_val = self.lower_expr(&assign.right);
                                 out.push(StmtIR::Let {
                                     name,
                                     ty: binding_pattern_type(&assign.left),
-                                    init: ExprIR::Binary {
-                                        op: BinaryOp::NullishCoalesce,
-                                        left: Box::new(index_expr),
-                                        right: Box::new(default_val),
-                                    },
+                                    init: coalesced,
                                     mutable,
                                 });
+                            } else {
+                                let temp = format!("__destruct_{}", self.destruct_counter);
+                                self.destruct_counter += 1;
+                                out.push(StmtIR::Let {
+                                    name: temp.clone(),
+                                    ty: binding_pattern_type(&assign.left),
+                                    init: coalesced,
+                                    mutable: false,
+                                });
+                                self.desugar_binding_pattern(
+                                    &assign.left,
+                                    &ExprIR::Ident(temp),
+                                    mutable,
+                                    out,
+                                );
                             }
                         }
                         _ => {
                             self.desugar_binding_pattern(elem_pat, &index_expr, mutable, out);
                         }
+                    }
+                }
+                if let Some(rest) = &arr.rest {
+                    let slice_expr = ExprIR::MethodCall {
+                        receiver: Box::new(source.clone()),
+                        method: "slice".to_string(),
+                        args: vec![ExprIR::NumberLit(arr.elements.len() as f64)],
+                    };
+                    if let Some(name) = binding_ident_name(&rest.argument) {
+                        out.push(StmtIR::Let {
+                            name,
+                            ty: None,
+                            init: slice_expr,
+                            mutable,
+                        });
+                    } else {
+                        let temp = format!("__destruct_{}", self.destruct_counter);
+                        self.destruct_counter += 1;
+                        out.push(StmtIR::Let {
+                            name: temp.clone(),
+                            ty: None,
+                            init: slice_expr,
+                            mutable: false,
+                        });
+                        self.desugar_binding_pattern(
+                            &rest.argument,
+                            &ExprIR::Ident(temp),
+                            mutable,
+                            out,
+                        );
                     }
                 }
             }
@@ -584,14 +677,23 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
         let unwrapped = unwrap_expr(expr);
         match unwrapped {
             Expression::ArrowFunctionExpression(arrow) => {
-                let params = self.lower_formal_params_desugared(&arrow.params).0;
+                let (params, param_desugars) = self.lower_formal_params_desugared(&arrow.params);
                 let body = if arrow.expression
                     && let Some(Statement::ExpressionStatement(stmt)) =
                         arrow.body.statements.first()
                 {
-                    ArrowBody::Expr(Box::new(self.lower_expr(&stmt.expression)))
+                    let lowered_expr = self.lower_expr(&stmt.expression);
+                    if param_desugars.is_empty() {
+                        ArrowBody::Expr(Box::new(lowered_expr))
+                    } else {
+                        let mut stmts = param_desugars;
+                        stmts.push(StmtIR::Return(Some(lowered_expr)));
+                        ArrowBody::Block(stmts)
+                    }
                 } else {
-                    ArrowBody::Block(self.lower_stmts(&arrow.body.statements))
+                    let mut stmts = param_desugars;
+                    stmts.extend(self.lower_stmts(&arrow.body.statements));
+                    ArrowBody::Block(stmts)
                 };
                 ExprIR::ArrowFn {
                     params,
@@ -600,12 +702,10 @@ impl<'a, 'b> ExprLowerer<'a, 'b> {
                 }
             }
             Expression::FunctionExpression(func) => {
-                let params = self.lower_formal_params_desugared(&func.params).0;
-                let body = func
-                    .body
-                    .as_ref()
-                    .map(|b| self.lower_stmts(&b.statements))
-                    .unwrap_or_default();
+                let (params, mut body) = self.lower_formal_params_desugared(&func.params);
+                if let Some(b) = &func.body {
+                    body.extend(self.lower_stmts(&b.statements));
+                }
                 ExprIR::ArrowFn {
                     params,
                     body: ArrowBody::Block(body),

@@ -23,7 +23,7 @@ pub use three::{
     RawShaderMaterial, Ray, Raycaster, RingGeometry, Scene, ShaderMaterial, Sphere, SphereGeometry,
     SpotLight, Sprite, SpriteMaterial, Texture, ThreeColor, ThreeMathUtils, TorusGeometry,
     Uint16BufferAttribute, Uint32BufferAttribute, Vector2, Vector3, Vector4, WebGLRenderTarget,
-    WebGLRenderer, three_const,
+    WebGLRenderer, WebGPURenderer, three_const,
 };
 pub use types::{Camera3D, Geometry3D, GpuSurface, Material3D, Scene3D, SceneObject, WgslProgram};
 pub use webgl2::{

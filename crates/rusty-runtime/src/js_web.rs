@@ -1626,6 +1626,23 @@ pub fn js_object_from_entries<T: Serialize + ?Sized>(val: &T) -> serde_json::Val
     serde_json::Value::Object(map)
 }
 
+/// Return a copy of `val` (when it is a JSON object) omitting any keys in `omit_keys`.
+/// Non-object values return an empty JSON object.
+pub fn js_object_omit(val: &serde_json::Value, omit_keys: &[&str]) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if !omit_keys.contains(&k.as_str()) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    }
+}
+
 /// Mirror JavaScript's `Number.isFinite` / `isFinite` on `f64`.
 pub fn js_is_finite(val: f64) -> bool {
     val.is_finite()
@@ -1936,6 +1953,15 @@ pub trait JsValueExt {
     /// Best-effort `target.addEventListener(type, handler)` shim (two-argument
     /// form) for dynamically typed targets.
     fn add_event_listener<E, H>(&self, _event: E, _handler: H);
+
+    /// Best-effort `element.append(child)` shim for dynamically typed nodes.
+    fn append<T>(&self, _child: T);
+
+    /// Best-effort `body.arrayBuffer()` shim returning an empty [`ArrayBuffer`].
+    fn array_buffer(&self) -> ArrayBuffer;
+
+    /// Best-effort `date.getTime()` shim returning the numeric value or `0.0`.
+    fn get_time(&self) -> f64;
 }
 
 fn shallow_merge_json(base: &serde_json::Value, partial: serde_json::Value) -> serde_json::Value {
@@ -2310,6 +2336,16 @@ impl JsValueExt for serde_json::Value {
     fn throw_if_aborted(&self) {}
 
     fn add_event_listener<E, H>(&self, _event: E, _handler: H) {}
+
+    fn append<T>(&self, _child: T) {}
+
+    fn array_buffer(&self) -> ArrayBuffer {
+        ArrayBuffer::default()
+    }
+
+    fn get_time(&self) -> f64 {
+        self.as_f64().unwrap_or(0.0)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2580,6 +2616,14 @@ impl AbortSignal {
     /// Alias for [`AbortSignal::abort_signal`] matching `AbortSignal.abort()`.
     pub fn abort() -> Self {
         Self::abort_signal()
+    }
+
+    /// Return a combined signal matching `AbortSignal.any(signals)`.
+    ///
+    /// Headless stub: accepts any element type (e.g. `AbortSignal` or `serde_json::Value`)
+    /// and returns a fresh unaborted signal.
+    pub fn any<T>(_signals: Vec<T>) -> Self {
+        Self::new()
     }
 
     /// Return a signal that aborts after `ms` milliseconds (`AbortSignal.timeout(ms)`).
@@ -3653,6 +3697,9 @@ impl HTMLCanvasElement {
     pub fn to_data_url(&self, mime: impl AsRef<str>) -> String {
         format!("data:{};base64,", mime.as_ref())
     }
+
+    pub fn add_event_listener<F>(&self, _event: impl AsRef<str>, _cb: F) {}
+    pub fn remove_event_listener<F>(&self, _event: impl AsRef<str>, _cb: F) {}
 }
 
 /// Typed `HTMLAudioElement` bridge.
@@ -4108,6 +4155,7 @@ pub struct CSSStyleDeclaration {
     pub opacity: String,
     pub transform: String,
     pub cursor: String,
+    pub css_text: String,
     values: Arc<Mutex<HashMap<String, String>>>,
 }
 
@@ -4195,12 +4243,86 @@ impl DomEvent {
     pub fn stop_immediate_propagation(&self) {}
 }
 
+/// Typed `DOMTokenList` bridge (e.g. `element.classList`) with shared interior mutability.
+#[derive(Debug, Clone, Default)]
+pub struct DOMTokenList {
+    tokens: Arc<Mutex<Vec<String>>>,
+}
+
+impl PartialEq for DOMTokenList {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self
+            .tokens
+            .lock()
+            .expect("DOMTokenList mutex poisoned")
+            .clone();
+        let b = other
+            .tokens
+            .lock()
+            .expect("DOMTokenList mutex poisoned")
+            .clone();
+        a == b
+    }
+}
+
+impl DOMTokenList {
+    pub fn add(&self, token: impl AsRef<str>) {
+        let t = token.as_ref();
+        if t.is_empty() {
+            return;
+        }
+        let mut tokens = self.tokens.lock().expect("DOMTokenList mutex poisoned");
+        if !tokens.iter().any(|existing| existing == t) {
+            tokens.push(t.to_string());
+        }
+    }
+
+    pub fn remove(&self, token: impl AsRef<str>) {
+        let t = token.as_ref();
+        self.tokens
+            .lock()
+            .expect("DOMTokenList mutex poisoned")
+            .retain(|existing| existing != t);
+    }
+
+    pub fn toggle(&self, token: impl AsRef<str>) -> bool {
+        let t = token.as_ref();
+        let mut tokens = self.tokens.lock().expect("DOMTokenList mutex poisoned");
+        if let Some(pos) = tokens.iter().position(|existing| existing == t) {
+            tokens.remove(pos);
+            false
+        } else if !t.is_empty() {
+            tokens.push(t.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn contains(&self, token: impl AsRef<str>) -> bool {
+        let t = token.as_ref();
+        self.tokens
+            .lock()
+            .expect("DOMTokenList mutex poisoned")
+            .iter()
+            .any(|existing| existing == t)
+    }
+
+    pub fn length(&self) -> f64 {
+        self.tokens
+            .lock()
+            .expect("DOMTokenList mutex poisoned")
+            .len() as f64
+    }
+}
+
 /// Typed `HTMLElement` DOM bridge.
 #[derive(Debug, Clone)]
 pub struct HTMLElement {
     pub tag_name: String,
     pub id: String,
     pub class_name: String,
+    pub class_list: DOMTokenList,
     pub inner_html: String,
     pub text_content: String,
     pub style: CSSStyleDeclaration,
@@ -4224,6 +4346,7 @@ impl Default for HTMLElement {
             tag_name: String::new(),
             id: String::new(),
             class_name: String::new(),
+            class_list: DOMTokenList::default(),
             inner_html: String::new(),
             text_content: String::new(),
             style: CSSStyleDeclaration::default(),
@@ -4251,6 +4374,27 @@ impl Default for HTMLElement {
 pub trait DomChild {
     /// Build the child node this argument represents.
     fn into_dom_child(self) -> HTMLElement;
+
+    /// Convert into an optional child node (`None` is a no-op in [`HTMLElement::append`]).
+    fn into_opt_dom_child(self) -> Option<HTMLElement>
+    where
+        Self: Sized,
+    {
+        Some(self.into_dom_child())
+    }
+}
+
+impl<T: DomChild> DomChild for Option<T> {
+    fn into_dom_child(self) -> HTMLElement {
+        match self {
+            Some(c) => c.into_dom_child(),
+            None => HTMLElement::default(),
+        }
+    }
+
+    fn into_opt_dom_child(self) -> Option<HTMLElement> {
+        self.and_then(|c| c.into_opt_dom_child())
+    }
 }
 
 impl DomChild for HTMLElement {
@@ -4343,6 +4487,12 @@ impl DomChildren for &str {
     }
 }
 
+impl DomChildren for () {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        Vec::new()
+    }
+}
+
 impl HTMLElement {
     pub fn new(tag_name: impl Into<String>) -> Self {
         Self {
@@ -4361,7 +4511,9 @@ impl HTMLElement {
     /// child node. Variadic multi-node call sites should chain
     /// [`Self::append_child`] instead.
     pub fn append(&mut self, child: impl DomChild) {
-        self.children.push(child.into_dom_child());
+        if let Some(node) = child.into_opt_dom_child() {
+            self.children.push(node);
+        }
     }
 
     /// JS `element.replaceChildren(nodes)`: clears existing children and
@@ -4471,6 +4623,15 @@ impl HTMLElement {
 
     pub fn clone_node(&self, deep: bool) -> HTMLElement {
         let mut cloned = self.clone();
+        cloned.class_list = DOMTokenList {
+            tokens: Arc::new(Mutex::new(
+                self.class_list
+                    .tokens
+                    .lock()
+                    .expect("DOMTokenList mutex poisoned")
+                    .clone(),
+            )),
+        };
         cloned.attributes = Arc::new(Mutex::new(
             self.attributes
                 .lock()
@@ -4815,6 +4976,7 @@ pub struct JsWindow {
     pub document: JsDocument,
     pub local_storage: JsStorage,
     pub session_storage: JsStorage,
+    pub fetch: serde_json::Value,
 }
 
 impl Default for JsWindow {
@@ -4828,6 +4990,7 @@ impl Default for JsWindow {
             document: JsDocument::default(),
             local_storage: JsStorage::local(),
             session_storage: JsStorage::session(),
+            fetch: serde_json::Value::Null,
         }
     }
 }
@@ -5238,4 +5401,9 @@ where
     G: FnOnce() -> R,
 {
     get_snapshot()
+}
+
+/// Headless stub bridge for `createImageBitmap(source)`.
+pub async fn create_image_bitmap<T>(_src: T) -> serde_json::Value {
+    serde_json::Value::Null
 }

@@ -894,6 +894,9 @@ fn register_type_def_in_ctx(
 ) {
     match td {
         TypeDef::Struct { fields, .. } => {
+            let tid = type_ident(alias);
+            ctx.type_aliases.remove(alias);
+            ctx.type_aliases.remove(&tid);
             let infos: Vec<StructFieldInfo> = fields
                 .iter()
                 .map(|f| StructFieldInfo {
@@ -908,21 +911,32 @@ fn register_type_def_in_ctx(
                 })
                 .collect();
             ctx.struct_fields.insert(alias.to_string(), infos.clone());
-            ctx.struct_fields.insert(type_ident(alias), infos);
+            ctx.struct_fields.insert(tid.clone(), infos);
             ctx.type_paths.insert(alias.to_string(), path.clone());
-            ctx.type_paths.insert(type_ident(alias), path);
+            ctx.type_paths.insert(tid, path);
         }
         TypeDef::Enum { .. } => {
+            let tid = type_ident(alias);
+            ctx.type_aliases.remove(alias);
+            ctx.type_aliases.remove(&tid);
             ctx.enum_names.insert(alias.to_string());
-            ctx.enum_names.insert(type_ident(alias));
+            ctx.enum_names.insert(tid.clone());
             ctx.type_paths.insert(alias.to_string(), path.clone());
-            ctx.type_paths.insert(type_ident(alias), path);
+            ctx.type_paths.insert(tid, path);
         }
         TypeDef::Alias { target, .. } => {
+            let tid = type_ident(alias);
+            ctx.struct_fields.remove(alias);
+            ctx.struct_fields.remove(&tid);
+            ctx.enum_names.remove(alias);
+            ctx.enum_names.remove(&tid);
+            ctx.class_names.remove(alias);
+            ctx.class_names.remove(&tid);
             let resolved = resolve_alias_in_def_module(index, def_module, target, 0);
-            ctx.type_aliases.insert(alias.to_string(), resolved);
+            ctx.type_aliases.insert(alias.to_string(), resolved.clone());
+            ctx.type_aliases.insert(tid.clone(), resolved);
             ctx.type_paths.insert(alias.to_string(), path.clone());
-            ctx.type_paths.insert(type_ident(alias), path);
+            ctx.type_paths.insert(tid, path);
         }
     }
 }
@@ -936,6 +950,8 @@ fn register_class_in_ctx(
     def_module: &ModuleIR,
 ) {
     let tid = type_ident(alias);
+    ctx.type_aliases.remove(alias);
+    ctx.type_aliases.remove(&tid);
     ctx.class_names.insert(alias.to_string());
     ctx.class_names.insert(tid.clone());
     if let Some(sup) = &cls.super_class {
@@ -1685,13 +1701,37 @@ fn emit_single_module(
         async_helpers: HashSet::new(),
     };
 
-    // Seed cross-module type aliases so `resolve_alias` can resolve parameter/field alias targets.
-    for m in index.by_source.values() {
+    // Seed unambiguous cross-module type aliases so `resolve_alias` can resolve
+    // parameter/field alias targets without letting ambiguous or conflicting names
+    // poison real structs, enums, or classes.
+    let local_non_alias_types: HashSet<String> = module
+        .types
+        .iter()
+        .filter_map(|td| match td {
+            TypeDef::Struct { name, .. } | TypeDef::Enum { name, .. } => Some(name),
+            TypeDef::Alias { .. } => None,
+        })
+        .chain(module.classes.iter().map(|c| &c.name))
+        .flat_map(|name| [name.clone(), type_ident(name)])
+        .collect();
+    let mut seed_sources: Vec<(&&str, &&ModuleIR)> = index.by_source.iter().collect();
+    seed_sources.sort_by_key(|(k, _)| **k);
+    for (_, m) in seed_sources {
         for td in &m.types {
-            if let TypeDef::Alias { name, target, .. } = td {
+            if let TypeDef::Alias { name, target, .. } = td
+                && !local_non_alias_types.contains(name)
+                && !local_non_alias_types.contains(&type_ident(name))
+                && index.unambiguous_types.get(name).is_some_and(|sym| {
+                    sym.kind == SymbolKind::Type && sym.module.source_path == m.source_path
+                })
+            {
+                let resolved = resolve_alias_in_def_module(index, m, target, 0);
                 ctx.type_aliases
                     .entry(name.clone())
-                    .or_insert_with(|| target.clone());
+                    .or_insert_with(|| resolved.clone());
+                ctx.type_aliases
+                    .entry(type_ident(name))
+                    .or_insert(resolved);
             }
         }
     }
@@ -1819,6 +1859,30 @@ fn emit_single_module(
                     if !spec.is_type && spec.imported != "*" {
                         ctx.external_icon_imports
                             .insert(spec.local.clone(), spec.imported.clone());
+                    }
+                }
+            } else if imp.source == "idb-keyval" {
+                for spec in &imp.specifiers {
+                    if !spec.is_type && spec.imported != "*" {
+                        let target_path = match spec.imported.as_str() {
+                            "get" => "rusty_runtime::storage::idb_get",
+                            "set" => "rusty_runtime::storage::idb_set",
+                            "del" => "rusty_runtime::storage::idb_del",
+                            "keys" => "rusty_runtime::storage::idb_keys",
+                            "clear" => "rusty_runtime::storage::idb_clear",
+                            _ => continue,
+                        };
+                        let local_snake = var_ident(&spec.local);
+                        if local_value_names.contains(&local_snake) {
+                            continue;
+                        }
+                        ctx.helpers.insert(spec.local.clone(), local_snake.clone());
+                        ctx.helpers.insert(local_snake.clone(), local_snake.clone());
+                        ctx.helper_paths
+                            .insert(spec.local.clone(), target_path.to_string());
+                        ctx.helper_paths
+                            .insert(local_snake, target_path.to_string());
+                        ctx.async_helpers.insert(target_path.to_string());
                     }
                 }
             }

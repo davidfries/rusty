@@ -3183,3 +3183,332 @@ export function App() {
 
     assert!(app.constants.iter().any(|c| c.name == "data"));
 }
+
+#[test]
+fn emits_json_default_import_constant_per_module() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("rusty_frontend_json_per_mod_{nanos}"));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/catalog.json"), r#"{"items": [1, 2]}"#).unwrap();
+    fs::write(
+        root.join("src/First.tsx"),
+        r#"
+import catalog from "./catalog.json";
+export function First() {
+  return <div>{catalog.items}</div>;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/Second.tsx"),
+        r#"
+import catalog from "./catalog.json";
+export function Second() {
+  return <div>{catalog.items}</div>;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/App.tsx"),
+        r#"
+import { First } from "./First";
+import { Second } from "./Second";
+export function App() {
+  return <div><First /><Second /></div>;
+}
+"#,
+    )
+    .unwrap();
+
+    let app = parse_project(&root).unwrap();
+    let _ = fs::remove_dir_all(&root);
+
+    let first = app
+        .modules
+        .iter()
+        .find(|m| m.source_path.ends_with("First.tsx"))
+        .unwrap();
+    let second = app
+        .modules
+        .iter()
+        .find(|m| m.source_path.ends_with("Second.tsx"))
+        .unwrap();
+    assert_eq!(
+        first
+            .constants
+            .iter()
+            .filter(|c| c.name == "catalog")
+            .count(),
+        1
+    );
+    assert_eq!(
+        second
+            .constants
+            .iter()
+            .filter(|c| c.name == "catalog")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn lowers_mixed_multi_declarator_hooks_in_custom_hook() {
+    let source = r#"
+export function useWatcher(view: number, alerts: boolean) {
+  const a = useRef(view), b = !alerts, c = useRef(null);
+  const [s, setS] = useState(0), r = useRef(null), z = 1;
+  return { a, b, c, s, r, z };
+}
+"#;
+    let module = parse_source_file("src/hooks.ts", source, &CssStylesheet::default()).unwrap();
+    let hook = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "useWatcher")
+        .unwrap();
+    assert!(hook.takes_cx);
+
+    let let_binding = |name: &str| {
+        hook.body.iter().find_map(|stmt| match stmt {
+            StmtIR::Let { name: n, init, .. } if n == name => Some(init),
+            _ => None,
+        })
+    };
+    let is_call_to = |expr: &ExprIR, target: &str| {
+        matches!(expr, ExprIR::Call { callee, .. } if matches!(callee.as_ref(), ExprIR::Ident(id) if id == target))
+    };
+
+    assert!(is_call_to(let_binding("a").unwrap(), "__rusty_hook_use_ref"));
+    assert!(matches!(let_binding("b").unwrap(), ExprIR::Unary { .. }));
+    assert!(is_call_to(let_binding("c").unwrap(), "__rusty_hook_use_ref"));
+    assert!(is_call_to(
+        let_binding("__rusty_hook_0").unwrap(),
+        "__rusty_hook_use_state"
+    ));
+    assert!(let_binding("s").is_some());
+    assert!(let_binding("setS").is_some());
+    assert!(is_call_to(let_binding("r").unwrap(), "__rusty_hook_use_ref"));
+    assert_eq!(let_binding("z"), Some(&ExprIR::NumberLit(1.0)));
+}
+
+#[test]
+fn prepends_param_desugars_in_custom_hooks_and_handlers() {
+    let source = r#"
+interface Opts {
+  enabled: boolean;
+  settings: { count?: number };
+}
+
+export function useFoo({ enabled, settings }: Opts) {
+  const active = useRef(enabled);
+  return { active, settings };
+}
+
+export const useBar = ({ nested: { a } = {} }: any) => useMemo(() => a, [a]);
+
+export function Panel() {
+  const handle = ({ x }: { x: number }) => x + 1;
+  return <button onClick={({ target }: any) => target}>{handle({ x: 1 })}</button>;
+}
+"#;
+    let module = parse_source_file("src/Panel.tsx", source, &CssStylesheet::default()).unwrap();
+
+    let use_foo = module.helpers.iter().find(|h| h.name == "useFoo").unwrap();
+    assert!(use_foo.takes_cx);
+    assert!(matches!(
+        &use_foo.body[0],
+        StmtIR::Let { name, init: ExprIR::Member { object, property }, .. }
+            if name == "enabled"
+                && matches!(object.as_ref(), ExprIR::Ident(id) if id == "arg0")
+                && property == "enabled"
+    ));
+    assert!(matches!(
+        &use_foo.body[1],
+        StmtIR::Let { name, init: ExprIR::Member { object, property }, .. }
+            if name == "settings"
+                && matches!(object.as_ref(), ExprIR::Ident(id) if id == "arg0")
+                && property == "settings"
+    ));
+    assert!(matches!(
+        &use_foo.body[2],
+        StmtIR::Let { name, init: ExprIR::Call { callee, .. }, .. }
+            if name == "active"
+                && matches!(callee.as_ref(), ExprIR::Ident(id) if id == "__rusty_hook_use_ref")
+    ));
+
+    let use_bar = module.helpers.iter().find(|h| h.name == "useBar").unwrap();
+    assert!(matches!(
+        &use_bar.body[0],
+        StmtIR::Let {
+            name,
+            init: ExprIR::Binary { op: BinaryOp::NullishCoalesce, .. },
+            ..
+        } if name == "__destruct_0"
+    ));
+    assert!(matches!(
+        &use_bar.body[1],
+        StmtIR::Let {
+            name,
+            init: ExprIR::Member { object, property },
+            ..
+        } if name == "a"
+            && matches!(object.as_ref(), ExprIR::Ident(id) if id == "__destruct_0")
+            && property == "a"
+    ));
+
+    let panel = module.components.iter().find(|c| c.name == "Panel").unwrap();
+    let handle = panel.handlers.iter().find(|h| h.name == "handle").unwrap();
+    assert!(matches!(
+        &handle.body[0],
+        StmtIR::Let { name, init: ExprIR::Member { property, .. }, .. }
+            if name == "x" && property == "x"
+    ));
+    assert!(matches!(&handle.body[1], StmtIR::Return(Some(_))));
+
+    if let ViewNodeIR::Element(btn) = &panel.body {
+        let on_click = btn.events.iter().find(|e| e.event == EventKind::Click).unwrap();
+        assert!(matches!(
+            &on_click.handler,
+            ExprIR::ArrowFn { body: ArrowBody::Block(stmts), .. }
+                if matches!(&stmts[0], StmtIR::Let { name, .. } if name == "target")
+                    && matches!(&stmts[1], StmtIR::Return(Some(ExprIR::Ident(id))) if id == "target")
+        ));
+    } else {
+        panic!("expected button element");
+    }
+}
+
+#[test]
+fn extracts_default_object_and_rest_props_on_components() {
+    let source = r#"
+export function HailSection({ compact = false }: { compact?: boolean } = {}) {
+  return <div>{compact}</div>;
+}
+
+export function Button({ label, ...rest }: { label: string }) {
+  return <button data-rest={rest}>{label}</button>;
+}
+
+export function CatchAll({ ...all }: Record<string, unknown>) {
+  return <div data-all={all} />;
+}
+"#;
+    let module = parse_source_file("src/Props.tsx", source, &CssStylesheet::default()).unwrap();
+
+    let hail = module
+        .components
+        .iter()
+        .find(|c| c.name == "HailSection")
+        .unwrap();
+    assert_eq!(hail.props.len(), 1);
+    assert_eq!(hail.props[0].name, "compact");
+    assert_eq!(hail.props[0].ty, TypeIR::Bool);
+    assert!(hail.props[0].optional);
+    assert_eq!(hail.props[0].default_value, Some(ExprIR::BoolLit(false)));
+
+    let button = module
+        .components
+        .iter()
+        .find(|c| c.name == "Button")
+        .unwrap();
+    assert_eq!(button.props.len(), 1);
+    assert_eq!(button.props[0].name, "label");
+    assert_eq!(button.locals[0].name, "__rusty_props_rest");
+    assert_eq!(button.locals[0].init, ExprIR::Ident("props".to_string()));
+    assert_eq!(button.locals[1].name, "rest");
+    assert_eq!(button.locals[1].ty, Some(TypeIR::JsonValue));
+    assert!(matches!(
+        &button.locals[1].init,
+        ExprIR::Call { callee, args }
+            if matches!(callee.as_ref(), ExprIR::Ident(id) if id == "__rusty_object_omit")
+                && matches!(args.first(), Some(ExprIR::Ident(id)) if id == "__rusty_props_rest")
+                && matches!(args.get(1), Some(ExprIR::ArrayLit(items))
+                    if items == &vec![SpreadItem::Item(ExprIR::StringLit("label".to_string()))])
+    ));
+
+    let catch_all = module
+        .components
+        .iter()
+        .find(|c| c.name == "CatchAll")
+        .unwrap();
+    assert!(catch_all.props.is_empty());
+    assert_eq!(catch_all.locals[0].name, "all");
+    assert_eq!(catch_all.locals[0].ty, None);
+    assert_eq!(catch_all.locals[0].init, ExprIR::Ident("props".to_string()));
+}
+
+#[test]
+fn lowers_object_and_array_rest_destructuring() {
+    let source = r#"
+export function splitValues(obj: any, arr: number[]) {
+  const { a, b, ...rest } = obj;
+  const [first, ...tail] = arr;
+  return { a, b, rest, first, tail };
+}
+
+export function SplitComp(props: { obj: any; arr: number[] }) {
+  const { x, ...others } = props.obj;
+  const [head, ...remaining] = props.arr;
+  return <div>{x}{others}{head}{remaining}</div>;
+}
+"#;
+    let module = parse_source_file("src/Rest.tsx", source, &CssStylesheet::default()).unwrap();
+
+    let helper = module
+        .helpers
+        .iter()
+        .find(|h| h.name == "splitValues")
+        .unwrap();
+    assert!(matches!(
+        helper.body.iter().find_map(|s| match s {
+            StmtIR::Let { name, ty, init, .. } if name == "rest" => Some((ty, init)),
+            _ => None,
+        }),
+        Some((
+            Some(TypeIR::JsonValue),
+            ExprIR::Call { callee, args }
+        )) if matches!(callee.as_ref(), ExprIR::Ident(id) if id == "__rusty_object_omit")
+            && matches!(args.first(), Some(ExprIR::Ident(id)) if id == "obj")
+            && matches!(args.get(1), Some(ExprIR::ArrayLit(items))
+                if items == &vec![
+                    SpreadItem::Item(ExprIR::StringLit("a".to_string())),
+                    SpreadItem::Item(ExprIR::StringLit("b".to_string())),
+                ])
+    ));
+    assert!(matches!(
+        helper.body.iter().find_map(|s| match s {
+            StmtIR::Let { name, init, .. } if name == "tail" => Some(init),
+            _ => None,
+        }),
+        Some(ExprIR::MethodCall { receiver, method, args })
+            if matches!(receiver.as_ref(), ExprIR::Ident(id) if id == "arr")
+                && method == "slice"
+                && args == &vec![ExprIR::NumberLit(1.0)]
+    ));
+
+    let comp = module
+        .components
+        .iter()
+        .find(|c| c.name == "SplitComp")
+        .unwrap();
+    let others = comp.locals.iter().find(|l| l.name == "others").unwrap();
+    assert_eq!(others.ty, Some(TypeIR::JsonValue));
+    assert!(matches!(
+        &others.init,
+        ExprIR::Call { callee, args }
+            if matches!(callee.as_ref(), ExprIR::Ident(id) if id == "__rusty_object_omit")
+                && matches!(args.get(1), Some(ExprIR::ArrayLit(items))
+                    if items == &vec![SpreadItem::Item(ExprIR::StringLit("x".to_string()))])
+    ));
+    let remaining = comp.locals.iter().find(|l| l.name == "remaining").unwrap();
+    assert!(matches!(
+        &remaining.init,
+        ExprIR::MethodCall { method, args, .. }
+            if method == "slice" && args == &vec![ExprIR::NumberLit(1.0)]
+    ));
+}

@@ -2367,6 +2367,7 @@ pub struct Material {
     pub visible: bool,
     pub needs_update: bool,
     pub disposed: bool,
+    pub color_node: Option<Value>,
 }
 
 impl Default for Material {
@@ -2398,6 +2399,7 @@ impl Material {
             visible: true,
             needs_update: false,
             disposed: false,
+            color_node: None,
         };
         if let Some(obj) = params.as_object() {
             if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
@@ -2465,6 +2467,13 @@ impl Material {
             }
             if let Some(v) = obj.get("visible").and_then(|v| v.as_bool()) {
                 m.visible = v;
+            }
+            if let Some(v) = obj
+                .get("colorNode")
+                .or_else(|| obj.get("color_node"))
+                .filter(|v| !v.is_null())
+            {
+                m.color_node = Some(v.clone());
             }
         }
         m
@@ -3319,6 +3328,7 @@ pub struct WebGLRenderer {
     pub auto_clear: bool,
     pub output_color_space: String,
     pub disposed: bool,
+    pub backend: Value,
 }
 
 impl Default for WebGLRenderer {
@@ -3356,6 +3366,7 @@ impl WebGLRenderer {
             auto_clear: true,
             output_color_space: SRGB_COLOR_SPACE.to_string(),
             disposed: false,
+            backend: Value::Null,
         }
     }
 
@@ -3421,7 +3432,35 @@ impl WebGLRenderer {
         self.context.clone()
     }
 
+    /// Async initialization stub matching `THREE.WebGPURenderer.init()`.
+    pub async fn init(&self) {}
+
+    /// Render-target binding stub matching `THREE.WebGLRenderer.setRenderTarget`.
+    pub fn set_render_target<T>(&self, _target: T) {}
+
+    /// Async pixel readback stub matching `THREE.WebGPURenderer.readRenderTargetPixelsAsync`.
+    pub async fn read_render_target_pixels_async<T>(
+        &self,
+        _target: T,
+        _x: f64,
+        _y: f64,
+        width: f64,
+        height: f64,
+    ) -> crate::js_web::Uint8Array {
+        let len = if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4)
+        } else {
+            0
+        };
+        crate::js_web::Uint8Array(vec![0.0; len])
+    }
+
     pub fn dispose(&mut self) {
         self.disposed = true;
     }
 }
+
+/// Alias matching `THREE.WebGPURenderer` backed by [`WebGLRenderer`].
+pub type WebGPURenderer = WebGLRenderer;
