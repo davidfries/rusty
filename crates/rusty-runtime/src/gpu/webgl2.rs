@@ -197,7 +197,7 @@ define_gl_consts! {
 macro_rules! define_handle {
     ($($name:ident),* $(,)?) => {
         $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
             pub struct $name(pub u64);
 
             impl $name {
@@ -740,6 +740,12 @@ pub struct WebGL2RenderingContext {
 impl Default for WebGL2RenderingContext {
     fn default() -> Self {
         Self::new(300.0, 150.0)
+    }
+}
+
+impl PartialEq for WebGL2RenderingContext {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
     }
 }
 

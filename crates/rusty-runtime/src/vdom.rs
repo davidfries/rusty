@@ -11,12 +11,13 @@ use crate::router::{Location, Params, match_route, match_route_prefix};
 pub use crate::gpu::types::GpuSurface;
 
 /// Declarative native UI node produced by components.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 #[allow(clippy::large_enum_variant)]
 pub enum VNode {
     Element(VElement),
     Text(String),
     Fragment(Vec<VNode>),
+    #[default]
     Empty,
 }
 

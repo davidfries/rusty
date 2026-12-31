@@ -1206,3 +1206,85 @@ fn wave6_runtime_helpers_promise_future_canvas_and_window_storage() {
     win.session_storage.clear();
     assert_eq!(win.session_storage.length(), 0.0);
 }
+
+#[test]
+fn js_set_supports_floats_iteration_serde_and_unconstrained_default() {
+    // Numeric sets no longer require f64: Eq + Hash.
+    let mut s = JsSet::new(vec![1.5_f64, 2.5, 1.5]);
+    assert_eq!(s.size(), 2.0);
+    assert!(s.has(&1.5));
+    assert!(!s.has(&9.0));
+    assert!(!s.add(2.5));
+    assert!(s.add(4.5));
+    assert!(s.delete(&1.5));
+    assert!(!s.delete(&1.5));
+    assert_eq!(s.iter().count(), 2);
+
+    // Owned and borrowed iteration, FromIterator, Extend.
+    let doubled: Vec<f64> = (&s).into_iter().map(|v| v * 2.0).collect();
+    assert_eq!(doubled, vec![5.0, 9.0]);
+    let collected: JsSet<f64> = vec![7.0_f64, 7.0, 8.0].into_iter().collect();
+    assert_eq!(collected.len(), 2);
+    let mut extended = collected.clone();
+    extended.extend(vec![8.0_f64, 10.0]);
+    assert_eq!(extended.len(), 3);
+
+    // Transparent JSON array serde.
+    let json_val = serde_json::to_value(&extended).expect("JsSet serializes");
+    assert!(json_val.is_array(), "expected JSON array, got {json_val}");
+    let roundtrip: JsSet<f64> = serde_json::from_value(json_val).expect("JsSet deserializes");
+    assert_eq!(roundtrip, extended);
+
+    // Default/Clone/clear/size work even when T does not implement Default/PartialEq.
+    #[derive(Clone)]
+    struct NotDefaultOrEq;
+    let mut bare: JsSet<NotDefaultOrEq> = JsSet::default();
+    assert_eq!(bare.size(), 0.0);
+    assert!(bare.is_empty());
+    bare.clear();
+    let _cloned = bare.clone();
+    assert_eq!(bare.iter().count(), 0);
+}
+
+#[test]
+fn runtime_helpers_implement_expected_derive_traits() {
+    use serde_json::json;
+
+    // RefHandle: Default, Debug, PartialEq (identity), Clone.
+    let r: RefHandle<serde_json::Value> = RefHandle::default();
+    assert_eq!(r.get(), json!(null));
+    assert_eq!(r.clone(), r);
+    let r2: RefHandle<serde_json::Value> = RefHandle::new(json!(null));
+    assert_ne!(r, r2);
+    assert!(format!("{r:?}").contains("RefHandle"));
+
+    // AbortSignal: Serialize/Deserialize, Debug, PartialEq, Default, Clone.
+    let sig = AbortSignal::default();
+    assert_eq!(serde_json::to_value(&sig).unwrap(), json!(null));
+    let sig2: AbortSignal = serde_json::from_value(json!(null)).unwrap();
+    assert!(!sig2.aborted());
+    assert_eq!(sig, sig);
+    assert!(format!("{sig:?}").contains("AbortSignal"));
+
+    // WebGL handles: Serialize/Deserialize roundtrip plus Copy/Default/Eq/Hash.
+    let prog = WebGLProgram::default();
+    let tex = WebGLTexture::default();
+    let loc = WebGLUniformLocation(42);
+    let p2: WebGLProgram = serde_json::from_value(serde_json::to_value(prog).unwrap()).unwrap();
+    assert_eq!(prog, p2);
+    let l2: WebGLUniformLocation =
+        serde_json::from_value(serde_json::to_value(loc).unwrap()).unwrap();
+    assert_eq!(loc, l2);
+    assert_eq!(serde_json::to_value(tex).unwrap(), json!(0));
+
+    // ZodSchema deserializes from null; TslNode aliases serialize.
+    let schema: ZodSchema = serde_json::from_value(json!(null)).unwrap();
+    assert_eq!(serde_json::to_value(&schema).unwrap(), json!(null));
+    let t: UniformNode = TslNode::new(json!({"k": 1}));
+    let t2: UniformNode = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+    assert_eq!(t, t2);
+
+    // VNode defaults to Empty and JsError implements Default.
+    assert!(matches!(VNode::default(), VNode::Empty));
+    assert_eq!(JsError::default().message, "");
+}

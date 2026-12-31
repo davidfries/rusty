@@ -833,6 +833,13 @@ impl Serialize for ZodSchema {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for ZodSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(<Self as Default>::default())
+    }
+}
+
 impl ZodSchema {
     fn from_kind(kind: SchemaKind) -> Self {
         Self {
