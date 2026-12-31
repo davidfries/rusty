@@ -9305,3 +9305,314 @@ fn wave7_slice4_js_set_methods_and_iteration() {
         "new Set(Value) must iterate via js_iter:\n{hs}"
     );
 }
+
+#[test]
+fn wave7_slice2_value_property_map_size_ref_optional_and_slice_lowering() {
+    let member = |obj: ExprIR, prop: &str| ExprIR::Member {
+        object: Box::new(obj),
+        property: prop.to_string(),
+    };
+    let ident = |n: &str| ExprIR::Ident(n.to_string());
+    let method = |recv: ExprIR, m: &str, args: Vec<ExprIR>| ExprIR::MethodCall {
+        receiver: Box::new(recv),
+        method: m.to_string(),
+        args,
+    };
+    let static_call = |m: &str, args: Vec<ExprIR>| ExprIR::MethodCall {
+        receiver: Box::new(ident("Object")),
+        method: m.to_string(),
+        args,
+    };
+
+    let helper = HelperFnIR {
+        name: "checkMembers".to_string(),
+        params: vec![
+            ParamIR { name: "v".into(), ty: Some(TypeIR::JsonValue), default_value: None },
+            ParamIR { name: "p".into(), ty: Some(TypeIR::Named("Point".into())), default_value: None },
+            ParamIR {
+                name: "m".into(),
+                ty: Some(TypeIR::Map(Box::new(TypeIR::String), Box::new(TypeIR::JsonValue))),
+                default_value: None,
+            },
+            ParamIR { name: "nm".into(), ty: Some(TypeIR::Named("Map".into())), default_value: None },
+            ParamIR {
+                name: "optV".into(),
+                ty: Some(TypeIR::Option(Box::new(TypeIR::JsonValue))),
+                default_value: None,
+            },
+            ParamIR {
+                name: "optItem".into(),
+                ty: Some(TypeIR::Option(Box::new(TypeIR::Named("Item".into())))),
+                default_value: None,
+            },
+            ParamIR { name: "it".into(), ty: Some(TypeIR::Named("Item".into())), default_value: None },
+            ParamIR { name: "rf".into(), ty: Some(TypeIR::Named("RefObject".into())), default_value: None },
+        ],
+        return_type: None,
+        is_async: false,
+        takes_cx: false,
+        body: vec![
+            StmtIR::Expr(member(ident("v"), "title")),
+            StmtIR::Expr(ExprIR::Binary {
+                op: BinaryOp::Add,
+                left: Box::new(member(ident("p"), "x")),
+                right: Box::new(ExprIR::NumberLit(1.0)),
+            }),
+            StmtIR::Expr(member(ident("m"), "size")),
+            StmtIR::Expr(member(ident("nm"), "size")),
+            StmtIR::Expr(member(ident("optV"), "x")),
+            StmtIR::Expr(member(ident("optItem"), "name")),
+            StmtIR::Expr(member(ident("it"), "name")),
+            StmtIR::Expr(member(ident("rf"), "current")),
+            StmtIR::Expr(method(ident("v"), "slice", vec![ExprIR::NumberLit(1.0), ExprIR::NumberLit(3.0)])),
+            StmtIR::Expr(static_call("keys", vec![ident("v")])),
+            StmtIR::Expr(static_call("values", vec![ident("v")])),
+            StmtIR::Expr(static_call("entries", vec![ident("v")])),
+            StmtIR::Expr(ExprIR::OptionalChain {
+                object: Box::new(ident("v")),
+                op: OptionalChainOp::Member("name".into()),
+            }),
+            StmtIR::Expr(ExprIR::OptionalChain {
+                object: Box::new(ident("optV")),
+                op: OptionalChainOp::Member("x".into()),
+            }),
+            StmtIR::Expr(method(ident("v"), "next", vec![])),
+        ],
+    };
+
+    let app = AppIR {
+        name: "wave7-s2".into(),
+        title: "Wave 7 Slice 2".into(),
+        entry_file: "src/main.tsx".into(),
+        root_component: "App".into(),
+        source_files: vec!["src/main.tsx".into()],
+        types: vec![
+            TypeDef::Alias { name: "Point".into(), target: TypeIR::JsonValue, exported: true },
+            TypeDef::Struct {
+                name: "Item".into(),
+                exported: true,
+                fields: vec![FieldDef { name: "name".into(), rust_name: "name".into(), ty: TypeIR::String, optional: false }],
+            },
+        ],
+        classes: vec![],
+        constants: vec![],
+        helpers: vec![helper],
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        components: vec![],
+        routes: vec![],
+        modules: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    let helpers_rs = find_file(&proj, "src/helpers.rs");
+
+    assert!(helpers_rs.contains("v[\"title\"].clone()"), "{helpers_rs}");
+    assert!(!helpers_rs.contains("v.title"), "{helpers_rs}");
+    assert!(helpers_rs.contains("js_as_f64(") && helpers_rs.contains("p[\"x\"].clone()"), "{helpers_rs}");
+    assert!(!helpers_rs.contains("p.x"), "{helpers_rs}");
+    assert!(helpers_rs.contains("(m.len() as f64)") && helpers_rs.contains("(nm.len() as f64)"), "{helpers_rs}");
+    assert!(helpers_rs.contains("opt_v.as_ref().map(") && helpers_rs.contains("unwrap_or(serde_json::Value::Null)"), "{helpers_rs}");
+    assert!(helpers_rs.contains("opt_item.as_ref().unwrap().name"), "{helpers_rs}");
+    assert!(helpers_rs.contains("it.name") && !helpers_rs.contains("it[\"name\"]"), "{helpers_rs}");
+    assert!(helpers_rs.contains("rf.get()") && !helpers_rs.contains("rf.current"), "{helpers_rs}");
+    assert!(helpers_rs.contains("__slice_src[__start..__end].to_vec()"), "{helpers_rs}");
+    assert!(helpers_rs.contains("js_object_keys(&v)")
+        && helpers_rs.contains("js_object_values(&v)")
+        && helpers_rs.contains("js_object_entries(&v)"), "{helpers_rs}");
+    assert!(helpers_rs.contains("v[\"name\"].clone()"), "{helpers_rs}");
+}
+
+#[test]
+fn wave7_slice2_cross_module_ambiguous_alias_return_type_resolves_to_json() {
+    let obj_lit = ExprIR::ObjectLit {
+        type_hint: None,
+        spread: None,
+        extra_spreads: vec![],
+        computed_fields: vec![],
+        fields: vec![
+            ObjectFieldIR { key: "x".into(), value: ExprIR::NumberLit(1.0) },
+            ObjectFieldIR { key: "y".into(), value: ExprIR::NumberLit(2.0) },
+        ],
+    };
+
+    let app = AppIR {
+        name: "wave7-s2-mod".into(),
+        title: "Wave 7 Slice 2 Mod".into(),
+        entry_file: "src/main.ts".into(),
+        root_component: "App".into(),
+        source_files: vec!["src/lib_types.ts".into(), "src/other.ts".into(), "src/geo.ts".into(), "src/main.ts".into()],
+        types: vec![],
+        classes: vec![],
+        constants: vec![],
+        helpers: vec![],
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        components: vec![],
+        routes: vec![],
+        modules: vec![
+            ModuleIR {
+                source_path: "src/lib_types.ts".into(),
+                mod_path: vec!["lib_types".into()],
+                imports: vec![],
+                named_exports: vec!["Point".into()],
+                default_export: None,
+                re_exports: vec![],
+                types: vec![TypeDef::Alias { name: "Point".into(), target: TypeIR::JsonValue, exported: true }],
+                classes: vec![],
+                constants: vec![],
+                contexts: vec![],
+                helpers: vec![],
+                components: vec![],
+            },
+            ModuleIR {
+                source_path: "src/other.ts".into(),
+                mod_path: vec!["other".into()],
+                imports: vec![],
+                named_exports: vec!["Point".into()],
+                default_export: None,
+                re_exports: vec![],
+                types: vec![TypeDef::Struct {
+                    name: "Point".into(),
+                    exported: true,
+                    fields: vec![FieldDef { name: "x".into(), rust_name: "x".into(), ty: TypeIR::Number, optional: false }],
+                }],
+                classes: vec![],
+                constants: vec![],
+                contexts: vec![],
+                helpers: vec![],
+                components: vec![],
+            },
+            ModuleIR {
+                source_path: "src/geo.ts".into(),
+                mod_path: vec!["geo".into()],
+                imports: vec![ModuleImportIR {
+                    source: "./lib_types".into(),
+                    resolved_module: Some("src/lib_types.ts".into()),
+                    specifiers: vec![ImportSpecIR { imported: "Point".into(), local: "Point".into(), is_type: true }],
+                }],
+                named_exports: vec!["world".into()],
+                default_export: None,
+                re_exports: vec![],
+                types: vec![],
+                classes: vec![],
+                constants: vec![],
+                contexts: vec![],
+                helpers: vec![HelperFnIR {
+                    name: "world".into(),
+                    params: vec![],
+                    return_type: Some(TypeIR::Named("Point".into())),
+                    is_async: false,
+                    takes_cx: false,
+                    body: vec![StmtIR::Return(Some(obj_lit))],
+                }],
+                components: vec![],
+            },
+            ModuleIR {
+                source_path: "src/main.ts".into(),
+                mod_path: vec!["main".into()],
+                imports: vec![ModuleImportIR {
+                    source: "./geo".into(),
+                    resolved_module: Some("src/geo.ts".into()),
+                    specifiers: vec![ImportSpecIR { imported: "world".into(), local: "world".into(), is_type: false }],
+                }],
+                named_exports: vec![],
+                default_export: None,
+                re_exports: vec![],
+                types: vec![],
+                classes: vec![],
+                constants: vec![],
+                contexts: vec![],
+                helpers: vec![HelperFnIR {
+                    name: "run".into(),
+                    params: vec![],
+                    return_type: None,
+                    is_async: false,
+                    takes_cx: false,
+                    body: vec![
+                        StmtIR::Let {
+                            name: "p".into(),
+                            ty: None,
+                            init: ExprIR::Call {
+                                callee: Box::new(ExprIR::Ident("world".into())),
+                                args: vec![],
+                            },
+                            mutable: false,
+                        },
+                        StmtIR::Expr(ExprIR::Member {
+                            object: Box::new(ExprIR::Ident("p".into())),
+                            property: "x".into(),
+                        }),
+                    ],
+                }],
+                components: vec![],
+            },
+        ],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    let main_rs = find_file(&proj, "src/modules/main.rs");
+    assert!(main_rs.contains("p[\"x\"].clone()"), "{main_rs}");
+    assert!(!main_rs.contains("p.x"), "{main_rs}");
+}
+
+#[test]
+fn wave7_slice2_ref_current_assignments_and_updates() {
+    let member = |obj: ExprIR, prop: &str| ExprIR::Member {
+        object: Box::new(obj),
+        property: prop.to_string(),
+    };
+    let helper = HelperFnIR {
+        name: "touchRefs".to_string(),
+        params: vec![
+            ParamIR { name: "nref".into(), ty: Some(TypeIR::Named("RefHandle<f64>".into())), default_value: None },
+            ParamIR { name: "rf".into(), ty: Some(TypeIR::Named("RefObject".into())), default_value: None },
+        ],
+        return_type: None,
+        is_async: false,
+        takes_cx: false,
+        body: vec![
+            StmtIR::Expr(ExprIR::Update {
+                target: Box::new(member(ExprIR::Ident("nref".into()), "current")),
+                op: UpdateOp::Inc,
+                prefix: true,
+            }),
+            StmtIR::Assign {
+                target: member(member(ExprIR::Ident("rf".into()), "current"), "value"),
+                op: AssignOp::Assign,
+                value: ExprIR::StringLit("hello".into()),
+            },
+        ],
+    };
+    let app = AppIR {
+        name: "wave7-s2-ref".into(),
+        title: "Ref".into(),
+        entry_file: "src/main.tsx".into(),
+        root_component: "App".into(),
+        source_files: vec!["src/main.tsx".into()],
+        types: vec![],
+        classes: vec![],
+        constants: vec![],
+        helpers: vec![helper],
+        contexts: vec![],
+        shaders: vec![],
+        assets: vec![],
+        components: vec![],
+        routes: vec![],
+        modules: vec![],
+        stylesheet: CssStylesheet::default(),
+        diagnostics: vec![],
+    };
+    let proj = generate_project(&app, &CodegenOptions::default()).expect("generate project");
+    let helpers_rs = find_file(&proj, "src/helpers.rs");
+    assert!(helpers_rs.contains("__r.update(|__v| *__v += 1.0_f64); __r.get()"), "{helpers_rs}");
+    assert!(!helpers_rs.contains("nref.current"), "{helpers_rs}");
+    assert!(helpers_rs.contains("rf.update(|__cur|"), "{helpers_rs}");
+    assert!(!helpers_rs.contains("rf.current"), "{helpers_rs}");
+}

@@ -1492,3 +1492,56 @@ fn runtime_helpers_implement_expected_derive_traits() {
     assert!(matches!(VNode::default(), VNode::Empty));
     assert_eq!(JsError::default().message, "");
 }
+
+#[test]
+fn js_slice_value_handles_arrays_strings_and_bounds() {
+    use rusty_runtime::js_web::js_slice_value;
+    use serde_json::json;
+
+    let arr = json!([0, 1, 2, 3, 4]);
+    assert_eq!(js_slice_value(&arr, 1.0, Some(3.0)), json!([1, 2]));
+    assert_eq!(js_slice_value(&arr, -2.0, None), json!([3, 4]));
+    assert_eq!(js_slice_value(&arr, 0.0, Some(-1.0)), json!([0, 1, 2, 3]));
+    assert_eq!(js_slice_value(&arr, 10.0, Some(20.0)), json!([]));
+    assert_eq!(js_slice_value(&arr, 3.0, Some(1.0)), json!([]));
+    assert_eq!(js_slice_value(&json!(null), 0.0, None), json!([]));
+
+    let s = json!("hello world");
+    assert_eq!(js_slice_value(&s, 6.0, None), json!("world"));
+    assert_eq!(js_slice_value(&s, 0.0, Some(5.0)), json!("hello"));
+}
+
+#[test]
+fn js_object_helpers_work_on_json_arrays_objects_and_hashmaps() {
+    use rusty_runtime::js_web::{
+        js_object_entries, js_object_from_entries, js_object_keys, js_object_values,
+    };
+    use serde_json::json;
+
+    let obj = json!({"a": 1, "b": 2});
+    let mut keys = js_object_keys(&obj);
+    keys.sort();
+    assert_eq!(keys, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(js_object_values(&obj).len(), 2);
+    let entries = js_object_entries(&obj);
+    assert_eq!(entries.len(), 2);
+    for e in &entries {
+        assert!(e.get(0).is_some_and(|k| k.is_string()));
+        assert!(e.get(1).is_some_and(|v| v.is_number()));
+    }
+    assert_eq!(js_object_from_entries(&entries), obj);
+
+    let arr = json!([10, 20]);
+    assert_eq!(js_object_keys(&arr), vec!["0".to_string(), "1".to_string()]);
+    assert_eq!(js_object_values(&arr), vec![json!(10), json!(20)]);
+    let a_entries = js_object_entries(&arr);
+    assert_eq!(a_entries[0], json!(["0", 10]));
+    assert_eq!(js_object_from_entries(&a_entries), json!({"0": 10, "1": 20}));
+
+    let mut hm: HashMap<String, i32> = HashMap::new();
+    hm.insert("x".to_string(), 7);
+    assert_eq!(js_object_keys(&hm), vec!["x".to_string()]);
+    assert_eq!(js_object_values(&hm), vec![json!(7)]);
+    assert_eq!(js_object_entries(&hm)[0][1], json!(7));
+    assert_eq!(js_object_keys(&json!(null)), Vec::<String>::new());
+}

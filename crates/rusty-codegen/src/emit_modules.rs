@@ -57,6 +57,9 @@ struct ModuleIndex<'a> {
     unambiguous_types: HashMap<String, ResolvedSymbol<'a>>,
     unambiguous_values: HashMap<String, ResolvedSymbol<'a>>,
     all_callback_types: HashSet<String>,
+    /// Precomputed resolved `TypeIR` for each type alias visible in a module, grouped by
+    /// `module.source_path` then `local_alias_name`. Enables O(1) alias resolution in type metadata.
+    resolved_type_aliases: HashMap<&'a str, HashMap<String, TypeIR>>,
 }
 
 impl<'a> ModuleIndex<'a> {
@@ -74,6 +77,7 @@ impl<'a> ModuleIndex<'a> {
             unambiguous_types: HashMap::new(),
             unambiguous_values: HashMap::new(),
             all_callback_types: collect_module_callback_types(app.modules.iter()),
+            resolved_type_aliases: HashMap::new(),
         };
 
         for m in &app.modules {
@@ -108,7 +112,78 @@ impl<'a> ModuleIndex<'a> {
             }
         }
 
+        index.precompute_type_aliases(app);
         index
+    }
+
+    fn precompute_type_aliases(&mut self, app: &'a AppIR) {
+        // source_path -> (local_name -> (alias target, module where target is written))
+        let mut raw: HashMap<&'a str, HashMap<String, (TypeIR, &'a ModuleIR)>> = HashMap::new();
+        for m in &app.modules {
+            let entry = raw.entry(m.source_path.as_str()).or_default();
+            for td in &m.types {
+                if let TypeDef::Alias { name, target, .. } = td {
+                    entry
+                        .entry(name.clone())
+                        .or_insert_with(|| (target.clone(), m));
+                    entry
+                        .entry(type_ident(name))
+                        .or_insert_with(|| (target.clone(), m));
+                }
+            }
+        }
+        for m in &app.modules {
+            let sp = m.source_path.as_str();
+            for imp in &m.imports {
+                let Some(src) = imp.resolved_module.as_deref() else {
+                    continue;
+                };
+                for spec in &imp.specifiers {
+                    if spec.imported == "*" {
+                        continue;
+                    }
+                    if raw.get(sp).is_some_and(|m| m.contains_key(&spec.local)) {
+                        continue;
+                    }
+                    let mut target_entry: Option<(TypeIR, &'a ModuleIR)> = None;
+                    for sym in self.resolve_exports(src, &spec.imported) {
+                        if sym.kind != SymbolKind::Type {
+                            continue;
+                        }
+                        for td in &sym.module.types {
+                            if let TypeDef::Alias { name: an, target, .. } = td
+                                && (an == &sym.js_name || type_ident(an) == sym.js_name)
+                            {
+                                target_entry = Some((target.clone(), sym.module));
+                                break;
+                            }
+                        }
+                        if target_entry.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some((target, target_mod)) = target_entry {
+                        raw.entry(sp)
+                            .or_default()
+                            .entry(spec.local.clone())
+                            .or_insert((target, target_mod));
+                    }
+                }
+            }
+        }
+
+        for (src, aliases) in &raw {
+            let out = self.resolved_type_aliases.entry(*src).or_default();
+            for (name, (target, target_mod)) in aliases {
+                let flattened = flatten_resolved_type(
+                    target,
+                    target_mod.source_path.as_str(),
+                    &raw,
+                    0,
+                );
+                out.insert(name.clone(), flattened);
+            }
+        }
     }
 
     /// Resolve `exported_name` from `source_path`, following barrel `re_exports` transitively
@@ -673,7 +748,131 @@ fn build_component_sig(
     }
 }
 
-fn register_type_def_in_ctx(ctx: &mut CodegenCtx, alias: &str, td: &TypeDef, path: String) {
+fn flatten_resolved_type(
+    ty: &TypeIR,
+    cur_source: &str,
+    raw: &HashMap<&str, HashMap<String, (TypeIR, &ModuleIR)>>,
+    depth: usize,
+) -> TypeIR {
+    if depth > 12 {
+        return ty.clone();
+    }
+    match ty {
+        TypeIR::Named(name) => {
+            if let Some((target, target_mod)) = raw
+                .get(cur_source)
+                .and_then(|m| m.get(name.as_str()))
+            {
+                return flatten_resolved_type(
+                    target,
+                    target_mod.source_path.as_str(),
+                    raw,
+                    depth + 1,
+                );
+            }
+            ty.clone()
+        }
+        TypeIR::Array(inner) => TypeIR::Array(Box::new(flatten_resolved_type(
+            inner, cur_source, raw, depth + 1,
+        ))),
+        TypeIR::Option(inner) => TypeIR::Option(Box::new(flatten_resolved_type(
+            inner, cur_source, raw, depth + 1,
+        ))),
+        TypeIR::Map(k, v) => TypeIR::Map(
+            Box::new(flatten_resolved_type(k, cur_source, raw, depth + 1)),
+            Box::new(flatten_resolved_type(v, cur_source, raw, depth + 1)),
+        ),
+        TypeIR::Tuple(items) => TypeIR::Tuple(
+            items
+                .iter()
+                .map(|t| flatten_resolved_type(t, cur_source, raw, depth + 1))
+                .collect(),
+        ),
+        TypeIR::Callback { params, ret } => TypeIR::Callback {
+            params: params
+                .iter()
+                .map(|t| flatten_resolved_type(t, cur_source, raw, depth + 1))
+                .collect(),
+            ret: Box::new(flatten_resolved_type(ret, cur_source, raw, depth + 1)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn resolve_alias_in_def_module(
+    index: &ModuleIndex<'_>,
+    def_module: &ModuleIR,
+    ty: &TypeIR,
+    depth: usize,
+) -> TypeIR {
+    if depth > 12 {
+        return ty.clone();
+    }
+    match ty {
+        TypeIR::Named(name) => index
+            .resolved_type_aliases
+            .get(def_module.source_path.as_str())
+            .and_then(|m| m.get(name.as_str()))
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        TypeIR::Array(inner) => TypeIR::Array(Box::new(resolve_alias_in_def_module(
+            index,
+            def_module,
+            inner,
+            depth + 1,
+        ))),
+        TypeIR::Option(inner) => TypeIR::Option(Box::new(resolve_alias_in_def_module(
+            index,
+            def_module,
+            inner,
+            depth + 1,
+        ))),
+        TypeIR::Map(k, v) => TypeIR::Map(
+            Box::new(resolve_alias_in_def_module(index, def_module, k, depth + 1)),
+            Box::new(resolve_alias_in_def_module(index, def_module, v, depth + 1)),
+        ),
+        TypeIR::Tuple(items) => TypeIR::Tuple(
+            items
+                .iter()
+                .map(|t| resolve_alias_in_def_module(index, def_module, t, depth + 1))
+                .collect(),
+        ),
+        TypeIR::Callback { params, ret } => TypeIR::Callback {
+            params: params
+                .iter()
+                .map(|t| resolve_alias_in_def_module(index, def_module, t, depth + 1))
+                .collect(),
+            ret: Box::new(resolve_alias_in_def_module(index, def_module, ret, depth + 1)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn resolve_params_in_def_module(
+    index: &ModuleIndex<'_>,
+    def_module: &ModuleIR,
+    params: &[rusty_ir::ParamIR],
+) -> Vec<rusty_ir::ParamIR> {
+    params
+        .iter()
+        .map(|p| rusty_ir::ParamIR {
+            ty: p
+                .ty
+                .as_ref()
+                .map(|t| resolve_alias_in_def_module(index, def_module, t, 0)),
+            ..p.clone()
+        })
+        .collect()
+}
+
+fn register_type_def_in_ctx(
+    ctx: &mut CodegenCtx,
+    alias: &str,
+    td: &TypeDef,
+    path: String,
+    index: &ModuleIndex<'_>,
+    def_module: &ModuleIR,
+) {
     match td {
         TypeDef::Struct { fields, .. } => {
             let infos: Vec<StructFieldInfo> = fields
@@ -685,7 +884,7 @@ fn register_type_def_in_ctx(ctx: &mut CodegenCtx, alias: &str, td: &TypeDef, pat
                     } else {
                         sanitize_rust_ident(&f.rust_name)
                     },
-                    ty: f.ty.clone(),
+                    ty: resolve_alias_in_def_module(index, def_module, &f.ty, 0),
                     optional: f.optional,
                 })
                 .collect();
@@ -701,14 +900,22 @@ fn register_type_def_in_ctx(ctx: &mut CodegenCtx, alias: &str, td: &TypeDef, pat
             ctx.type_paths.insert(type_ident(alias), path);
         }
         TypeDef::Alias { target, .. } => {
-            ctx.type_aliases.insert(alias.to_string(), target.clone());
+            let resolved = resolve_alias_in_def_module(index, def_module, target, 0);
+            ctx.type_aliases.insert(alias.to_string(), resolved);
             ctx.type_paths.insert(alias.to_string(), path.clone());
             ctx.type_paths.insert(type_ident(alias), path);
         }
     }
 }
 
-fn register_class_in_ctx(ctx: &mut CodegenCtx, alias: &str, cls: &ClassDefIR, path: String) {
+fn register_class_in_ctx(
+    ctx: &mut CodegenCtx,
+    alias: &str,
+    cls: &ClassDefIR,
+    path: String,
+    index: &ModuleIndex<'_>,
+    def_module: &ModuleIR,
+) {
     let tid = type_ident(alias);
     ctx.class_names.insert(alias.to_string());
     ctx.class_names.insert(tid.clone());
@@ -728,7 +935,7 @@ fn register_class_in_ctx(ctx: &mut CodegenCtx, alias: &str, cls: &ClassDefIR, pa
             } else {
                 sanitize_rust_ident(&f.rust_name)
             },
-            ty: f.ty.clone(),
+            ty: resolve_alias_in_def_module(index, def_module, &f.ty, 0),
             optional: matches!(f.ty, TypeIR::Option(_)),
         })
         .collect();
@@ -747,14 +954,17 @@ fn register_class_in_ctx(ctx: &mut CodegenCtx, alias: &str, cls: &ClassDefIR, pa
     }
     ctx.struct_fields.insert(alias.to_string(), infos.clone());
     ctx.struct_fields.insert(tid.clone(), infos);
+    let ctor_params = resolve_params_in_def_module(index, def_module, &cls.constructor_params);
     ctx.class_ctor_params
-        .insert(alias.to_string(), cls.constructor_params.clone());
-    ctx.class_ctor_params
-        .insert(tid.clone(), cls.constructor_params.clone());
+        .insert(alias.to_string(), ctor_params.clone());
+    ctx.class_ctor_params.insert(tid.clone(), ctor_params);
     for m in &cls.methods {
         let sig = HelperSig {
-            params: m.params.clone(),
-            return_type: m.return_type.clone(),
+            params: resolve_params_in_def_module(index, def_module, &m.params),
+            return_type: m
+                .return_type
+                .as_ref()
+                .map(|t| resolve_alias_in_def_module(index, def_module, t, 0)),
         };
         ctx.class_method_sigs
             .insert((alias.to_string(), m.name.clone()), sig.clone());
@@ -769,11 +979,24 @@ fn register_class_in_ctx(ctx: &mut CodegenCtx, alias: &str, cls: &ClassDefIR, pa
     ctx.type_paths.insert(tid, path);
 }
 
-fn register_const_in_ctx(ctx: &mut CodegenCtx, alias: &str, c: &LocalBindingIR, path: String) {
+fn register_const_in_ctx(
+    ctx: &mut CodegenCtx,
+    alias: &str,
+    c: &LocalBindingIR,
+    path: String,
+    index: &ModuleIndex<'_>,
+    def_module: &ModuleIR,
+) {
     let snake = var_ident(alias);
-    let inferred_ty = c.ty.clone().or_else(|| {
-        crate::emit_expr::infer_expr_type(&c.init, ctx, &crate::emit_expr::Scope::new())
-    });
+    let explicit_ty = c
+        .ty
+        .as_ref()
+        .map(|t| resolve_alias_in_def_module(index, def_module, t, 0));
+    let inferred_ty = explicit_ty
+        .or_else(|| crate::emit_types::infer_const_type(&c.init, ctx))
+        .or_else(|| crate::emit_expr::infer_expr_type(&c.init, ctx, &crate::emit_expr::Scope::new()))
+        .map(|t| resolve_alias_in_def_module(index, def_module, &t, 0))
+        .or(Some(TypeIR::JsonValue));
     ctx.constants
         .insert(alias.to_string(), (path.clone(), inferred_ty.clone()));
     ctx.constants
@@ -782,7 +1005,14 @@ fn register_const_in_ctx(ctx: &mut CodegenCtx, alias: &str, c: &LocalBindingIR, 
     ctx.const_paths.insert(snake, path);
 }
 
-fn register_helper_in_ctx(ctx: &mut CodegenCtx, alias: &str, h: &HelperFnIR, path: String) {
+fn register_helper_in_ctx(
+    ctx: &mut CodegenCtx,
+    alias: &str,
+    h: &HelperFnIR,
+    path: String,
+    index: &ModuleIndex<'_>,
+    def_module: &ModuleIR,
+) {
     let snake = var_ident(alias);
     ctx.helpers.insert(alias.to_string(), snake.clone());
     ctx.helpers.insert(snake.clone(), snake.clone());
@@ -792,8 +1022,11 @@ fn register_helper_in_ctx(ctx: &mut CodegenCtx, alias: &str, h: &HelperFnIR, pat
     ctx.helper_paths.insert(alias.to_string(), path.clone());
     ctx.helper_paths.insert(snake.clone(), path);
     let sig = HelperSig {
-        params: h.params.clone(),
-        return_type: h.return_type.clone(),
+        params: resolve_params_in_def_module(index, def_module, &h.params),
+        return_type: h
+            .return_type
+            .as_ref()
+            .map(|t| resolve_alias_in_def_module(index, def_module, t, 0)),
     };
     ctx.helper_sigs.insert(alias.to_string(), sig.clone());
     ctx.helper_sigs.insert(snake.clone(), sig);
@@ -814,6 +1047,7 @@ fn register_symbol_in_ctx(
     sym: &ResolvedSymbol<'_>,
     rust_path: String,
     props_path: Option<String>,
+    index: &ModuleIndex<'_>,
 ) {
     match sym.kind {
         SymbolKind::Type => {
@@ -822,22 +1056,22 @@ fn register_symbol_in_ctx(
                 | TypeDef::Enum { name, .. }
                 | TypeDef::Alias { name, .. } => name == &sym.js_name,
             }) {
-                register_type_def_in_ctx(ctx, local_alias, td, rust_path);
+                register_type_def_in_ctx(ctx, local_alias, td, rust_path, index, sym.module);
             }
         }
         SymbolKind::Class => {
             if let Some(cls) = sym.module.classes.iter().find(|c| c.name == sym.js_name) {
-                register_class_in_ctx(ctx, local_alias, cls, rust_path);
+                register_class_in_ctx(ctx, local_alias, cls, rust_path, index, sym.module);
             }
         }
         SymbolKind::Const => {
             if let Some(c) = sym.module.constants.iter().find(|c| c.name == sym.js_name) {
-                register_const_in_ctx(ctx, local_alias, c, rust_path);
+                register_const_in_ctx(ctx, local_alias, c, rust_path, index, sym.module);
             }
         }
         SymbolKind::Helper => {
             if let Some(h) = sym.module.helpers.iter().find(|h| h.name == sym.js_name) {
-                register_helper_in_ctx(ctx, local_alias, h, rust_path);
+                register_helper_in_ctx(ctx, local_alias, h, rust_path, index, sym.module);
             }
         }
         SymbolKind::Context => {
@@ -857,7 +1091,7 @@ fn register_symbol_in_ctx(
                     })
                 {
                     let props_alias = alias_props_rust_name(local_alias);
-                    register_type_def_in_ctx(ctx, &props_alias, td, pp);
+                    register_type_def_in_ctx(ctx, &props_alias, td, pp, index, sym.module);
                 }
             }
         }
@@ -1058,7 +1292,7 @@ fn emit_single_module(
             continue;
         }
         let path = format!("{}::{}", sym.mod_path_str, sym.rust_name);
-        register_symbol_in_ctx(&mut ctx, name, sym, path, None);
+        register_symbol_in_ctx(&mut ctx, name, sym, path, None, index);
     }
     for (name, sym) in &index.unambiguous_values {
         if sym.module.source_path == module.source_path {
@@ -1069,7 +1303,7 @@ fn emit_single_module(
             .props_struct
             .as_ref()
             .map(|p| format!("{}::{p}", sym.mod_path_str));
-        register_symbol_in_ctx(&mut ctx, name, sym, path, props_path);
+        register_symbol_in_ctx(&mut ctx, name, sym, path, props_path, index);
     }
 
     // Collect local Rust names so imports/re-exports never collide with local items or child mods.
@@ -1199,7 +1433,7 @@ fn emit_single_module(
                     if ok { local_props } else { props_target }
                 });
 
-                register_symbol_in_ctx(&mut ctx, &spec.local, &sym, call_path, props_path);
+                register_symbol_in_ctx(&mut ctx, &spec.local, &sym, call_path, props_path, index);
 
                 let mut sym_inlines = BTreeMap::new();
                 collect_symbol_inline_structs(&sym, &mut sym_inlines);
@@ -1309,13 +1543,13 @@ fn emit_single_module(
             | TypeDef::Enum { name, .. }
             | TypeDef::Alias { name, .. } => name,
         };
-        register_type_def_in_ctx(&mut ctx, name, td, type_ident(name));
+        register_type_def_in_ctx(&mut ctx, name, td, type_ident(name), index, module);
     }
     for cls in &module.classes {
-        register_class_in_ctx(&mut ctx, &cls.name, cls, type_ident(&cls.name));
+        register_class_in_ctx(&mut ctx, &cls.name, cls, type_ident(&cls.name), index, module);
     }
     for c in &module.constants {
-        register_const_in_ctx(&mut ctx, &c.name, c, const_fn_name(&c.name));
+        register_const_in_ctx(&mut ctx, &c.name, c, const_fn_name(&c.name), index, module);
     }
     for ctx_def in &module.contexts {
         register_context_in_ctx(
@@ -1326,7 +1560,7 @@ fn emit_single_module(
         );
     }
     for h in &module.helpers {
-        register_helper_in_ctx(&mut ctx, &h.name, h, var_ident(&h.name));
+        register_helper_in_ctx(&mut ctx, &h.name, h, var_ident(&h.name), index, module);
     }
     for comp in &module.components {
         let props_rust = module_props_struct_info(module, comp).map(|(rn, _)| rn);
