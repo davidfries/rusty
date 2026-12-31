@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use rusty_tsrs::{ProjectOptions, TsrsProject, byte_to_line_col, line_col_to_byte};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -58,6 +58,16 @@ enum Command {
         /// Optional JSON input file path (default: read stdin)
         #[arg(long)]
         input: Option<PathBuf>,
+    },
+    /// Compact bridge summary: resolved type declarations per file plus batched span types.
+    /// Spans file (optional): JSON array of [start, end] UTF-8 byte pairs (max 20,000 total).
+    BridgeTypes {
+        /// Comma-separated source files (absolute, or relative to cwd)
+        #[arg(long, value_delimiter = ',')]
+        files: Vec<PathBuf>,
+        /// JSON file containing [[start,end], ...] byte spans to resolve for every file
+        #[arg(long)]
+        spans_file: Option<PathBuf>,
     },
 }
 
@@ -433,6 +443,154 @@ fn run() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&out_groups)?);
         }
+        Command::BridgeTypes {
+            files,
+            spans_file,
+        } => {
+            let span_pairs = load_bridge_spans(spans_file.as_deref())?;
+            if let Some(ref pairs) = span_pairs
+                && pairs.len() > BRIDGE_MAX_SPANS
+            {
+                bail!(
+                    "--spans-file has {} spans; the maximum is {BRIDGE_MAX_SPANS} (memory/output bound)",
+                    pairs.len()
+                );
+            }
+            let t_b = Instant::now();
+            let mut file_summaries = Vec::with_capacity(files.len());
+            for f in files {
+                file_summaries.push(bridge_file_summary(&project, f, span_pairs.as_deref())?);
+            }
+            let out = json!({
+                "tsconfig": project.tsconfig_path(),
+                "openMs": open_ms,
+                "bridgeMs": t_b.elapsed().as_secs_f64() * 1000.0,
+                "files": file_summaries,
+            });
+            // Compact single-line JSON: bounded output for piping into frontend tooling.
+            println!("{}", serde_json::to_string(&out)?);
+        }
     }
     Ok(())
+}
+
+/// Hard caps for the `bridge-types` summary (all outputs stay far below any sane pipe limit).
+const BRIDGE_MAX_SPANS: usize = 20_000;
+/// Max declaration rows reported per file before truncation.
+const BRIDGE_MAX_DECL_ROWS_PER_FILE: usize = 1024;
+/// Max span-map entries printed per file before truncation.
+const BRIDGE_MAX_SPAN_ENTRIES_PER_FILE: usize = 2000;
+/// Refuse to read absurdly large spans files (> 16 MB).
+const BRIDGE_MAX_SPANS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn load_bridge_spans(path: Option<&Path>) -> Result<Option<Vec<(u32, u32)>>> {
+    let Some(path) = path else { return Ok(None) };
+    let meta = fs::metadata(path)
+        .with_context(|| format!("reading spans file {}", path.display()))?;
+    if meta.len() > BRIDGE_MAX_SPANS_FILE_BYTES {
+        bail!(
+            "spans file {} is {} bytes; max is {BRIDGE_MAX_SPANS_FILE_BYTES}",
+            path.display(),
+            meta.len()
+        );
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("reading spans file {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing spans file {} as JSON", path.display()))?;
+    let arr = value.as_array().ok_or_else(|| {
+        anyhow::anyhow!(
+            "spans file {} must contain a JSON array of [start,end] byte pairs",
+            path.display()
+        )
+    })?;
+    let mut pairs = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair: (u32, u32) = serde_json::from_value(item.clone())
+            .with_context(|| format!("invalid span entry {item} in {}", path.display()))?;
+        pairs.push(pair);
+    }
+    Ok(Some(pairs))
+}
+
+/// Resolve one file's declarations + optional span map into a compact JSON summary object.
+fn bridge_file_summary(
+    project: &rusty_tsrs::TsrsProject,
+    file: &Path,
+    span_pairs: Option<&[(u32, u32)]>,
+) -> Result<serde_json::Value> {
+    let abs = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        Path::new(project.cwd()).join(file)
+    };
+    let text = read_source(
+        &abs.to_string_lossy(),
+        project.cwd(),
+    )?;
+    let decl_spans = rusty_tsrs::bridge::collect_decls_from_source(&text);
+    let declaration_truncated = decl_spans.len() > BRIDGE_MAX_DECL_ROWS_PER_FILE;
+
+    let mut declarations = Vec::new();
+    for (name, exported, s, e) in decl_spans.into_iter().take(BRIDGE_MAX_DECL_ROWS_PER_FILE) {
+        // Alias annotation spans and interface identifier spans both resolve via
+        // getTypeFromTypeNode; named_decl_type (module-export lookup) is the robust fallback.
+        let mut resolved_via = "unresolved";
+        let mut type_ir = None;
+        let mut def = None;
+        if let Ok(m) = project.type_from_type_node_at_span(&abs, s, e)
+            && m.exact_span_match
+        {
+            let ir = project.to_type_ir(&m.ty);
+            if !matches!(ir, rusty_ir::TypeIR::Any | rusty_ir::TypeIR::JsonValue) {
+                resolved_via = "typeNode";
+                type_ir = Some(ir);
+                def = Some(project.to_type_def(&name, &m.ty, exported));
+            }
+        }
+        if type_ir.is_none()
+            && let Ok(Some((ir, d))) =
+                rusty_tsrs::bridge::named_decl_type(project, &abs, &name, exported)
+        {
+            resolved_via = "moduleExport";
+            type_ir = Some(ir);
+            def = Some(d);
+        }
+        declarations.push(json!({
+            "name": name,
+            "exported": exported,
+            "span": [s, e],
+            "resolvedVia": resolved_via,
+            "typeIr": type_ir,
+            "def": def,
+        }));
+    }
+
+    let mut span_map_out = Value::Null;
+    if let Some(pairs) = span_pairs {
+        let t_q = Instant::now();
+        let map = rusty_tsrs::bridge::query_batch(project, &abs, pairs)?;
+        let truncated = map.len() > BRIDGE_MAX_SPAN_ENTRIES_PER_FILE;
+        let entries: Vec<serde_json::Value> = map
+            .iter()
+            .take(BRIDGE_MAX_SPAN_ENTRIES_PER_FILE)
+            .map(|((s, e), ir)| json!([s, e, ir]))
+            .collect();
+        span_map_out = json!({
+            "file": abs,
+            "queryMs": t_q.elapsed().as_secs_f64() * 1000.0,
+            "count": map.len(),
+            "truncated": truncated,
+            "entries": entries,
+        });
+    }
+
+    Ok(json!({
+        "file": abs,
+        "inProject": project.is_file_in_project(&abs),
+        "declarationCount": declarations.len(),
+        "declarationRowsTruncated": declaration_truncated,
+        "declarations": declarations,
+        "spanMap": span_map_out,
+    }))
 }
