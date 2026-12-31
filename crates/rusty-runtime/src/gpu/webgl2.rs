@@ -77,6 +77,14 @@ define_gl_consts! {
     STATIC_DRAW = 0x88E4;
     DYNAMIC_DRAW = 0x88E8;
     STREAM_DRAW = 0x88E0;
+    STREAM_READ = 0x88EB;
+    STREAM_COPY = 0x88E2;
+    STATIC_COPY = 0x88E6;
+    DYNAMIC_COPY = 0x88EA;
+    PACK_ALIGNMENT = 0x0D05;
+    UNPACK_ROW_LENGTH = 0x0CF2;
+    UNPACK_SKIP_ROWS = 0x0CF3;
+    UNPACK_SKIP_PIXELS = 0x0CF4;
 
     // Data types
     BYTE = 0x1400;
@@ -176,6 +184,9 @@ define_gl_consts! {
     TIME_ELAPSED_EXT = 0x88BF;
     ALREADY_SIGNALED = 0x911A;
     SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+    CONDITION_SATISFIED = 0x92BB;
+    TIMEOUT_EXPIRED = 0x9112;
+    WAIT_FAILED = 0x92DC;
 
     // Errors & limits
     NO_ERROR = 0x0000;
@@ -2094,6 +2105,10 @@ impl WebGL2RenderingContext {
             Value::Null
         }
     }
+
+    /// JS `gl.getBufferSubData(target, offset, data)`: headless stub — GPU
+    /// buffer read-back is unavailable, so `data` is left as-is.
+    pub fn get_buffer_sub_data(&self, _target: f64, _offset: f64, _data: Float32Array) {}
 
     pub fn is_context_lost(&self) -> bool {
         false

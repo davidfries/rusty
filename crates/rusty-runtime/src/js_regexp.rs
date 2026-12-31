@@ -18,6 +18,13 @@ pub struct JsRegExp {
     group_count: usize,
 }
 
+impl std::fmt::Display for JsRegExp {
+    /// JS `regexp.toString()` shape: `/source/flags`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "/{}/{}", self.source, self.flags)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Expr(Vec<Vec<Item>>);
 

@@ -214,6 +214,14 @@ impl Vector3 {
         self.set(s, s, s)
     }
 
+    /// Two-component setter emitted by generated code for 2D-style vector
+    /// writes (`scale.insert(w, h)`): updates `x`/`y`, leaves `z` untouched.
+    pub fn insert(&mut self, x: f64, y: f64) -> &mut Self {
+        self.x = x;
+        self.y = y;
+        self
+    }
+
     pub fn copy(&mut self, v: &Vector3) -> &mut Self {
         *self = *v;
         self

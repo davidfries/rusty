@@ -149,6 +149,13 @@ impl fmt::Display for JsError {
     }
 }
 
+impl From<JsError> for String {
+    /// JS `String(error)` shape: the error message.
+    fn from(err: JsError) -> Self {
+        err.message
+    }
+}
+
 impl std::error::Error for JsError {}
 
 impl From<String> for JsError {

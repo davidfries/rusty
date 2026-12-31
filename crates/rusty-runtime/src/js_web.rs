@@ -210,6 +210,34 @@ impl AsRef<[f64]> for Uint8Array {
     }
 }
 
+impl Uint8Array {
+    /// Generated typed-array write `bytes.insert(source, offset)`: copies
+    /// `source` into this array starting at `offset` (alias of
+    /// [`Uint8Array::set_at`]).
+    pub fn insert(&mut self, src: impl AsRef<[f64]>, offset: f64) {
+        self.set_at(src, offset);
+    }
+}
+
+impl fmt::Display for Uint8Array {
+    /// JS `String(uint8arr)` joins element numbers with commas.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for v in &self.0 {
+            if !first {
+                f.write_str(",")?;
+            }
+            first = false;
+            if v.fract() == 0.0 && v.is_finite() {
+                write!(f, "{}", *v as i64)?;
+            } else {
+                write!(f, "{v}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Index<usize> for Uint8Array {
     type Output = f64;
     fn index(&self, index: usize) -> &Self::Output {
@@ -489,6 +517,69 @@ impl Blob {
     pub async fn text(&self) -> String {
         String::from_utf8_lossy(&self.bytes).into_owned()
     }
+
+    /// JS `blob.stream()`: minimal readable-stream stub for the headless
+    /// runtime. Transforms piped through the stream are not applied (matching
+    /// the unimplemented `DecompressionStream`/`CompressionStream` paths);
+    /// readers observe an immediately-completed stream.
+    pub fn stream(&self) -> JsBlobStream {
+        JsBlobStream {
+            blob: self.clone(),
+        }
+    }
+}
+
+/// Readable-stream stub produced by [`Blob::stream`].
+#[derive(Debug, Clone)]
+pub struct JsBlobStream {
+    /// Source blob whose bytes would flow through the stream.
+    pub blob: Blob,
+}
+
+impl JsBlobStream {
+    /// JS `stream.pipeThrough(transform)`: headless passthrough — the
+    /// transform (typically an unimplemented compression stream) is ignored.
+    pub fn pipe_through<P>(self, _transform: P) -> Self {
+        self
+    }
+
+    /// JS `stream.getReader()`: reader observing an already-finished stream.
+    pub fn get_reader(&self) -> JsBlobStreamReader {
+        JsBlobStreamReader
+    }
+}
+
+impl fmt::Display for JsBlobStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[object Blob]")
+    }
+}
+
+/// Reader stub returned by [`JsBlobStream::get_reader`]. Reads complete
+/// immediately with `done: true` so generated `while` loops terminate.
+#[derive(Debug, Clone, Default)]
+pub struct JsBlobStreamReader;
+
+impl JsBlobStreamReader {
+    /// Next read result: always finished in the headless runtime.
+    pub async fn read(&self) -> JsReadResult {
+        JsReadResult {
+            done: true,
+            value: Uint8Array::default(),
+        }
+    }
+
+    /// JS `reader.cancel()`: no-op completion.
+    pub async fn cancel(&self) {}
+}
+
+/// `{ done, value }` pair returned by [`JsBlobStreamReader::read`].
+#[derive(Debug, Clone, Default)]
+pub struct JsReadResult {
+    /// Whether the stream is exhausted.
+    pub done: bool,
+    /// Bytes delivered by this read (empty once done).
+    pub value: Uint8Array,
 }
 
 /// Named binary file mirroring the Web `File` API.
@@ -576,6 +667,42 @@ impl JsDate {
         let hour = rem / 3600;
         let minute = (rem % 3600) / 60;
         format!("{hour:02}:{minute:02}")
+    }
+
+    /// Calendar helpers shared by the field getters below (UTC-based).
+    fn civil_parts(&self) -> (i64, u32, u32) {
+        let days = (self.epoch_ms.max(0.0) as u64) / 86_400_000;
+        civil_from_days(days as i64)
+    }
+
+    /// JS `date.getHours()` — UTC-based in this headless polyfill.
+    pub fn get_hours(&self) -> f64 {
+        ((self.epoch_ms.max(0.0) as u64) / 3_600_000 % 24) as f64
+    }
+
+    /// JS `date.getMinutes()` — UTC-based.
+    pub fn get_minutes(&self) -> f64 {
+        ((self.epoch_ms.max(0.0) as u64) / 60_000 % 60) as f64
+    }
+
+    /// JS `date.getSeconds()` — UTC-based.
+    pub fn get_seconds(&self) -> f64 {
+        ((self.epoch_ms.max(0.0) as u64) / 1_000 % 60) as f64
+    }
+
+    /// JS `date.getFullYear()` — UTC-based.
+    pub fn get_full_year(&self) -> f64 {
+        self.civil_parts().0 as f64
+    }
+
+    /// JS `date.getMonth()` (zero-based) — UTC-based.
+    pub fn get_month(&self) -> f64 {
+        (self.civil_parts().1 - 1) as f64
+    }
+
+    /// JS `date.getDate()` (day of month) — UTC-based.
+    pub fn get_date(&self) -> f64 {
+        self.civil_parts().2 as f64
     }
 }
 
@@ -807,6 +934,13 @@ impl fmt::Display for JsUrl {
     }
 }
 
+impl From<JsUrl> for String {
+    /// JS `String(url)` shape: the absolute href.
+    fn from(url: JsUrl) -> Self {
+        url.href
+    }
+}
+
 /// Pure-Rust `URLSearchParams` preserving insertion order and duplicate keys.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct URLSearchParams {
@@ -888,6 +1022,20 @@ impl URLSearchParams {
 
     pub fn append(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.entries.push((key.into(), value.into()));
+    }
+
+    /// Generated Map-style `params.insert(key, value)`: serializes `value` to
+    /// its JavaScript string form and replaces any existing entry (same
+    /// semantics as [`URLSearchParams::set`]).
+    pub fn insert<K, V>(&mut self, key: K, value: V)
+    where
+        K: Into<String>,
+        V: Serialize,
+    {
+        let text = serde_json::to_value(&value)
+            .map(|v| js_as_string(&v))
+            .unwrap_or_default();
+        self.set(key, text)
     }
 
     pub fn delete(&mut self, key: impl AsRef<str>) {
@@ -1742,6 +1890,52 @@ pub trait JsValueExt {
 
     fn reverse(&mut self);
     fn sort(&mut self);
+
+    // -- Wave 8: promise-style and dynamic-dispatch shims ------------------
+
+    /// JS `promise.catch(handler)`: when the value is `null` (the runtime's
+    /// stand-in for a failed/rejected computation) run `handler` and use its
+    /// result; otherwise pass the value through unchanged.
+    fn catch<F, R>(&self, handler: F) -> serde_json::Value
+    where
+        F: FnOnce() -> R,
+        R: Serialize;
+
+    /// JS `promise.then(handler)`: resolved-value semantics — apply `handler`
+    /// to a clone of this value and convert the result back into JSON.
+    fn then<F, R>(&self, handler: F) -> serde_json::Value
+    where
+        F: FnOnce(serde_json::Value) -> R,
+        R: Serialize;
+
+    /// JS `promise.finally(callback)`: run `callback` for its side effects and
+    /// return the value unchanged.
+    fn finally<F>(&self, handler: F) -> serde_json::Value
+    where
+        F: FnOnce();
+
+    /// `null` yields `thunk()`, anything else clones through — matches the
+    /// `value ?? thunk()` / `Option::unwrap_or_else` codegen shapes.
+    fn unwrap_or_else<F, R>(&self, thunk: F) -> serde_json::Value
+    where
+        F: FnOnce() -> R,
+        R: Serialize;
+
+    /// Mirror of [`crate::http::FetchResponse::json`] for bodies that reached
+    /// dynamic dispatch instead of a typed response handle.
+    fn json<T>(&self) -> anyhow::Result<T>
+    where
+        T: serde::de::DeserializeOwned;
+
+    /// Best-effort `signal.abort()` shim for dynamically typed signals.
+    fn abort(&self);
+
+    /// Best-effort `signal.throwIfAborted()` shim for dynamically typed signals.
+    fn throw_if_aborted(&self);
+
+    /// Best-effort `target.addEventListener(type, handler)` shim (two-argument
+    /// form) for dynamically typed targets.
+    fn add_event_listener<E, H>(&self, _event: E, _handler: H);
 }
 
 fn shallow_merge_json(base: &serde_json::Value, partial: serde_json::Value) -> serde_json::Value {
@@ -2062,6 +2256,60 @@ impl JsValueExt for serde_json::Value {
             });
         }
     }
+
+    fn catch<F, R>(&self, handler: F) -> serde_json::Value
+    where
+        F: FnOnce() -> R,
+        R: Serialize,
+    {
+        if self.is_null() {
+            serde_json::to_value(handler()).unwrap_or(serde_json::Value::Null)
+        } else {
+            self.clone()
+        }
+    }
+
+    fn then<F, R>(&self, handler: F) -> serde_json::Value
+    where
+        F: FnOnce(serde_json::Value) -> R,
+        R: Serialize,
+    {
+        serde_json::to_value(handler(self.clone())).unwrap_or(serde_json::Value::Null)
+    }
+
+    fn finally<F>(&self, handler: F) -> serde_json::Value
+    where
+        F: FnOnce(),
+    {
+        handler();
+        self.clone()
+    }
+
+    fn unwrap_or_else<F, R>(&self, thunk: F) -> serde_json::Value
+    where
+        F: FnOnce() -> R,
+        R: Serialize,
+    {
+        if self.is_null() {
+            serde_json::to_value(thunk()).unwrap_or(serde_json::Value::Null)
+        } else {
+            self.clone()
+        }
+    }
+
+    fn json<T>(&self) -> anyhow::Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        serde_json::from_value(self.clone())
+            .map_err(|err| anyhow::anyhow!("failed to deserialize response body as JSON: {err}"))
+    }
+
+    fn abort(&self) {}
+
+    fn throw_if_aborted(&self) {}
+
+    fn add_event_listener<E, H>(&self, _event: E, _handler: H) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -2943,11 +3191,29 @@ pub struct KeyboardEvent {
 pub struct JsPromiseStub;
 
 impl JsPromiseStub {
-    pub fn catch<F: FnOnce()>(&self, _handler: F) {}
+    /// Attaches a rejection handler (headless stub: the handler is accepted
+    /// and the chain continues). Returns `Self` so `.catch(...)` chains and
+    /// `.catch(...).await` keep working.
+    pub fn catch<F: FnOnce()>(&self, _handler: F) -> Self {
+        Self
+    }
     pub fn then<F: FnOnce()>(&self, _handler: F) -> Self {
         Self
     }
+    /// JS `promise.finally(cb)`: runs `cb` and keeps the chain alive.
+    pub fn finally<F: FnOnce()>(&self, handler: F) -> Self {
+        handler();
+        Self
+    }
+    /// Iteration over a promise-shaped value yields no entries in the
+    /// headless runtime (resolved promises are plain values elsewhere), which
+    /// lets generated iterator chains type-check.
+    pub fn iter(&self) -> std::slice::Iter<'static, serde_json::Value> {
+        EMPTY_JSON_VALUES.iter()
+    }
 }
+
+static EMPTY_JSON_VALUES: [serde_json::Value; 0] = [];
 
 impl std::future::Future for JsPromiseStub {
     type Output = serde_json::Value;
@@ -3381,6 +3647,12 @@ impl HTMLCanvasElement {
             self.height,
         ))
     }
+
+    /// JS `canvas.toDataURL(mime_type)`: the headless runtime keeps no pixel
+    /// backing store, so this returns a well-formed but empty data URL.
+    pub fn to_data_url(&self, mime: impl AsRef<str>) -> String {
+        format!("data:{};base64,", mime.as_ref())
+    }
 }
 
 /// Typed `HTMLAudioElement` bridge.
@@ -3549,6 +3821,17 @@ pub struct MediaStream {
 impl MediaStream {
     pub fn get_tracks(&self) -> Vec<MediaStreamTrack> {
         self.tracks.clone()
+    }
+
+    /// JS `stream.getVideoTracks()`: the headless bridge exposes all tracks
+    /// uniformly because media kinds are not distinguished.
+    pub fn get_video_tracks(&self) -> Vec<MediaStreamTrack> {
+        self.get_tracks()
+    }
+
+    /// JS `stream.getAudioTracks()`: mirrors [`MediaStream::get_video_tracks`].
+    pub fn get_audio_tracks(&self) -> Vec<MediaStreamTrack> {
+        self.get_tracks()
     }
 }
 
@@ -3960,6 +4243,106 @@ impl Default for HTMLElement {
     }
 }
 
+/// Conversion of a single JS-style `append` argument into a headless DOM node.
+///
+/// Implemented for elements, strings (wrapped in a `<span>` text holder) and
+/// JSON values (rendered via [`js_as_string`]) so generated call sites can
+/// pass whatever their TypeScript expression produced.
+pub trait DomChild {
+    /// Build the child node this argument represents.
+    fn into_dom_child(self) -> HTMLElement;
+}
+
+impl DomChild for HTMLElement {
+    fn into_dom_child(self) -> HTMLElement {
+        self
+    }
+}
+
+impl DomChild for &HTMLElement {
+    fn into_dom_child(self) -> HTMLElement {
+        self.clone()
+    }
+}
+
+impl DomChild for String {
+    fn into_dom_child(self) -> HTMLElement {
+        let mut el = HTMLElement::new("span");
+        el.text_content = self;
+        el
+    }
+}
+
+impl DomChild for &str {
+    fn into_dom_child(self) -> HTMLElement {
+        String::from(self).into_dom_child()
+    }
+}
+
+impl DomChild for serde_json::Value {
+    fn into_dom_child(self) -> HTMLElement {
+        let mut el = HTMLElement::new("span");
+        el.text_content = js_as_string(&self);
+        el
+    }
+}
+
+/// Conversion of a JS-style `replaceChildren(...)` argument list into headless
+/// DOM nodes. Mirrors [`DomChild`] for the collection and single-node shapes
+/// generated code emits (`Vec<Value>`, `Vec<HTMLElement>`, strings, nodes).
+pub trait DomChildren {
+    /// Build the replacement child list this argument represents.
+    fn into_dom_children(self) -> Vec<HTMLElement>;
+}
+
+impl DomChildren for Vec<HTMLElement> {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        self
+    }
+}
+
+impl DomChildren for Vec<serde_json::Value> {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        self.into_iter().map(|v| v.into_dom_child()).collect()
+    }
+}
+
+impl DomChildren for Vec<String> {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        self.into_iter().map(|s| s.into_dom_child()).collect()
+    }
+}
+
+impl DomChildren for HTMLElement {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        vec![self]
+    }
+}
+
+impl DomChildren for &HTMLElement {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        vec![self.clone()]
+    }
+}
+
+impl DomChildren for serde_json::Value {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        vec![self.into_dom_child()]
+    }
+}
+
+impl DomChildren for String {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        vec![self.into_dom_child()]
+    }
+}
+
+impl DomChildren for &str {
+    fn into_dom_children(self) -> Vec<HTMLElement> {
+        vec![self.into_dom_child()]
+    }
+}
+
 impl HTMLElement {
     pub fn new(tag_name: impl Into<String>) -> Self {
         Self {
@@ -3972,6 +4355,25 @@ impl HTMLElement {
         self.children.push(child.clone());
         child
     }
+
+    /// JS `element.append(node)`: single-node form of the variadic Web API —
+    /// converts any [`DomChild`] argument (element, string, JSON value) into a
+    /// child node. Variadic multi-node call sites should chain
+    /// [`Self::append_child`] instead.
+    pub fn append(&mut self, child: impl DomChild) {
+        self.children.push(child.into_dom_child());
+    }
+
+    /// JS `element.replaceChildren(nodes)`: clears existing children and
+    /// installs the converted [`DomChildren`] list.
+    pub fn replace_children(&mut self, children: impl DomChildren) {
+        self.children.clear();
+        self.children.extend(children.into_dom_children());
+    }
+
+    /// JS `element.scrollIntoView(options)`: visual scrolling is a no-op in
+    /// the headless runtime; the options argument is accepted and ignored.
+    pub fn scroll_into_view<O>(&self, _options: O) {}
 
     pub fn remove_child(&mut self, child: &HTMLElement) -> Option<HTMLElement> {
         let pos = self.children.iter().position(|c| {
@@ -4194,6 +4596,12 @@ impl JsDocument {
 
     pub fn exit_fullscreen(&self) -> JsPromiseStub {
         JsPromiseStub
+    }
+
+    /// JS `document.execCommand(command)`: legacy editing API — always reports
+    /// failure in the headless runtime.
+    pub fn exec_command(&self, _command: impl AsRef<str>) -> bool {
+        false
     }
 
     pub fn add_event_listener<F>(&self, _event: impl AsRef<str>, _cb: F) {}
