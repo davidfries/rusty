@@ -15,6 +15,7 @@
 //!    aliases (`getAliasedSymbol`) across files and resolves declared/value types;
 //!    [`TsrsProject::module_exports`] lists resolved exports of a source file.
 
+pub mod bridge;
 mod describe;
 pub mod model;
 mod spans;
@@ -40,6 +41,11 @@ pub use model::{
     SymbolInfo, SymbolKind, TypeKind, TypeSummary, is_user_named_reference,
 };
 pub use spans::{byte_to_line_col, byte_to_utf16_in_text, line_col_to_byte};
+
+pub use bridge::{
+    collect_decl_type_spans, find_tsconfig, named_decl_type, normalize_named_type_ir,
+    query_batch, FileTypeMap, MAX_SPAN_QUERY_CHUNK,
+};
 
 /// Batch size for position/location list endpoints (`getTypesAtPositions`, `getTypeAtLocations`).
 const POSITION_BATCH_CHUNK: usize = 2048;

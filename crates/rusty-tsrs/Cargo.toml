@@ -15,6 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 rusty-ir.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
 tsrs_api = "7.1.1"
 tsrs_ast = "7.1.1"
 tsrs_checker = "7.1.1"
